@@ -315,7 +315,7 @@ class MainActivity : ComponentActivity() {
                     } },
                     onImport = { picker.launch(arrayOf("audio/*", "audio/aiff", "audio/x-aiff", "audio/x-aif")) },
                     scanStatus = scanStatus,
-                    onScan = { requestMusicScan() },
+                    onScan = { requestMusicScan(force = true) },
                     onChooseMusicFolder = { chooseMusicFolder() },
                     onSelect = { playTrack(it) },
                     onPlayQueue = { list, position -> playFromList(list, position) },
@@ -437,13 +437,28 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch { delay(700); requestMusicScan() }
     }
 
-    private fun requestMusicScan() {
-        // Auto scan covers the user-selected folder only.
-        val savedTree = getSharedPreferences("shyntax_music_folder", MODE_PRIVATE).getString("tree_uri", null)
+    private fun requestMusicScan(force: Boolean = false) {
+        // On launch, restore the saved library and do not walk the whole folder again.
+        // A deliberate Rescan action passes force=true to discover added/removed files.
+        val prefs = getSharedPreferences("shyntax_music_folder", MODE_PRIVATE)
+        val savedTree = prefs.getString("tree_uri", null)
         if (savedTree.isNullOrBlank()) {
             scanStatus = "Pilih folder musik untuk mulai memindai."
             musicFolderPicker.launch(null)
-        } else scanMediaLibrary(Uri.parse(savedTree))
+            return
+        }
+
+        val hasCompletedScan = prefs.contains("scan_metadata_index") &&
+            prefs.contains("scanned_track_uris")
+        val scannedTree = prefs.getString("scanned_tree_uri", null)
+        val samePreviouslyScannedFolder = scannedTree == savedTree ||
+            (scannedTree == null && hasCompletedScan) // Migrate libraries scanned by older versions.
+        if (!force && hasCompletedScan && samePreviouslyScannedFolder) {
+            scanStatus = "Perpustakaan dimuat dari penyimpanan. Tekan Rescan jika ingin mencari lagu baru."
+            return
+        }
+
+        scanMediaLibrary(Uri.parse(savedTree))
     }
 
     private fun scanMediaLibrary(treeUri: Uri, isNewFolder: Boolean = false) {
@@ -529,6 +544,7 @@ class MainActivity : ComponentActivity() {
             prefs.edit()
                 .putStringSet("scanned_track_uris", discoveredUris)
                 .putString("scan_metadata_index", scanResult.second)
+                .putString("scanned_tree_uri", treeUri.toString())
                 .apply()
             saveLibrary()
             val (reused, reread) = scanResult.third
