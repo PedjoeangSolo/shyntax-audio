@@ -1,6 +1,7 @@
 package com.shyntax.audio
 
 import android.content.ComponentName
+import android.content.SharedPreferences
 import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
@@ -135,6 +136,13 @@ class MainActivity : ComponentActivity() {
     private var duration by mutableLongStateOf(0L)
     private var eqEngine: NativeEqEngine? = null
     private var dspEngine: NativeDspEngine? = null
+    private var attachedEqSessionId = 0
+    private var attachedDspSessionId = 0
+    private var eqParametricActive = false
+    private var parametricFrequencies: List<Float> = emptyList()
+    private var parametricGains: List<Float> = emptyList()
+    private var parametricQs: List<Float> = emptyList()
+    private var audioSessionPrefsListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
     private var showDsp by mutableStateOf(false)
     private var showLyricsControls by mutableStateOf(false)
     private var currentTrackIndex by mutableIntStateOf(0)
@@ -235,6 +243,13 @@ class MainActivity : ComponentActivity() {
         restoreLibrary()
         restorePlayHistory()
         limiterEnabled = getSharedPreferences("shyntax_dsp", MODE_PRIVATE).getBoolean("limiter_enabled", false)
+        loadAudioEffectSettings()
+        val audioSessionPrefs = getSharedPreferences("shyntax_audio", MODE_PRIVATE)
+        audioSessionPrefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == "audio_session_id") {
+                runOnUiThread { syncAudioEffects() }
+            }
+        }.also { audioSessionPrefs.registerOnSharedPreferenceChangeListener(it) }
         val outputManager = getSystemService(AUDIO_SERVICE) as AudioManager
         outputDeviceCallback = object : AudioDeviceCallback() {
             override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
@@ -262,7 +277,7 @@ class MainActivity : ComponentActivity() {
             applyPlaybackParameters()
             controller?.let { registerPlaybackListener(it) }
             val sessionId = getSharedPreferences("shyntax_audio", MODE_PRIVATE).getInt("audio_session_id", 0)
-            if (sessionId > 0) setupEqualizer(sessionId)
+            if (sessionId > 0) syncAudioEffects(sessionId)
             // Keep an existing MediaSession queue intact. Restore the last track only
             // when the service/player was recreated and its queue is empty.
             if (controller?.mediaItemCount == 0) restoreLastPlayback()
@@ -364,43 +379,54 @@ class MainActivity : ComponentActivity() {
                     onLimiterChange = { enabled -> limiterEnabled = enabled; getSharedPreferences("shyntax_dsp", MODE_PRIVATE).edit().putBoolean("limiter_enabled", enabled).apply() },
                     onDspChange = { bass, treble, width, loudness ->
                         dspBass = bass; dspTreble = treble; dspWidth = width; dspLoudness = loudness
-                        dspEngine?.apply(bass, width, loudness)
-                        eqEngine?.applyTreble(treble)
-                        if (treble != 0) { eqEnabled = true; eqEngine?.setEnabled(true); saveEqSettings() }
+                        if (treble != 0) { eqEnabled = true; saveEqSettings() }
                         getSharedPreferences("shyntax_dsp", MODE_PRIVATE).edit()
                             .putInt("bass", bass).putInt("treble", treble).putInt("width", width)
                             .putInt("loudness", loudness).apply()
+                        syncAudioEffects()
                     },
                     onReverbChange = { settings ->
                         reverbSettings = settings
-                        dspEngine?.applyReverb(settings)
                         getSharedPreferences("shyntax_dsp", MODE_PRIVATE).edit()
                             .putBoolean("reverb_on", settings.enabled)
                             .putFloat("reverb_damp", settings.damp).putFloat("reverb_filter", settings.filter)
                             .putFloat("reverb_decay", settings.decay).putFloat("reverb_predelay", settings.preDelay)
                             .putFloat("reverb_predelay_mix", settings.preDelayMix).putFloat("reverb_size", settings.size)
                             .putFloat("reverb_mix", settings.mix).apply()
+                        syncAudioEffects()
                     },
-                    onEqToggle = { enabled -> eqEnabled = enabled; eqEngine?.setEnabled(enabled); saveEqSettings() },
-                    onEqBandCount = { count -> eqBandCount = count; eqEngine?.applyGraphic(eqLevels.toList(), count); eqEngine?.setPreamp(eqPreamp); eqEngine?.applyTreble(dspTreble); saveEqSettings() },
-                    onEqPreampChange = { value -> eqPreamp = value.coerceIn(-12f, 12f); eqEngine?.setPreamp(eqPreamp); saveEqSettings() },
+                    onEqToggle = { enabled ->
+                        eqEnabled = enabled
+                        saveEqSettings()
+                        syncAudioEffects()
+                    },
+                    onEqBandCount = { count ->
+                        eqBandCount = count
+                        eqParametricActive = false
+                        saveEqSettings()
+                        syncAudioEffects()
+                    },
+                    onEqPreampChange = { value ->
+                        eqPreamp = value.coerceIn(-12f, 12f)
+                        saveEqSettings()
+                        syncAudioEffects()
+                    },
                     onEqBassBoostChange = { value ->
                         dspBass = value.coerceIn(0, 100)
-                        dspEngine?.apply(dspBass, dspWidth, dspLoudness)
                         getSharedPreferences("shyntax_dsp", MODE_PRIVATE).edit().putInt("bass", dspBass).apply()
+                        syncAudioEffects()
                     },
                     onEqCustomPresetApply = { values ->
                         values.take(31).forEachIndexed { i, v -> eqLevels[i] = v.coerceIn(-12f, 12f) }
-                        eqEngine?.applyGraphic(eqLevels.toList(), eqBandCount)
-                        eqEngine?.setPreamp(eqPreamp)
-                        eqEngine?.applyTreble(dspTreble)
+                        eqParametricActive = false
                         saveEqSettings()
+                        syncAudioEffects()
                     },
                     onEqChange = { index, value ->
                         if (index in eqLevels.indices) eqLevels[index] = value
-                        eqEngine?.applyGraphic(eqLevels.toList(), eqBandCount)
-                        eqEngine?.applyTreble(dspTreble)
+                        eqParametricActive = false
                         saveEqSettings()
+                        syncAudioEffects()
                     },
                     onEqPreset = { preset ->
                         val values = when (preset) {
@@ -420,16 +446,18 @@ class MainActivity : ComponentActivity() {
                             val fraction = scaled - low
                             eqLevels[i] = values[low] + (values[high] - values[low]) * fraction
                         }
-                        eqEngine?.applyGraphic(eqLevels.toList(), eqBandCount)
-                        eqEngine?.setPreamp(eqPreamp)
-                        eqEngine?.applyTreble(dspTreble)
+                        eqParametricActive = false
                         saveEqSettings()
+                        syncAudioEffects()
                     },
                     onParametricApply = { frequencies, gains, qs ->
-                        eqEngine?.applyParametric(frequencies, gains, qs)
-                        eqEngine?.applyTreble(dspTreble)
+                        eqParametricActive = true
+                        parametricFrequencies = frequencies
+                        parametricGains = gains
+                        parametricQs = qs
                         eqEnabled = true
-                        eqEngine?.setEnabled(true)
+                        saveEqSettings()
+                        syncAudioEffects()
                     }
                 )
             }
@@ -763,10 +791,7 @@ class MainActivity : ComponentActivity() {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 playing = isPlaying
                 if (!isPlaying) persistLastPlayback(player)
-                if (eqEngine == null) {
-                    val id = getSharedPreferences("shyntax_audio", MODE_PRIVATE).getInt("audio_session_id", 0)
-                    if (id > 0) setupEqualizer(id)
-                }
+                syncAudioEffects()
             }
             override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
                 currentTitle = mediaMetadata.title?.toString() ?: "SHYNTAX AUDIO"
@@ -933,41 +958,107 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun setupEqualizer(sessionId: Int) {
-        runCatching {
-            eqEngine?.release()
-            eqEngine = NativeEqEngine(sessionId)
-            dspEngine?.release()
-            dspEngine = NativeDspEngine(sessionId)
-            val dspPrefs = getSharedPreferences("shyntax_dsp", MODE_PRIVATE)
-            dspBass = dspPrefs.getInt("bass", 0).coerceIn(0, 100)
-            dspTreble = dspPrefs.getInt("treble", 0).coerceIn(-12, 12)
-            dspWidth = dspPrefs.getInt("width", 0).coerceIn(0, 100)
-            dspLoudness = dspPrefs.getInt("loudness", 0).coerceIn(0, 1000)
-            reverbSettings = ReverbSettings(
-                enabled = dspPrefs.getBoolean("reverb_on", false),
-                damp = dspPrefs.getFloat("reverb_damp", 0f).coerceIn(0f, 1f),
-                filter = dspPrefs.getFloat("reverb_filter", 0f).coerceIn(0f, 1f),
-                decay = dspPrefs.getFloat("reverb_decay", 0f).coerceIn(0f, 1f),
-                preDelay = dspPrefs.getFloat("reverb_predelay", 0f).coerceIn(0f, 1f),
-                preDelayMix = dspPrefs.getFloat("reverb_predelay_mix", 0f).coerceIn(0f, 1f),
-                size = dspPrefs.getFloat("reverb_size", 0f).coerceIn(0f, 1f),
-                mix = dspPrefs.getFloat("reverb_mix", 0f).coerceIn(0f, 1f)
-            )
-            dspEngine?.apply(dspBass, dspWidth, dspLoudness)
-            dspEngine?.applyReverb(reverbSettings)
-            val prefs = getSharedPreferences("shyntax_eq", MODE_PRIVATE)
-            eqEnabled = prefs.getBoolean("enabled", false)
-            eqBandCount = 31
-            eqPreamp = prefs.getFloat("preamp", 0f).coerceIn(-12f, 12f)
-            prefs.edit().putInt("band_count", 31).apply()
-            eqEngine?.setPreamp(eqPreamp)
-            val saved = prefs.getString("levels", null)?.split(",")?.mapNotNull { it.toFloatOrNull() }
-            if (saved != null && saved.size == 31) saved.forEachIndexed { i, v -> eqLevels[i] = v.coerceIn(-12f, 12f) }
-            eqEngine?.applyGraphic(eqLevels.toList(), eqBandCount)
-            eqEngine?.applyTreble(dspTreble)
-            eqEngine?.setEnabled(eqEnabled)
-        }.onFailure { eqEnabled = false }
+    private fun loadAudioEffectSettings() {
+        val dspPrefs = getSharedPreferences("shyntax_dsp", MODE_PRIVATE)
+        dspBass = dspPrefs.getInt("bass", 0).coerceIn(0, 100)
+        dspTreble = dspPrefs.getInt("treble", 0).coerceIn(-12, 12)
+        dspWidth = dspPrefs.getInt("width", 0).coerceIn(0, 100)
+        dspLoudness = dspPrefs.getInt("loudness", 0).coerceIn(0, 1000)
+        reverbSettings = ReverbSettings(
+            enabled = dspPrefs.getBoolean("reverb_on", false),
+            damp = dspPrefs.getFloat("reverb_damp", 0f).coerceIn(0f, 1f),
+            filter = dspPrefs.getFloat("reverb_filter", 0f).coerceIn(0f, 1f),
+            decay = dspPrefs.getFloat("reverb_decay", 0f).coerceIn(0f, 1f),
+            preDelay = dspPrefs.getFloat("reverb_predelay", 0f).coerceIn(0f, 1f),
+            preDelayMix = dspPrefs.getFloat("reverb_predelay_mix", 0f).coerceIn(0f, 1f),
+            size = dspPrefs.getFloat("reverb_size", 0f).coerceIn(0f, 1f),
+            mix = dspPrefs.getFloat("reverb_mix", 0f).coerceIn(0f, 1f)
+        )
+        val prefs = getSharedPreferences("shyntax_eq", MODE_PRIVATE)
+        eqEnabled = prefs.getBoolean("enabled", false)
+        eqBandCount = 31
+        eqPreamp = prefs.getFloat("preamp", 0f).coerceIn(-12f, 12f)
+        prefs.edit().putInt("band_count", 31).apply()
+        val saved = prefs.getString("levels", null)?.split(",")?.mapNotNull { it.toFloatOrNull() }
+        if (saved != null && saved.size == 31) saved.forEachIndexed { i, v -> eqLevels[i] = v.coerceIn(-12f, 12f) }
+    }
+
+    private fun hasNonFlatEq(): Boolean {
+        if (kotlin.math.abs(eqPreamp) >= 0.01f || dspTreble != 0) return true
+        if (eqParametricActive) return parametricGains.any { kotlin.math.abs(it) >= 0.01f }
+        return if (eqBandCount == 31) {
+            eqLevels.take(31).any { kotlin.math.abs(it) >= 0.01f }
+        } else {
+            (0 until 10).any { i ->
+                kotlin.math.abs(eqLevels.getOrElse((i * 30 / 9).coerceIn(0, 30)) { 0f }) >= 0.01f
+            }
+        }
+    }
+
+    private fun hasActiveDsp(): Boolean {
+        return dspBass > 0 || dspWidth > 0 || dspLoudness > 0 || reverbSettings.enabled
+    }
+
+    private fun releaseEqEngine() {
+        eqEngine?.release()
+        eqEngine = null
+        attachedEqSessionId = 0
+    }
+
+    private fun releaseDspEngine() {
+        dspEngine?.release()
+        dspEngine = null
+        attachedDspSessionId = 0
+    }
+
+    /**
+     * Attaches session effects only when at least one effect is active/non-flat;
+     * when processing is off/zero/flat, releases the native effects completely so
+     * playback remains on the plain output path.
+     */
+    private fun syncAudioEffects(
+        sessionId: Int = getSharedPreferences("shyntax_audio", MODE_PRIVATE).getInt("audio_session_id", 0)
+    ) {
+        if (sessionId > 0 && hasActiveDsp()) {
+            runCatching {
+                if (dspEngine == null || attachedDspSessionId != sessionId) {
+                    releaseDspEngine()
+                    dspEngine = NativeDspEngine(sessionId)
+                    attachedDspSessionId = sessionId
+                }
+                dspEngine?.apply(dspBass, dspWidth, dspLoudness)
+                dspEngine?.applyReverb(reverbSettings)
+            }.onFailure {
+                releaseDspEngine()
+            }
+        } else {
+            releaseDspEngine()
+        }
+
+        if (sessionId > 0 && eqEnabled && hasNonFlatEq()) {
+            runCatching {
+                if (eqEngine == null || attachedEqSessionId != sessionId) {
+                    releaseEqEngine()
+                    eqEngine = NativeEqEngine(sessionId)
+                    attachedEqSessionId = sessionId
+                }
+                eqEngine?.let { engine ->
+                    engine.setPreamp(eqPreamp)
+                    if (eqParametricActive) {
+                        engine.applyParametric(parametricFrequencies, parametricGains, parametricQs)
+                    } else {
+                        engine.applyGraphic(eqLevels.toList(), eqBandCount)
+                    }
+                    engine.applyTreble(dspTreble)
+                    engine.setEnabled(true)
+                }
+            }.onFailure {
+                releaseEqEngine()
+                eqEnabled = false
+            }
+        } else {
+            releaseEqEngine()
+        }
     }
 
     private fun saveEqSettings() {
@@ -1206,8 +1297,12 @@ class MainActivity : ComponentActivity() {
         outputDeviceCallback?.let {
             (getSystemService(AUDIO_SERVICE) as AudioManager).unregisterAudioDeviceCallback(it)
         }
-        eqEngine?.release()
-        dspEngine?.release()
+        audioSessionPrefsListener?.let {
+            getSharedPreferences("shyntax_audio", MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(it)
+        }
+        audioSessionPrefsListener = null
+        releaseEqEngine()
+        releaseDspEngine()
         visualizerEngine?.stop()
         controller?.release()
         super.onDestroy()

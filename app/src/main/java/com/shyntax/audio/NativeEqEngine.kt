@@ -80,6 +80,7 @@ class NativeEqEngine(audioSessionId: Int) {
     }
 
     fun release() {
+        runCatching { effect.enabled = false }
         runCatching { effect.release() }
     }
 }
