@@ -26,6 +26,7 @@ import android.provider.OpenableColumns
 import android.provider.MediaStore
 import androidx.documentfile.provider.DocumentFile
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.lifecycleScope
@@ -61,6 +62,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.Image
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.media3.common.MediaItem
@@ -124,6 +126,10 @@ private fun formatDurationMs(ms: Long): String {
 class MainActivity : ComponentActivity() {
     private var controller: MediaController? = null
     private val tracks = mutableStateListOf<Track>()
+    // False until restoreLibrary() has merged the saved library, so the
+    // start screen is not decided while `tracks` is still empty only
+    // because the restore has not finished yet.
+    private var libraryRestoreFinished by mutableStateOf(false)
     private val playbackQueue = mutableStateListOf<Track>()
     private val recentTrackUris = mutableStateListOf<String>()
     private var abRepeatStart by mutableStateOf<Long?>(null)
@@ -317,7 +323,8 @@ class MainActivity : ComponentActivity() {
                 onBackground = Color.White, onSurface = Color.White
             )) {
                 AudioHome(
-                    tracks = tracks.toList(), recentTrackUris = recentTrackUris.toList(), title = currentTitle, playing = playing,
+                    tracks = tracks.toList(), libraryRestoreFinished = libraryRestoreFinished,
+                    recentTrackUris = recentTrackUris.toList(), title = currentTitle, playing = playing,
                     position = position, duration = duration,
                     playingTrackIndex = currentTrackIndex, shuffleEnabled = shuffleEnabled, repeatMode = repeatMode,
                     onToggleShuffle = { controller?.let { it.shuffleModeEnabled = !it.shuffleModeEnabled } },
@@ -1209,18 +1216,29 @@ class MainActivity : ComponentActivity() {
             .orEmpty()
             .toList()
 
-        lifecycleScope.launch {
-            val restored = withContext(Dispatchers.IO) {
-                saved.mapNotNull { value ->
-                    val uri = runCatching { Uri.parse(value) }.getOrNull() ?: return@mapNotNull null
-                    runCatching { readTrack(uri) }.getOrNull()
-                }
-            }
+        if (saved.isEmpty()) {
+            libraryRestoreFinished = true
+            return
+        }
 
-            // Merge instead of replacing: a user may import files while restore is running.
-            val existingUris = tracks.mapTo(mutableSetOf()) { it.uri.toString() }
-            restored.forEach { track ->
-                if (existingUris.add(track.uri.toString())) tracks.add(track)
+        lifecycleScope.launch {
+            try {
+                val restored = withContext(Dispatchers.IO) {
+                    saved.mapNotNull { value ->
+                        val uri = runCatching { Uri.parse(value) }.getOrNull() ?: return@mapNotNull null
+                        runCatching { readTrack(uri) }.getOrNull()
+                    }
+                }
+
+                // Merge instead of replacing: a user may import files while restore is running.
+                val existingUris = tracks.mapTo(mutableSetOf()) { it.uri.toString() }
+                restored.forEach { track ->
+                    if (existingUris.add(track.uri.toString())) tracks.add(track)
+                }
+            } finally {
+                // Even if the restore fails, the start screen must be
+                // decided from whatever library there is, not wait forever.
+                libraryRestoreFinished = true
             }
         }
     }
@@ -1309,9 +1327,40 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+/**
+ * First-run / empty-library state. One clear call to action: pick the music
+ * folder in a single tap, which reuses the existing folder picker and scan
+ * flow. Importing individual files stays available as a quiet secondary path.
+ */
+@Composable
+private fun EmptyLibrary(onChooseMusicFolder: () -> Unit, onImport: () -> Unit) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 18.dp)
+    ) {
+        Icon(Icons.Default.LibraryMusic, null, tint = Ice, modifier = Modifier.size(54.dp))
+        Spacer(Modifier.height(12.dp))
+        Text("Perpustakaan masih kosong", color = Color.White, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "Pilih folder tempat lagu-lagumu disimpan. Shyntax akan memindainya sekali, " +
+                "lalu semua lagu di folder itu muncul di sini dan siap diputar.",
+            color = Color.LightGray, fontSize = 12.sp, textAlign = TextAlign.Center
+        )
+        Spacer(Modifier.height(16.dp))
+        Button(onClick = onChooseMusicFolder) {
+            Icon(Icons.Default.Folder, null)
+            Spacer(Modifier.width(8.dp))
+            Text("Pilih folder musik")
+        }
+        Spacer(Modifier.height(4.dp))
+        TextButton(onClick = onImport) { Text("atau pilih file audio", color = Ice) }
+    }
+}
+
 @Composable
 private fun AudioHome(
-    tracks: List<Track>, recentTrackUris: List<String>, title: String, playing: Boolean, position: Long, duration: Long,
+    tracks: List<Track>, libraryRestoreFinished: Boolean, recentTrackUris: List<String>, title: String, playing: Boolean, position: Long, duration: Long,
     playingTrackIndex: Int, shuffleEnabled: Boolean, repeatMode: Int,
     onToggleShuffle: () -> Unit, onCycleRepeat: () -> Unit,
     abRepeatStart: Long?, abRepeatEnd: Long?, onSetAbStart: () -> Unit, onSetAbEnd: () -> Unit, onClearAbRepeat: () -> Unit,
@@ -1351,7 +1400,23 @@ private fun AudioHome(
         screenHeightDp < 800 -> 0.70f
         else -> 0.80f
     }
-    var showLibrary by remember { mutableStateOf(false) }
+    // Start screen: decided only once the saved library has been restored.
+    // A filled library lands on Now Playing; an empty one opens straight on
+    // the library, where the empty state offers the one-tap folder picker.
+    // While the restore is still running the screen is Now Playing, never
+    // the library just because `tracks` has not been filled yet. Once the
+    // user navigates manually, that choice sticks.
+    var showLibraryChoice by remember { mutableStateOf<Boolean?>(null) }
+    // Lock the start-screen decision the moment the restore finishes, so
+    // importing into an empty library (or emptying a filled one) later in
+    // the same session never flips the screen by itself. A manual choice
+    // made while the restore was still running is kept as-is.
+    LaunchedEffect(libraryRestoreFinished) {
+        if (libraryRestoreFinished && showLibraryChoice == null) {
+            showLibraryChoice = tracks.isEmpty()
+        }
+    }
+    val showLibrary = showLibraryChoice ?: (libraryRestoreFinished && tracks.isEmpty())
     var tab by remember { mutableStateOf("Beranda") }
     var query by remember { mutableStateOf("") }
     var groupFilter by remember { mutableStateOf<String?>(null) }
@@ -1389,10 +1454,44 @@ private fun AudioHome(
                 .edit().putString("data", json.toString()).apply()
         }
     }
-    LaunchedEffect(showLibrary) {
-        if (showLibrary) {
-            tab = "Beranda"; groupFilter = null; favoritesOnly = false
-            hierarchyPath = null; openPlaylist = null; pickingForPlaylist = false
+    // Library position (tab, group filter, favorites, hierarchy path, open
+    // playlist) is intentionally kept when leaving and re-entering the
+    // library, so the user returns to where they were.
+    val hierarchyRootPath = remember(tracks) {
+        val allPaths = tracks.map { it.folderPath }.filter { it.isNotBlank() }.distinct()
+        if (allPaths.isEmpty()) "" else {
+            var prefix = allPaths.first()
+            for (p in allPaths) {
+                var i = 0
+                while (i < prefix.length && i < p.length && prefix[i] == p[i]) i++
+                prefix = prefix.substring(0, i)
+            }
+            if (allPaths.any { it == prefix }) prefix
+            else prefix.substringBeforeLast('/', missingDelimiterValue = prefix)
+        }
+    }
+    // Back moves up one library level at a time instead of leaving the app:
+    // picking songs -> playlist -> playlist list -> category -> library home
+    // -> Now Playing. Dialogs handle their own Back press.
+    BackHandler(enabled = showLibrary) {
+        when {
+            pickingForPlaylist -> pickingForPlaylist = false
+            openPlaylist != null -> openPlaylist = null
+            query.isNotBlank() -> query = ""
+            tab == "Hirarki" && hierarchyPath != null && hierarchyPath != hierarchyRootPath -> {
+                val parent = hierarchyPath!!.substringBeforeLast('/', missingDelimiterValue = hierarchyRootPath)
+                hierarchyPath = if (parent.length < hierarchyRootPath.length) hierarchyRootPath else parent
+            }
+            groupFilter != null -> groupFilter = null
+            favoritesOnly -> {
+                favoritesOnly = false
+                if (tab == "Lagu") tab = "Beranda"
+            }
+            tab != "Beranda" -> {
+                tab = "Beranda"
+                hierarchyPath = null
+            }
+            else -> showLibraryChoice = false
         }
     }
     var showSettings by remember { mutableStateOf(false) }
@@ -1499,7 +1598,7 @@ private fun AudioHome(
         ShyntaxSettingsDialog(
             versionName = BuildConfig.VERSION_NAME,
             onDismiss = { showSettings = false },
-            onOpenLibrary = { showSettings = false; showLibrary = true },
+            onOpenLibrary = { showSettings = false; showLibraryChoice = true },
             onSleepTimer = { showSettings = false; showSleepTimer = true },
             onOpenEqualizer = { showSettings = false; eqInitialTab = 0; onShowEqualizer(true) },
             onOpenDsp = { showSettings = false; onShowDsp(true) },
@@ -1558,7 +1657,7 @@ private fun AudioHome(
                 }
                 Text("MUSIC LIBRARY", color = MutedText, fontSize = 10.sp, letterSpacing = 1.6.sp)
             }
-            IconButton(onClick = { showLibrary = false }) {
+            IconButton(onClick = { showLibraryChoice = false }) {
                 Icon(Icons.Default.Album, "Kembali ke Now Playing", tint = Ice)
             }
             IconButton(onClick = { onShowAudioOutputSettings(true) }) {
@@ -1675,16 +1774,11 @@ private fun AudioHome(
             )
             LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 if (tracks.isEmpty()) item {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth().padding(vertical = 18.dp)) {
-                        Icon(Icons.Default.LibraryMusic, null, tint = Ice, modifier = Modifier.size(54.dp))
-                        Spacer(Modifier.height(12.dp))
-                        Text("Perpustakaan masih kosong", color = Color.White, fontWeight = FontWeight.SemiBold)
-                        Text("Tambahkan lagu dari penyimpanan perangkat", color = Color.LightGray, fontSize = 12.sp)
-                        Spacer(Modifier.height(16.dp))
-                        Button(onClick = onImport) { Text("Pilih file audio") }
-                    }
+                    EmptyLibrary(onChooseMusicFolder = onChooseMusicFolder, onImport = onImport)
                 }
-                items(categories) { category ->
+                // With no songs yet the category list is all zeroes and dead ends,
+                // so the empty state above stands alone until the first scan lands.
+                items(if (tracks.isEmpty()) emptyList() else categories) { category ->
                     Row(
                         Modifier.fillMaxWidth().clickable { category.action() }.padding(vertical = 9.dp),
                         verticalAlignment = Alignment.CenterVertically
@@ -1799,17 +1893,7 @@ private fun AudioHome(
             }
         } else if (tab == "Hirarki") {
             val allPaths = remember(tracks) { tracks.map { it.folderPath }.filter { it.isNotBlank() }.distinct() }
-            val rootPath = remember(allPaths) {
-                if (allPaths.isEmpty()) "" else {
-                    var prefix = allPaths.first()
-                    for (p in allPaths) {
-                        var i = 0
-                        while (i < prefix.length && i < p.length && prefix[i] == p[i]) i++
-                        prefix = prefix.substring(0, i)
-                    }
-                    if (allPaths.any { it == prefix }) prefix else prefix.substringBeforeLast('/', missingDelimiterValue = prefix)
-                }
-            }
+            val rootPath = hierarchyRootPath
             val currentPath = hierarchyPath ?: rootPath
             val childFolders = remember(tracks, currentPath) {
                 allPaths.filter { it != currentPath && it.startsWith(currentPath + "/") }
@@ -1860,14 +1944,7 @@ private fun AudioHome(
             }
         } else if (tracks.isEmpty()) {
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(Icons.Default.LibraryMusic, null, tint = Ice, modifier = Modifier.size(54.dp))
-                    Spacer(Modifier.height(12.dp))
-                    Text("Perpustakaan masih kosong", color = Color.White, fontWeight = FontWeight.SemiBold)
-                    Text("Tambahkan lagu dari penyimpanan perangkat", color = Color.LightGray, fontSize = 12.sp)
-                    Spacer(Modifier.height(16.dp))
-                    Button(onClick = onImport) { Text("Pilih file audio") }
-                }
+                EmptyLibrary(onChooseMusicFolder = onChooseMusicFolder, onImport = onImport)
             }
         } else if (tab in listOf("Album", "Artis", "Artis Album", "Aliran", "Tahun", "Komposer", "Folder") && groupFilter == null && !favoritesOnly) {
             val groups = when (tab) {
@@ -1986,7 +2063,7 @@ private fun AudioHome(
         }
         ShyntaxBottomBar(
             selected = "Pustaka",
-            onPlayer = { showLibrary = false },
+            onPlayer = { showLibraryChoice = false },
             onLibrary = {},
             onLyrics = { onShowLyricsControls(true) },
             onAudio = { onShowAudioOutputSettings(true) }
@@ -2025,7 +2102,7 @@ private fun AudioHome(
                         var menuExpanded by remember { mutableStateOf(false) }
                         IconButton(onClick = { menuExpanded = true }) { Icon(Icons.Default.MoreVert, "Menu", tint = Color.White) }
                         DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
-                            DropdownMenuItem(text = { Text("Pustaka Musik") }, onClick = { menuExpanded = false; showLibrary = true })
+                            DropdownMenuItem(text = { Text("Pustaka Musik") }, onClick = { menuExpanded = false; showLibraryChoice = true })
                             DropdownMenuItem(text = { Text("Pengaturan Output Audio") }, onClick = { menuExpanded = false; onShowAudioOutputSettings(true) })
                             DropdownMenuItem(text = { Text("Visualizer") }, onClick = { menuExpanded = false; onShowVisualizer(true) })
                             DropdownMenuItem(text = { Text("Equalizer") }, onClick = { menuExpanded = false; onShowEqualizer(true) })
@@ -2064,7 +2141,7 @@ private fun AudioHome(
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                     listOf(
                         Triple("EQUALIZER", Icons.Default.Tune) { onShowEqualizer(true) },
-                        Triple("DAFTAR", Icons.Default.QueueMusic) { showLibrary = true },
+                        Triple("DAFTAR", Icons.Default.QueueMusic) { showLibraryChoice = true },
                         Triple("LIRIK", Icons.Default.Lyrics) { onShowLyricsControls(true) },
                         Triple("TIMER", Icons.Default.Timer) { showSleepTimer = true },
                         Triple("VISUAL", Icons.Default.Waves) { onShowVisualizer(true) }
@@ -2165,7 +2242,7 @@ private fun AudioHome(
                     }
                 }
                 Spacer(Modifier.weight(1f, fill = true))
-                ShyntaxBottomBar(selected = "Pemutar", onPlayer = {}, onLibrary = { showLibrary = true },
+                ShyntaxBottomBar(selected = "Pemutar", onPlayer = {}, onLibrary = { showLibraryChoice = true },
                     onLyrics = { onShowLyricsControls(true) }, onAudio = { onShowAudioOutputSettings(true) })
             }
         }

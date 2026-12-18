@@ -12,6 +12,9 @@ android {
         targetSdk = 35
         versionCode = 20
         versionName = "1.6.0"
+        // Batch 1+2 automated tests (instrumented). Test-only setting; it
+        // does not change the shipped app.
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     signingConfigs {
         create("release") {
@@ -37,6 +40,12 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
+    testOptions {
+        unitTests {
+            // Robolectric Compose tests need the merged Android resources.
+            isIncludeAndroidResources = true
+        }
+    }
 }
 dependencies {
     implementation(platform("androidx.compose:compose-bom:2024.12.01"))
@@ -59,4 +68,29 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.google.guava:guava:33.3.1-android")
     debugImplementation("androidx.compose.ui:ui-tooling")
+
+    // Batch 1+2 automated tests. There is no gradle/libs.versions.toml in
+    // this project (checked before adding anything), dependencies are inline
+    // above, and none of these test artifacts existed yet, so nothing is
+    // duplicated. AGP stays at 8.7.3 and Kotlin at 2.0.21 (root build file);
+    // no production dependency or plugin version is changed. Compose test
+    // artifacts take their version from the same compose-bom as production.
+    testImplementation(platform("androidx.compose:compose-bom:2024.12.01"))
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation("androidx.test.ext:junit:1.2.1")
+    testImplementation("androidx.test:core-ktx:1.6.1")
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    testImplementation("androidx.compose.ui:ui-test")
+
+    androidTestImplementation(platform("androidx.compose:compose-bom:2024.12.01"))
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test:core-ktx:1.6.1")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test:rules:1.6.1")
+    androidTestImplementation("androidx.test.espresso:espresso-core:3.6.1")
+    androidTestImplementation("androidx.test.espresso:espresso-intents:3.6.1")
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+    androidTestImplementation("androidx.compose.ui:ui-test")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }
