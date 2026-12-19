@@ -154,8 +154,8 @@ internal object LibraryTestSeed {
         val prefs = activity.getSharedPreferences("shyntax_library", Context.MODE_PRIVATE)
             .getStringSet("track_uris", emptySet())
         println("DIAG[$label] finishing=${activity.isFinishing} backCallbacks=$callbacks savedTrackUris=$prefs")
-        println("DIAG[$label] semantics:
-" + runCatching { rule.onRoot().printToString() }.getOrElse { "unreadable: $it" })
+        println("DIAG[$label] semantics:")
+        println(runCatching { rule.onRoot().printToString() }.getOrElse { "unreadable: $it" })
     }
 }
 
