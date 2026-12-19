@@ -115,14 +115,31 @@ internal object LibraryTestSeed {
      * clock manually and stepping a bounded number of frames, draining
      * the main looper between them, lets the one recomposition the
      * mutation caused actually run.
+     *
+     * The looper has to be advanced in time, not merely drained. This
+     * activity calls setContent itself in onCreate, so its recomposer is
+     * the window recomposer driven by the real Choreographer, while
+     * createEmptyComposeRule's mainClock is a separate test clock that
+     * does not drive that recomposer. A state write therefore schedules a
+     * Choreographer frame callback at the next vsync, in the paused
+     * looper's future. idle() only runs work that is already due, so run
+     * #212 left every one of those frames pending: all seven Back cases
+     * and the picker case asserted against the screen from before the
+     * mutation, unchanged. That the picker case failed the same way is
+     * what rules the Back handler out — b2 never presses Back, and the
+     * two paths share nothing except this settle.
+     *
+     * idleFor() moves the looper clock forward, so the pending frame
+     * actually runs. The advance stays bounded on purpose: running the
+     * queue to its end would never return, because the playback ticker
+     * reschedules itself every 400 ms forever.
      */
     fun settleAfterExternalChange(rule: ComposeTestRule) {
         rule.mainClock.autoAdvance = false
         repeat(10) {
-            shadowOf(Looper.getMainLooper()).idle()
             rule.mainClock.advanceTimeByFrame()
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(100))
         }
-        shadowOf(Looper.getMainLooper()).idle()
     }
 }
 

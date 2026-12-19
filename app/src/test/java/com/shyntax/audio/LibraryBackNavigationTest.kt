@@ -73,6 +73,14 @@ class LibraryBackNavigationTest {
         // LibraryTestSeed.settleAfterExternalChange.
         composeRule.mainClock.autoAdvance = false
         composeRule.runOnUiThread { activity.onBackPressedDispatcher.onBackPressed() }
+        // If no BackHandler callback were registered or enabled, the
+        // dispatcher's fallback would finish the activity. Asserting this
+        // here separates "Back never reached the handler" from "the handler
+        // ran but the frame was never drawn" in any future CI failure.
+        org.junit.Assert.assertFalse(
+            "Back fell through to the dispatcher fallback and finished the activity",
+            activity.isFinishing
+        )
         LibraryTestSeed.settleAfterExternalChange(composeRule)
     }
 
