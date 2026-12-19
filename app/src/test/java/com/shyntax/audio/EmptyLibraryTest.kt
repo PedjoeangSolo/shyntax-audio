@@ -24,10 +24,12 @@ import org.junit.Ignore
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.Robolectric
+import androidx.test.core.app.ActivityScenario
+import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.printToString
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
-import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowApplication
 
@@ -82,7 +84,7 @@ internal object LibraryTestSeed {
             .commit()
     }
 
-    fun launch(trackUris: List<String>): ActivityController<MainActivity> {
+    fun launch(trackUris: List<String>): ActivityScenario<MainActivity> {
         seed(ApplicationProvider.getApplicationContext(), trackUris)
         // MainActivity.onCreate() binds PlaybackService through
         // MediaController.Builder().buildAsync(). Robolectric does not
@@ -96,50 +98,64 @@ internal object LibraryTestSeed {
         // the library UI under test never needed playback anyway.
         ShadowApplication.getInstance()
             .declareActionUnbindable("androidx.media3.session.MediaSessionService")
-        return Robolectric.buildActivity(MainActivity::class.java).setup()
+        // ActivityScenario, not Robolectric.buildActivity().setup(): the
+        // empty Compose rule is designed for a scenario the test launches
+        // itself, and the scenario attaches the real window the way
+        // AndroidX expects. buildActivity().setup() left external state
+        // writes (Back, picker result) never reaching a frame, while
+        // Compose test actions still worked (runs #211-#213).
+        return ActivityScenario.launch(MainActivity::class.java)
     }
 
     /**
-     * Settles the UI after a state change that did not come through a
-     * Compose test action (a Back press dispatched to the activity, a
-     * picker result delivered through the shadow).
+     * Settles after a state change that did not come through a Compose
+     * test action (Back dispatched to the activity, a picker result).
      *
-     * The library itself has no infinite animation. What it does have is
-     * MainActivity's playback ticker, a lifecycleScope loop that delays
-     * 400 ms forever, and a search field that takes focus when the node
-     * that had it leaves the tree. With the test clock auto-advancing,
-     * waitForIdle() after an external mutation keeps finding that loop
-     * rescheduled on the paused main looper and never calls the app idle:
-     * run #211 failed all seven Back cases and the import case that way,
-     * while every case driven only by performClick passed. Taking the
-     * clock manually and stepping a bounded number of frames, draining
-     * the main looper between them, lets the one recomposition the
-     * mutation caused actually run.
+     * Runs #211-#213 ruled the manual-clock approaches out: taking
+     * mainClock.autoAdvance off and stepping frames, with idle() or
+     * idleFor() between them, left the screen exactly as it was before
+     * the mutation in all eight external cases. The reason is the
+     * snapshot, not the looper clock. A write outside a Compose test
+     * action only lands in the global snapshot; nothing invalidates a
+     * scope until apply notifications are sent, and in a paused
+     * Robolectric looper the GlobalSnapshotManager coroutine that would
+     * normally send them is queued on the Choreographer dispatcher.
+     * Compose test actions hide this because their own synchronization
+     * flushes notifications first, which is why every performClick case
+     * passed throughout.
      *
-     * The looper has to be advanced in time, not merely drained. This
-     * activity calls setContent itself in onCreate, so its recomposer is
-     * the window recomposer driven by the real Choreographer, while
-     * createEmptyComposeRule's mainClock is a separate test clock that
-     * does not drive that recomposer. A state write therefore schedules a
-     * Choreographer frame callback at the next vsync, in the paused
-     * looper's future. idle() only runs work that is already due, so run
-     * #212 left every one of those frames pending: all seven Back cases
-     * and the picker case asserted against the screen from before the
-     * mutation, unchanged. That the picker case failed the same way is
-     * what rules the Back handler out — b2 never presses Back, and the
-     * two paths share nothing except this settle.
-     *
-     * idleFor() moves the looper clock forward, so the pending frame
-     * actually runs. The advance stays bounded on purpose: running the
-     * queue to its end would never return, because the playback ticker
-     * reschedules itself every 400 ms forever.
+     * So flush the snapshot explicitly, then hand synchronization back
+     * to the rule: waitForIdle() drives the Robolectric idling strategy,
+     * which drains recomposer, snapshot and frame awaiters together.
+     * autoAdvance stays on; turning it off was what kept the pending
+     * recomposition from ever being applied.
      */
-    fun settleAfterExternalChange(rule: ComposeTestRule) {
-        rule.mainClock.autoAdvance = false
-        repeat(10) {
-            rule.mainClock.advanceTimeByFrame()
-            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(100))
-        }
+    fun settleAfterExternalChange(rule: ComposeTestRule, label: String, activity: Activity) {
+        Snapshot.sendApplyNotifications()
+        shadowOf(Looper.getMainLooper()).idle()
+        rule.mainClock.autoAdvance = true
+        rule.waitForIdle()
+        diagnose(rule, label, activity)
+    }
+
+    /** Printed on every external change so a red CI run carries evidence. */
+    fun diagnose(rule: ComposeTestRule, label: String, activity: Activity) {
+        val callbacks = runCatching {
+            val f = activity.let { it as MainActivity }.onBackPressedDispatcher.javaClass
+                .getDeclaredField("mOnBackPressedCallbacks").apply { isAccessible = true }
+            val deque = f.get((activity as MainActivity).onBackPressedDispatcher) as Collection<*>
+            deque.map { cb ->
+                val enabled = runCatching {
+                    cb!!.javaClass.getMethod("isEnabled").invoke(cb)
+                }.getOrNull()
+                "${cb?.javaClass?.name}(enabled=$enabled)"
+            }.toString()
+        }.getOrElse { "unreadable: $it" }
+        val prefs = activity.getSharedPreferences("shyntax_library", Context.MODE_PRIVATE)
+            .getStringSet("track_uris", emptySet())
+        println("DIAG[$label] finishing=${activity.isFinishing} backCallbacks=$callbacks savedTrackUris=$prefs")
+        println("DIAG[$label] semantics:
+" + runCatching { rule.onRoot().printToString() }.getOrElse { "unreadable: $it" })
     }
 }
 
@@ -150,22 +166,25 @@ class EmptyLibraryTest {
     @get:Rule
     val composeRule = createEmptyComposeRule()
 
-    private var controller: ActivityController<MainActivity>? = null
+    private var controller: ActivityScenario<MainActivity>? = null
+    private var launched: MainActivity? = null
 
     @After
     fun tearDown() {
-        controller?.pause()?.stop()?.destroy()
+        controller?.close()
         controller = null
     }
 
     private fun launchEmpty(): MainActivity {
         controller = LibraryTestSeed.launch(emptyList())
+        controller!!.onActivity { launched = it }
         composeRule.waitForIdle()
-        return controller!!.get()
+        return launched!!
     }
 
     private fun launchSeeded(): MainActivity {
         controller = LibraryTestSeed.launch(listOf(LibraryTestSeed.SEEDED_TRACK_URI))
+        controller!!.onActivity { launched = it }
         // D2 v2: a filled cold start opens on Now Playing, so go to the
         // library first. restoreLibrary() is async (Dispatchers.IO), so the
         // category list can still appear after the tap.
@@ -181,7 +200,7 @@ class EmptyLibraryTest {
         composeRule.waitUntil(timeoutMillis = 10_000) {
             composeRule.onAllNodesWithText("Semua Lagu").fetchSemanticsNodes().isNotEmpty()
         }
-        return controller!!.get()
+        return launched!!
     }
 
     private fun drainStartedActivities(activity: Activity) {
@@ -313,11 +332,10 @@ class EmptyLibraryTest {
         val result = Intent().setData(Uri.parse(LibraryTestSeed.SEEDED_TRACK_URI))
         // The picker callback adds the track synchronously, so there is no
         // async restore to wait out here; see settleAfterExternalChange.
-        composeRule.mainClock.autoAdvance = false
         composeRule.runOnUiThread {
             shadowOf(activity).receiveResult(started!!.intent, Activity.RESULT_OK, result)
         }
-        LibraryTestSeed.settleAfterExternalChange(composeRule)
+        LibraryTestSeed.settleAfterExternalChange(composeRule, "b2-picker", activity)
 
         composeRule.onNodeWithText("Semua Lagu").assertIsDisplayed()
         composeRule.onNodeWithText("Perpustakaan masih kosong").assertDoesNotExist()
@@ -341,6 +359,7 @@ class EmptyLibraryTest {
     @Test
     fun d2_coldStartFilled_opensOnNowPlaying() {
         controller = LibraryTestSeed.launch(listOf(LibraryTestSeed.SEEDED_TRACK_URI))
+        controller!!.onActivity { launched = it }
 
         composeRule.waitUntil(timeoutMillis = 10_000) {
             composeRule.onAllNodesWithText("NOW PLAYING  •  HI-RES")

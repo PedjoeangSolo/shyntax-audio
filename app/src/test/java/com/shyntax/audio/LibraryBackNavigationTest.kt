@@ -14,7 +14,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.android.controller.ActivityController
+import androidx.test.core.app.ActivityScenario
 import org.robolectric.annotation.Config
 
 /**
@@ -39,16 +39,18 @@ class LibraryBackNavigationTest {
     @get:Rule
     val composeRule = createEmptyComposeRule()
 
-    private var controller: ActivityController<MainActivity>? = null
+    private var controller: ActivityScenario<MainActivity>? = null
+    private var launched: MainActivity? = null
 
     @After
     fun tearDown() {
-        controller?.pause()?.stop()?.destroy()
+        controller?.close()
         controller = null
     }
 
     private fun launchSeededLibrary(): MainActivity {
         controller = LibraryTestSeed.launch(listOf(LibraryTestSeed.SEEDED_TRACK_URI))
+        controller!!.onActivity { launched = it }
         // D2 v2: a filled cold start opens on Now Playing, so go to the
         // library first. restoreLibrary() is async (Dispatchers.IO), so the
         // category list can still appear after the tap.
@@ -64,14 +66,13 @@ class LibraryBackNavigationTest {
         composeRule.waitUntil(timeoutMillis = 10_000) {
             composeRule.onAllNodesWithText("Semua Lagu").fetchSemanticsNodes().isNotEmpty()
         }
-        return controller!!.get()
+        return launched!!
     }
 
     private fun pressBack(activity: MainActivity) {
-        // Back is an external mutation, not a Compose test action, and
-        // waitForIdle() after it never settles; see
+        // Back is an external mutation, not a Compose test action; see
         // LibraryTestSeed.settleAfterExternalChange.
-        composeRule.mainClock.autoAdvance = false
+        LibraryTestSeed.diagnose(composeRule, "before-back", activity)
         composeRule.runOnUiThread { activity.onBackPressedDispatcher.onBackPressed() }
         // If no BackHandler callback were registered or enabled, the
         // dispatcher's fallback would finish the activity. Asserting this
@@ -81,7 +82,7 @@ class LibraryBackNavigationTest {
             "Back fell through to the dispatcher fallback and finished the activity",
             activity.isFinishing
         )
-        LibraryTestSeed.settleAfterExternalChange(composeRule)
+        LibraryTestSeed.settleAfterExternalChange(composeRule, "after-back", activity)
     }
 
     private fun openPlaylistsAndCreate(name: String) {
