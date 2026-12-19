@@ -4,12 +4,13 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import androidx.compose.ui.test.assertDoesNotExist
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
@@ -127,7 +128,7 @@ class EmptyLibraryTest {
 
     private fun drainStartedActivities(activity: Activity) {
         val shadow = shadowOf(activity)
-        while (shadow.nextStartedActivityForResult() != null) {
+        while (shadow.nextStartedActivityForResult != null) {
             // Discard anything launched during startup; A2/A3 assert only the
             // intent produced by the tap under test.
         }
@@ -158,11 +159,11 @@ class EmptyLibraryTest {
         composeRule.onNodeWithText("Pilih folder musik").performClick()
         composeRule.waitForIdle()
 
-        val started = shadowOf(activity).nextStartedActivityForResult()
+        val started = shadowOf(activity).nextStartedActivityForResult
         assertEquals(Intent.ACTION_OPEN_DOCUMENT_TREE, started?.intent?.action)
         assertNull(
             "CTA must launch the folder picker once and nothing else",
-            shadowOf(activity).nextStartedActivityForResult()
+            shadowOf(activity).nextStartedActivityForResult
         )
     }
 
@@ -176,7 +177,7 @@ class EmptyLibraryTest {
         composeRule.onNodeWithText("atau pilih file audio").performClick()
         composeRule.waitForIdle()
 
-        val started = shadowOf(activity).nextStartedActivityForResult()
+        val started = shadowOf(activity).nextStartedActivityForResult
         assertEquals(Intent.ACTION_OPEN_DOCUMENT, started?.intent?.action)
         assertTrue(started?.intent?.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false) == true)
         val mimeTypes = started?.intent?.getStringArrayExtra(Intent.EXTRA_MIME_TYPES).orEmpty()
@@ -184,7 +185,7 @@ class EmptyLibraryTest {
             mimeTypes.contains("audio/*"))
         assertNull(
             "Secondary path must launch the importer once and nothing else",
-            shadowOf(activity).nextStartedActivityForResult()
+            shadowOf(activity).nextStartedActivityForResult
         )
     }
 
@@ -248,7 +249,7 @@ class EmptyLibraryTest {
 
         composeRule.onNodeWithText("atau pilih file audio").performClick()
         composeRule.waitForIdle()
-        val started = shadowOf(activity).nextStartedActivityForResult()
+        val started = shadowOf(activity).nextStartedActivityForResult
         assertEquals(Intent.ACTION_OPEN_DOCUMENT, started?.intent?.action)
 
         val result = Intent().setData(Uri.parse(LibraryTestSeed.SEEDED_TRACK_URI))
