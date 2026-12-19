@@ -44,6 +44,17 @@ android {
         unitTests {
             // Robolectric Compose tests need the merged Android resources.
             isIncludeAndroidResources = true
+            all {
+                // CI is the only place these tests can run, so a failure
+                // there has to carry its full stack trace in the log
+                // instead of just the test's own line.
+                it.testLogging {
+                    events("passed", "failed", "skipped")
+                    exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+                    showStackTraces = true
+                    showCauses = true
+                }
+            }
         }
     }
 }
