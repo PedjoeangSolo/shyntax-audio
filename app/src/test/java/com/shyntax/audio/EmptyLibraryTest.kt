@@ -4,7 +4,9 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Looper
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.ComposeTestRule
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasSetTextAction
@@ -95,6 +97,32 @@ internal object LibraryTestSeed {
         ShadowApplication.getInstance()
             .declareActionUnbindable("androidx.media3.session.MediaSessionService")
         return Robolectric.buildActivity(MainActivity::class.java).setup()
+    }
+
+    /**
+     * Settles the UI after a state change that did not come through a
+     * Compose test action (a Back press dispatched to the activity, a
+     * picker result delivered through the shadow).
+     *
+     * The library itself has no infinite animation. What it does have is
+     * MainActivity's playback ticker, a lifecycleScope loop that delays
+     * 400 ms forever, and a search field that takes focus when the node
+     * that had it leaves the tree. With the test clock auto-advancing,
+     * waitForIdle() after an external mutation keeps finding that loop
+     * rescheduled on the paused main looper and never calls the app idle:
+     * run #211 failed all seven Back cases and the import case that way,
+     * while every case driven only by performClick passed. Taking the
+     * clock manually and stepping a bounded number of frames, draining
+     * the main looper between them, lets the one recomposition the
+     * mutation caused actually run.
+     */
+    fun settleAfterExternalChange(rule: ComposeTestRule) {
+        rule.mainClock.autoAdvance = false
+        repeat(10) {
+            shadowOf(Looper.getMainLooper()).idle()
+            rule.mainClock.advanceTimeByFrame()
+        }
+        shadowOf(Looper.getMainLooper()).idle()
     }
 }
 
@@ -266,11 +294,15 @@ class EmptyLibraryTest {
         assertEquals(Intent.ACTION_OPEN_DOCUMENT, started?.intent?.action)
 
         val result = Intent().setData(Uri.parse(LibraryTestSeed.SEEDED_TRACK_URI))
-        shadowOf(activity).receiveResult(started!!.intent, Activity.RESULT_OK, result)
-
-        composeRule.waitUntil(timeoutMillis = 10_000) {
-            composeRule.onAllNodesWithText("Semua Lagu").fetchSemanticsNodes().isNotEmpty()
+        // The picker callback adds the track synchronously, so there is no
+        // async restore to wait out here; see settleAfterExternalChange.
+        composeRule.mainClock.autoAdvance = false
+        composeRule.runOnUiThread {
+            shadowOf(activity).receiveResult(started!!.intent, Activity.RESULT_OK, result)
         }
+        LibraryTestSeed.settleAfterExternalChange(composeRule)
+
+        composeRule.onNodeWithText("Semua Lagu").assertIsDisplayed()
         composeRule.onNodeWithText("Perpustakaan masih kosong").assertDoesNotExist()
     }
 

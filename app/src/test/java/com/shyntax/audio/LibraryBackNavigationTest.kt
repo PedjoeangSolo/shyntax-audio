@@ -68,8 +68,12 @@ class LibraryBackNavigationTest {
     }
 
     private fun pressBack(activity: MainActivity) {
-        activity.onBackPressedDispatcher.onBackPressed()
-        composeRule.waitForIdle()
+        // Back is an external mutation, not a Compose test action, and
+        // waitForIdle() after it never settles; see
+        // LibraryTestSeed.settleAfterExternalChange.
+        composeRule.mainClock.autoAdvance = false
+        composeRule.runOnUiThread { activity.onBackPressedDispatcher.onBackPressed() }
+        LibraryTestSeed.settleAfterExternalChange(composeRule)
     }
 
     private fun openPlaylistsAndCreate(name: String) {
