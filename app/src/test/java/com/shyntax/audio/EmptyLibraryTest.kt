@@ -27,6 +27,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowApplication
 
 /**
  * Batch 1+2 automated tests, plan option 1: everything goes through the whole
@@ -81,6 +82,18 @@ internal object LibraryTestSeed {
 
     fun launch(trackUris: List<String>): ActivityController<MainActivity> {
         seed(ApplicationProvider.getApplicationContext(), trackUris)
+        // MainActivity.onCreate() binds PlaybackService through
+        // MediaController.Builder().buildAsync(). Robolectric does not
+        // create the real service for a bind; instead its instrumentation
+        // posts onServiceConnected(null, null), and Media3 dereferences
+        // name.getPackageName() first thing, so every launch died with a
+        // NullPointerException inside setup(). Declaring the session
+        // service action unbindable makes bindService() return false,
+        // which is a case MainActivity already handles: the controller
+        // future fails, runCatching turns it into a null controller, and
+        // the library UI under test never needed playback anyway.
+        ShadowApplication.getInstance()
+            .declareActionUnbindable("androidx.media3.session.MediaSessionService")
         return Robolectric.buildActivity(MainActivity::class.java).setup()
     }
 }
