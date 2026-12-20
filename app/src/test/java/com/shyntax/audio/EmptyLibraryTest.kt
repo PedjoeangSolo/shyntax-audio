@@ -11,7 +11,9 @@ import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
@@ -192,7 +194,7 @@ class EmptyLibraryTest {
             composeRule.onAllNodesWithText("Pustaka").fetchSemanticsNodes().isNotEmpty() ||
                 composeRule.onAllNodesWithText("Semua Lagu").fetchSemanticsNodes().isNotEmpty()
         }
-        if (composeRule.onAllNodesWithText("NOW PLAYING  •  HI-RES")
+        if (composeRule.onAllNodesWithTag(ShyntaxTestTags.NOW_PLAYING_SCREEN)
                 .fetchSemanticsNodes().isNotEmpty()
         ) {
             composeRule.onNodeWithText("Pustaka").performClick()
@@ -349,7 +351,8 @@ class EmptyLibraryTest {
 
         composeRule.onNodeWithText("MUSIC LIBRARY").assertIsDisplayed()
         composeRule.onNodeWithText("Perpustakaan masih kosong").assertIsDisplayed()
-        composeRule.onNodeWithText("NOW PLAYING  •  HI-RES").assertDoesNotExist()
+        composeRule.onNodeWithTag(ShyntaxTestTags.NOW_PLAYING_SCREEN).assertDoesNotExist()
+        composeRule.onNodeWithText("NOW PLAYING").assertDoesNotExist()
     }
 
     // D2: cold start with a filled library opens on Now Playing (D2 v2
@@ -362,10 +365,11 @@ class EmptyLibraryTest {
         controller!!.onActivity { launched = it }
 
         composeRule.waitUntil(timeoutMillis = 10_000) {
-            composeRule.onAllNodesWithText("NOW PLAYING  •  HI-RES")
+            composeRule.onAllNodesWithTag(ShyntaxTestTags.NOW_PLAYING_SCREEN)
                 .fetchSemanticsNodes().isNotEmpty()
         }
-        composeRule.onNodeWithText("NOW PLAYING  •  HI-RES").assertIsDisplayed()
+        composeRule.onNodeWithTag(ShyntaxTestTags.NOW_PLAYING_SCREEN).assertIsDisplayed()
+        composeRule.onNodeWithText("NOW PLAYING").assertIsDisplayed()
         composeRule.onNodeWithText("MUSIC LIBRARY").assertDoesNotExist()
 
         composeRule.onNodeWithText("Pustaka").performClick()

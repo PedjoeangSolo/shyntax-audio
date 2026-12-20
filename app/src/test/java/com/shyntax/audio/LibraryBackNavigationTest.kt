@@ -5,7 +5,9 @@ import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
@@ -58,7 +60,7 @@ class LibraryBackNavigationTest {
             composeRule.onAllNodesWithText("Pustaka").fetchSemanticsNodes().isNotEmpty() ||
                 composeRule.onAllNodesWithText("Semua Lagu").fetchSemanticsNodes().isNotEmpty()
         }
-        if (composeRule.onAllNodesWithText("NOW PLAYING  •  HI-RES")
+        if (composeRule.onAllNodesWithTag(ShyntaxTestTags.NOW_PLAYING_SCREEN)
                 .fetchSemanticsNodes().isNotEmpty()
         ) {
             composeRule.onNodeWithText("Pustaka").performClick()
@@ -240,7 +242,8 @@ class LibraryBackNavigationTest {
 
         composeRule.onNodeWithText("Putar").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("NOW PLAYING  •  HI-RES").assertIsDisplayed()
+        composeRule.onNodeWithTag(ShyntaxTestTags.NOW_PLAYING_SCREEN).assertIsDisplayed()
+        composeRule.onNodeWithText("NOW PLAYING").assertIsDisplayed()
 
         composeRule.onNodeWithText("Pustaka").performClick()
         composeRule.waitForIdle()

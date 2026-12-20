@@ -1,40 +1,49 @@
 package com.shyntax.audio
 
 import android.os.Build
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.FilterChip
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 
+/**
+ * Three-layer honest audio diagnostics content extracted from the former
+ * `HiResAudioDialog` and hosted inside [SoundEngineScreen]'s Diagnostik tab.
+ *
+ * Mode selection and live PCM bars live on the Mesin tab so nothing is duplicated
+ * here, while all three diagnostic layers (Source, Process including analyzer
+ * position note, and Output including route evidence tier, AudioTrack, device
+ * capabilities, connected devices, and Android API limits) stay complete.
+ */
 @Composable
-fun HiResAudioDialog(
+fun AudioDiagnosticsContent(
     diagnostics: AudioDiagnosticSnapshot,
-    onDismiss: () -> Unit,
-    onRefresh: () -> Unit = {},
-    onSelectDspMode: (DspProcessingMode) -> Unit = {}
+    onRefresh: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    LaunchedEffect(Unit) {
-        AudioEffectsBridge.probeNativeStatus()
-        AudioOutputMonitor.refreshOutputNow()
-    }
-
     val source = diagnostics.source
     val process = diagnostics.process
     val dspStatus = process.dspStatus
@@ -42,240 +51,300 @@ fun HiResAudioDialog(
     val output = diagnostics.output
     val route = output.route
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Advanced Audio Analyzer", color = Color(0xFF62D9FF)) },
-        text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 560.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                // =============================================================
-                // LAPIS 1: SUMBER (BERKAS)
-                // =============================================================
-                Text("1. SUMBER (BERKAS)", color = Color(0xFF62D9FF), style = MaterialTheme.typography.labelMedium)
-                InfoRow("Codec / MIME", source.codecOrMime)
-                source.containerLabel?.let { container ->
-                    InfoRow("Container", container)
-                }
-                InfoRow("Profil sumber", source.profileLabel)
-                InfoRow("Sample rate sumber", source.sampleRateLabel)
-                InfoRow("Channel sumber", source.channelLabel)
-                InfoRow("Kedalaman bit sumber", source.bitDepthLabel)
-                InfoRow("Bitrate sumber", source.bitrateLabel)
-                InfoRow("Asal metadata", source.metadataOrigin.label)
-                if (source.detailNote.isNotBlank()) {
-                    Text(source.detailNote, style = MaterialTheme.typography.bodySmall, color = Color.LightGray)
-                }
-
-                HorizontalDivider()
-
-                // =============================================================
-                // LAPIS 2: PROSES (DI DALAM APLIKASI)
-                // =============================================================
-                Text("2. PROSES (DI DALAM APLIKASI)", color = Color(0xFF62D9FF), style = MaterialTheme.typography.labelMedium)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    DspProcessingMode.entries.forEach { mode ->
-                        FilterChip(
-                            selected = dspStatus.requestedMode == mode,
-                            onClick = { onSelectDspMode(mode) },
-                            label = { Text(mode.label, maxLines = 1) }
-                        )
-                    }
-                }
-                InfoRow("Mode diminta", dspStatus.requestedMode.label)
-                InfoRow("Mode aktif aktual", dspStatus.effectiveMode.label)
-                InfoRow(
-                    "Library native",
-                    when (dspStatus.nativeLibraryStatus) {
-                        null -> "Belum diperiksa"
-                        is NativeLoadStatus.Available -> "Ter-load (Tersedia)"
-                        is NativeLoadStatus.Unavailable -> "Gagal load"
-                    }
-                )
-                val unavailableReason = (dspStatus.nativeLibraryStatus as? NativeLoadStatus.Unavailable)?.reason
-                if (!unavailableReason.isNullOrBlank()) {
-                    Text(
-                        "Alasan load: $unavailableReason",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color(0xFFFFC168)
-                    )
-                }
-                InfoRow("PCM masuk rantai", process.decoderPcmFormatLabel)
-                InfoRow("Format DSP", dspStatus.formatLabel)
-                InfoRow("Fallback aktif", if (dspStatus.fallbackActive) "Ya (ke Legacy)" else "Tidak")
-                InfoRow("Efek sesi Android", process.androidSessionEffectsLabel)
-                InfoRow("Efek Native aktif", dspStatus.nativeEffectsSummary)
-                InfoRow("Limiter", process.limiterEffectiveLabel)
-                InfoRow("Tempo / Pitch", process.speedPitchLabel)
-                process.bypassStatusNote?.let { bypassNote ->
-                    Text(
-                        bypassNote,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (process.resamplerActive || process.speedOrPitchModified) {
-                            Color(0xFFFFC168)
-                        } else {
-                            Color.LightGray
-                        }
-                    )
-                }
-                Text(
-                    dspStatus.statusReason,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (dspStatus.fallbackActive) Color(0xFFFFC168) else Color.LightGray
-                )
-                dspStatus.hiResNativeNotice?.let { notice ->
-                    Text(notice, style = MaterialTheme.typography.bodySmall, color = Color.LightGray)
-                }
-
-                // Resampler subsection inside Process layer
-                Text("RESAMPLER INTERNAL", color = Color(0xFF62D9FF), style = MaterialTheme.typography.labelSmall)
-                InfoRow("Resampler aktif", resamplerStatus.activeEngine.label)
-                InfoRow("Rate masuk -> keluar", resamplerStatus.rateTransitionLabel)
-                InfoRow("Kualitas aktif", resamplerStatus.qualityLabel)
-                InfoRow("Pengaturan resampler", resamplerStatus.requestedSettings.summaryLabel())
-                if (resamplerStatus.activeEngine == ActiveResamplerEngine.RUST &&
-                    resamplerStatus.activeLatencyInputFrames > 0
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        // =====================================================================
+        // LAPIS 1: SUMBER (BERKAS)
+        // =====================================================================
+        DiagnosticsLayerCard(
+            title = "1. Sumber (Berkas)",
+            modifier = Modifier.testTag(ShyntaxTestTags.DIAGNOSTICS_LAYER_SOURCE)
+        ) {
+            if (source.isSourceHiRes) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    InfoRow("Latensi filter", "${resamplerStatus.activeLatencyInputFrames} frame input")
-                }
-                if (resamplerStatus.pendingReconfigure) {
-                    InfoRow("Menunggu konfigurasi ulang", "Ya (track berikutnya)")
                     Text(
-                        resamplerStatus.pendingReason
-                            ?: "Perubahan pengaturan resampler berlaku pada track atau konfigurasi audio berikutnya.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color(0xFFFFC168)
+                        text = "HI-RES SUMBER",
+                        color = ShyntaxIce,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.2.sp,
+                        modifier = Modifier
+                            .background(ShyntaxSelectedFill, RoundedCornerShape(6.dp))
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                    Text(
+                        text = "Berdasarkan rate/bit sumber",
+                        color = ShyntaxMuted,
+                        fontSize = 12.sp
                     )
                 }
-                Text(
-                    resamplerStatus.statusReason,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (resamplerStatus.fallbackActive) Color(0xFFFFC168) else Color.LightGray
-                )
+            }
+            ShyntaxInfoRow("Codec / MIME", source.codecOrMime)
+            source.containerLabel?.let { container ->
+                ShyntaxInfoRow("Container", container)
+            }
+            ShyntaxInfoRow("Profil sumber", source.profileLabel)
+            ShyntaxInfoRow("Sample rate sumber", source.sampleRateLabel)
+            ShyntaxInfoRow("Channel sumber", source.channelLabel)
+            ShyntaxInfoRow("Kedalaman bit sumber", source.bitDepthLabel)
+            ShyntaxInfoRow("Bitrate sumber", source.bitrateLabel)
+            ShyntaxInfoRow("Asal metadata", source.metadataOrigin.label)
+            if (source.detailNote.isNotBlank()) {
+                Text(source.detailNote, fontSize = 12.sp, color = ShyntaxMuted)
+            }
+        }
 
-                // Analyzer subsection inside Process layer — isolated composable so per-buffer
-                // AudioAnalysisState updates only recompose this small section while the dialog is open.
-                LiveAnalyzerSection(analyzerPositionNote = process.analyzerPositionNote)
-
-                HorizontalDivider()
-
-                // =============================================================
-                // LAPIS 3: OUTPUT (ANDROID & PERANGKAT)
-                // =============================================================
-                Text("3. OUTPUT (ANDROID & PERANGKAT)", color = Color(0xFF62D9FF), style = MaterialTheme.typography.labelMedium)
-                InfoRow("Rute output", route.displayLabel)
-                InfoRow("Tingkat bukti rute", route.evidenceTier.label)
-                Text(
-                    route.explanation,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (route.evidenceTier == RouteEvidenceTier.AMBIGUOUS ||
-                        route.evidenceTier == RouteEvidenceTier.UNKNOWN
-                    ) {
-                        Color(0xFFFFC168)
-                    } else {
-                        Color.LightGray
-                    }
-                )
-
-                Text("AUDIOTRACK KE ANDROID", color = Color(0xFF62D9FF), style = MaterialTheme.typography.labelSmall)
-                InfoRow("Keadaan AudioTrack", output.audioTrack.stateLabel)
-                InfoRow("Format diserahkan", output.audioTrack.formatLabel)
-                InfoRow("Ukuran buffer", output.audioTrack.bufferLabel)
-
-                output.routedDeviceCapabilities?.let { caps ->
-                    Text("KEMAMPUAN PERANGKAT RUTE", color = Color(0xFF62D9FF), style = MaterialTheme.typography.labelSmall)
-                    if (caps.usesApi31Profiles) {
-                        caps.profileLines.forEachIndexed { idx, line ->
-                            InfoRow(if (idx == 0) "Profil API 31+" else "", line)
-                        }
-                    } else {
-                        InfoRow("Sample rate perangkat", caps.sampleRatesLabel)
-                        InfoRow("Encoding perangkat", caps.encodingsLabel)
-                        InfoRow("Kanal perangkat", caps.channelsLabel)
-                    }
-                    Text(caps.caveatNote, style = MaterialTheme.typography.bodySmall, color = Color.LightGray)
+        // =====================================================================
+        // LAPIS 2: PROSES (DI DALAM APLIKASI)
+        // =====================================================================
+        DiagnosticsLayerCard(
+            title = "2. Proses (Di Dalam Aplikasi)",
+            modifier = Modifier.testTag(ShyntaxTestTags.DIAGNOSTICS_LAYER_PROCESS)
+        ) {
+            ShyntaxInfoRow("Mode diminta", dspStatus.requestedMode.label)
+            ShyntaxInfoRow("Mode aktif aktual", dspStatus.effectiveMode.label)
+            ShyntaxInfoRow(
+                "Library native",
+                when (dspStatus.nativeLibraryStatus) {
+                    null -> "Belum diperiksa"
+                    is NativeLoadStatus.Available -> "Ter-load (Tersedia)"
+                    is NativeLoadStatus.Unavailable -> "Gagal load"
+                },
+                valueColor = when (dspStatus.nativeLibraryStatus) {
+                    is NativeLoadStatus.Available -> ShyntaxIce
+                    is NativeLoadStatus.Unavailable -> ShyntaxWarning
+                    null -> Color.White
                 }
-
-                Text("PERANGKAT OUTPUT TERHUBUNG", color = Color(0xFF62D9FF), style = MaterialTheme.typography.labelSmall)
-                if (output.connectedDevices.isEmpty()) {
-                    Text("Tidak ada perangkat output yang dilaporkan Android.", style = MaterialTheme.typography.bodySmall, color = Color.LightGray)
-                } else {
-                    val routedId = route.device?.id
-                    output.connectedDevices.forEach { dev ->
-                        val name = AudioDeviceNaming.displayName(dev, Build.MODEL)
-                        val typeLabel = AudioDeviceNaming.deviceTypeName(dev.type)
-                        val prefix = if (dev.id == routedId) "● $name" else name
-                        val detail = buildString {
-                            if (dev.isUsb) append("USB • ")
-                            append(typeLabel)
-                            append(" • ")
-                            append(AudioCapabilityFormatter.formatSampleRates(dev.sampleRates))
-                        }
-                        InfoRow(prefix, detail)
-                    }
-                }
-
-                Text("BATAS API ANDROID", color = Color(0xFF62D9FF), style = MaterialTheme.typography.labelSmall)
-                Text(
-                    output.unknownOutputFactsNote,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Color.LightGray
+            )
+            val unavailableReason = (dspStatus.nativeLibraryStatus as? NativeLoadStatus.Unavailable)?.reason
+            if (!unavailableReason.isNullOrBlank()) {
+                ShyntaxNoticeBanner(
+                    title = "Alasan gagal load library",
+                    message = unavailableReason,
+                    isWarning = true
                 )
             }
-        },
-        confirmButton = {
-            TextButton(onClick = {
+            ShyntaxInfoRow("PCM masuk rantai", process.decoderPcmFormatLabel)
+            ShyntaxInfoRow("Format DSP", dspStatus.formatLabel)
+            ShyntaxInfoRow(
+                "Fallback aktif",
+                if (dspStatus.fallbackActive) "Ya (ke Legacy)" else "Tidak",
+                valueColor = if (dspStatus.fallbackActive) ShyntaxWarning else Color.White
+            )
+            ShyntaxInfoRow("Efek sesi Android", process.androidSessionEffectsLabel)
+            ShyntaxInfoRow("Efek Native aktif", dspStatus.nativeEffectsSummary)
+            ShyntaxInfoRow("Limiter", process.limiterEffectiveLabel)
+            ShyntaxInfoRow("Tempo / Pitch", process.speedPitchLabel)
+
+            process.bypassStatusNote?.let { bypassNote ->
+                ShyntaxNoticeBanner(
+                    title = if (process.resamplerActive || process.speedOrPitchModified) {
+                        "Bypass parsial"
+                    } else {
+                        "Catatan Bypass"
+                    },
+                    message = bypassNote,
+                    isWarning = process.resamplerActive || process.speedOrPitchModified
+                )
+            }
+
+            Text(
+                text = dspStatus.statusReason,
+                fontSize = 12.sp,
+                color = if (dspStatus.fallbackActive) ShyntaxWarning else ShyntaxMuted
+            )
+            dspStatus.hiResNativeNotice?.let { notice ->
+                Text(text = notice, fontSize = 12.sp, color = ShyntaxMuted)
+            }
+
+            HorizontalDivider(color = ShyntaxBorder)
+            ShyntaxSectionHeader("Resampler Internal")
+            ShyntaxInfoRow("Resampler aktif", resamplerStatus.activeEngine.label)
+            ShyntaxInfoRow("Rate masuk -> keluar", resamplerStatus.rateTransitionLabel)
+            ShyntaxInfoRow("Kualitas aktif", resamplerStatus.qualityLabel)
+            ShyntaxInfoRow("Pengaturan resampler", resamplerStatus.requestedSettings.summaryLabel())
+            if (resamplerStatus.activeEngine == ActiveResamplerEngine.RUST &&
+                resamplerStatus.activeLatencyInputFrames > 0
+            ) {
+                ShyntaxInfoRow("Latensi filter", "${resamplerStatus.activeLatencyInputFrames} frame input")
+            }
+            if (resamplerStatus.pendingReconfigure) {
+                ShyntaxNoticeBanner(
+                    title = "Menunggu konfigurasi ulang (track berikutnya)",
+                    message = resamplerStatus.pendingReason
+                        ?: "Perubahan pengaturan resampler berlaku pada track atau konfigurasi audio berikutnya.",
+                    isWarning = true
+                )
+            }
+            Text(
+                text = resamplerStatus.statusReason,
+                fontSize = 12.sp,
+                color = if (resamplerStatus.fallbackActive) ShyntaxWarning else ShyntaxMuted
+            )
+
+            HorizontalDivider(color = ShyntaxBorder)
+            ShyntaxSectionHeader("Posisi Analyzer")
+            Text(
+                text = process.analyzerPositionNote,
+                fontSize = 12.sp,
+                color = ShyntaxMuted
+            )
+        }
+
+        // =====================================================================
+        // LAPIS 3: OUTPUT (ANDROID & PERANGKAT)
+        // =====================================================================
+        DiagnosticsLayerCard(
+            title = "3. Output (Android & Perangkat)",
+            modifier = Modifier.testTag(ShyntaxTestTags.DIAGNOSTICS_LAYER_OUTPUT)
+        ) {
+            ShyntaxInfoRow("Rute output", route.displayLabel, valueColor = ShyntaxIce)
+            ShyntaxInfoRow(
+                "Tingkat bukti rute",
+                route.evidenceTier.label,
+                valueColor = if (route.evidenceTier == RouteEvidenceTier.AMBIGUOUS ||
+                    route.evidenceTier == RouteEvidenceTier.UNKNOWN
+                ) {
+                    ShyntaxWarning
+                } else {
+                    Color.White
+                }
+            )
+            Text(
+                text = route.explanation,
+                fontSize = 12.sp,
+                color = if (route.evidenceTier == RouteEvidenceTier.AMBIGUOUS ||
+                    route.evidenceTier == RouteEvidenceTier.UNKNOWN
+                ) {
+                    ShyntaxWarning
+                } else {
+                    ShyntaxMuted
+                }
+            )
+
+            HorizontalDivider(color = ShyntaxBorder)
+            ShyntaxSectionHeader("AudioTrack ke Android")
+            ShyntaxInfoRow("Keadaan AudioTrack", output.audioTrack.stateLabel)
+            ShyntaxInfoRow("Format diserahkan", output.audioTrack.formatLabel)
+            ShyntaxInfoRow("Ukuran buffer", output.audioTrack.bufferLabel)
+
+            output.routedDeviceCapabilities?.let { caps ->
+                HorizontalDivider(color = ShyntaxBorder)
+                ShyntaxSectionHeader("Kemampuan Perangkat Rute")
+                if (caps.usesApi31Profiles) {
+                    caps.profileLines.forEachIndexed { idx, line ->
+                        ShyntaxInfoRow(if (idx == 0) "Profil API 31+" else "", line)
+                    }
+                } else {
+                    ShyntaxInfoRow("Sample rate perangkat", caps.sampleRatesLabel)
+                    ShyntaxInfoRow("Encoding perangkat", caps.encodingsLabel)
+                    ShyntaxInfoRow("Kanal perangkat", caps.channelsLabel)
+                }
+                Text(caps.caveatNote, fontSize = 12.sp, color = ShyntaxMuted)
+            }
+
+            HorizontalDivider(color = ShyntaxBorder)
+            ShyntaxSectionHeader("Perangkat Output Terhubung")
+            if (output.connectedDevices.isEmpty()) {
+                Text(
+                    "Tidak ada perangkat output yang dilaporkan Android.",
+                    fontSize = 12.sp,
+                    color = ShyntaxMuted
+                )
+            } else {
+                val routedId = route.device?.id
+                output.connectedDevices.forEach { dev ->
+                    val name = AudioDeviceNaming.displayName(dev, Build.MODEL)
+                    val typeLabel = AudioDeviceNaming.deviceTypeName(dev.type)
+                    val isRouted = dev.id == routedId
+                    val title = if (isRouted) "● $name" else name
+                    val detail = buildString {
+                        if (dev.isUsb) append("USB • ")
+                        append(typeLabel)
+                        append(" • ")
+                        append(AudioCapabilityFormatter.formatSampleRates(dev.sampleRates))
+                    }
+                    Surface(
+                        color = if (isRouted) ShyntaxSelectedFill else ShyntaxPanelRaised,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = title,
+                                color = if (isRouted) ShyntaxIce else Color.White,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = detail,
+                                color = ShyntaxMuted,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(color = ShyntaxBorder)
+            ShyntaxSectionHeader("Batas API Android")
+            Text(
+                text = output.unknownOutputFactsNote,
+                fontSize = 12.sp,
+                color = ShyntaxMuted
+            )
+        }
+
+        OutlinedButton(
+            onClick = {
                 AudioEffectsBridge.probeNativeStatus()
                 AudioOutputMonitor.refreshOutputNow()
                 onRefresh()
-            }) { Text("Perbarui") }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Tutup") }
-        },
-        shape = RoundedCornerShape(20.dp)
-    )
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag(ShyntaxTestTags.DIAGNOSTICS_REFRESH_BUTTON)
+        ) {
+            Icon(
+                imageVector = Icons.Default.Refresh,
+                contentDescription = null,
+                tint = ShyntaxIce,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(Modifier.width(8.dp))
+            Text("Perbarui Diagnostik", color = ShyntaxIce, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        }
+    }
 }
 
 @Composable
-private fun LiveAnalyzerSection(analyzerPositionNote: String) {
-    val liveAnalysis = AudioAnalysisSnapshot(
-        peakDb = AudioAnalysisState.peakDb,
-        rmsDb = AudioAnalysisState.rmsDb,
-        clippingSamples = AudioAnalysisState.clippingSamples
-    )
-    Text("ANALYZER PCM REAL-TIME", color = Color(0xFF62D9FF), style = MaterialTheme.typography.labelSmall)
-    InfoRow("Peak PCM", String.format("%.1f dBFS", liveAnalysis.peakDb))
-    InfoRow("RMS PCM", String.format("%.1f dBFS", liveAnalysis.rmsDb))
-    InfoRow("Sampel mendekati clipping", liveAnalysis.clippingSamples.toString())
-    Text(analyzerPositionNote, style = MaterialTheme.typography.bodySmall, color = Color.LightGray)
-}
-
-@Composable
-private fun InfoRow(label: String, value: String) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 2.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+private fun DiagnosticsLayerCard(
+    title: String,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit
+) {
+    Surface(
+        color = ShyntaxPanel,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, ShyntaxBorder),
+        modifier = modifier.fillMaxWidth()
     ) {
-        Text(
-            text = label,
-            color = Color.LightGray,
-            style = MaterialTheme.typography.bodySmall,
-            modifier = Modifier.weight(0.42f)
-        )
-        Text(
-            text = value,
-            color = Color.White,
-            style = MaterialTheme.typography.bodySmall,
-            textAlign = TextAlign.End,
-            modifier = Modifier.weight(0.58f)
-        )
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            ShyntaxSectionHeader(title)
+            content()
+        }
     }
 }
 

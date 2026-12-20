@@ -1,8 +1,8 @@
 # Status Pengembangan SHYNTAX AUDIO 2.0
 
-**Terakhir diperbarui:** Tahap 5 Shyntax Audio 2.0 (USB DAC & Diagnostik Output Jujur: Resolver Rute Berjenjang, Observasi `AudioTrack` Murni, Model Tiga Lapis Sumber/Proses/Output, Parser Header AIFF & Metadata `Player.currentTracks`, Evaluasi Jalur Output Lanjutan)  
+**Terakhir diperbarui:** Tahap 6 Shyntax Audio 2.0 (UI/UX Refresh: Layar Penuh Mesin Suara + Tab Diagnostik, Now Playing Jujur Tanpa Waveform Hiasan, Kurva Respons EQ RBJ Terhitung `EqResponse.kt`, Perbaikan Header & Chip Pustaka, Komponen UI Bersama, Tes & Pratinjau Screenshot Robolectric)  
 **Branch kerja:** `feature/2.0-rust-dsp`  
-**Baseline sebelum sesi ini:** commit `fa02bc6` (Tahap A + 3 utang kecil), CI #226 hijau 104 tes Kotlin + 69 tes Rust.
+**Baseline sebelum sesi ini:** commit `403be0e` (Tahap 5), CI #228 hijau 128 tes Kotlin + 69 tes Rust.
 
 ---
 
@@ -19,6 +19,7 @@
 | **Tahap 4+ (Resampler Rust Stateful)** | `rust-dsp/src/resampler.rs` (polyphase Kaiser windowed-sinc), 8 simbol JNI baru, integrasi mode Native (PCM16 + Float32), fallback rate-benar (`onConfigure` probe + Kotlin emergency mid-stream), status resampler & pending reconfigure di `HiResAudioDialog`, perbaikan AUD-05 & AUD-10 | **Selesai & terverifikasi CI (#225)** | Commit `9bc44bf`: 94 tes Kotlin + 50 tes Rust PASSED. |
 | **Tahap A (Efek Native Rust + 3 Utang Kecil)** | Bass Boost, Treble, Dynamic Loudness, & Stereo Reverb di rantai Rust sebelum limiter; Snapshot V2 (276 byte); status jujur di dialog; Backup ZIP V2 (9 prefs + `library_cache.json`); Visualizer re-attach; `release.yml` + skrip bersama `scripts/setup-media3-ffmpeg.sh` | **Selesai & terverifikasi CI (#226)** | Commit `72d9d30` (DSP) + `f15e420` (utang kecil): 69 tes Rust + 104 tes Kotlin PASSED (2 screenshot SKIPPED disengaja), `.so` arm64 567.800 byte, APK release 14,5 MB / debug 21,3 MB. Default tetap `Legacy`; fallback otomatis tidak berubah; HP asli belum dites. |
 | **Tahap 5 (USB DAC & Diagnostik Output Jujur)** | `AudioOutputDiagnostics.kt`, `AudioOutputMonitor.kt`, `AiffHeaderParser.kt`, `AudioSourceMetadataResolver.kt`; observasi `AudioTrack` murni lewat `ObservingAudioTrackProvider`; resolver rute berjenjang (AUD-07); pemilik tunggal `AudioDeviceCallback`; model 3 lapis Sumber/Proses/Output; badge HI-RES sumber; perapian `HiResAudioDialog` live; evaluasi tertulis jalur lanjutan | **Selesai & terverifikasi CI (#228)** | Commit `c25a871` + `903c7e4` (tanda tangan provider 1.5.1): +24 unit test JVM Kotlin murni, total 128 tes Kotlin PASSED (2 screenshot SKIPPED) + 69 tes Rust, BUILD SUCCESSFUL 4m35s, APK release 16,9 MB, `.so` utuh 567.800 byte. HP asli belum dites. Jalur playback & default `Legacy` tidak diubah; tanpa klaim hasil DAC/hardware. |
+| **Tahap 6 (UI/UX Refresh)** | `SoundEngineScreen.kt` (layar penuh 2 tab Mesin + Diagnostik), ekstraksi `AudioDiagnosticsContent` (`HiResAudioDialog.kt`), ekstraksi `ResamplerControlsSection` bersama (`AudioOutputSettingsDialog.kt`), `EqResponse.kt` (kurva respons biquad RBJ murni), `ShyntaxUiComponents.kt`, pembaruan Now Playing/Pustaka/Pengaturan (`MainActivity.kt`) & `EqualizerDialog.kt`, +24 tes Kotlin baru (`EqResponseTest`, `SoundEngineNavigationTest`, `UiPreviewScreenshotTest`) + unggah artefak pratinjau PNG di CI | **Selesai di lokal — menunggu verifikasi CI & mata pemilik di HP** | Tidak menyentuh jalur audio, DSP, resampler, `PlaybackService`, logika pustaka, maupun versi aplikasi (`1.6.0` / `versionCode 20`). JDK/Android SDK tidak tersedia di mesin ini; kompilasi & tes diverifikasi di CI. |
 
 ---
 
@@ -364,7 +365,50 @@ Satu model terstruktur di `AudioOutputDiagnostics.kt` yang langsung siap dipakai
 
 ---
 
-## 7. Daftar Tes (Tahap 2 + 3 + 4 + Resampler + Tahap A + Tahap 5)
+## 6C. Tahap 6 — UI/UX Refresh
+
+Identitas visual gelap (`0xFF000000` / `0xFF0A0D11` / `0xFF12181F`), ice blue (`0xFF62D9FF`), teks sekunder minimal `0xFF93A8BC`, dan label kapital berjarak dipertahankan dan dirapikan. Tidak ada perubahan jalur audio, DSP, resampler, `PlaybackService`, logika pustaka, maupun versi aplikasi (`versionCode = 20`, `versionName = "1.6.0"`).
+
+### 6C.1 Keputusan Desain per Layar
+
+1. **Layar Mesin Suara (`SoundEngineScreen.kt`) — Layar Penuh, Bukan Dialog:**
+   - **Kenapa layar penuh di dalam `MainActivity` dan bukan `AlertDialog`:** (a) dialog Equalizer, Visualizer, dan Pengaturan Output Audio tetap bisa dibuka di atasnya tanpa tumpukan dua dialog yang sempit dan rapuh, (b) `BackHandler` di `AudioHome` mengembalikan pengguna persis ke layar asal (dibuka dari Pustaka -> kembali ke Pustaka; dari Now Playing -> kembali ke Now Playing) tanpa mereset posisi pustaka, (c) area layar penuh 360–411 dp jauh lebih lega untuk pemilih mode A/B, status fallback, meter hidup, dan kontrol resampler dibanding dialog sempit, dan (d) Robolectric dapat menangkapnya langsung melalui `decorView` activity.
+   - **Tab Mesin:** seluruh status berasal tunggal dari `AudioDiagnosticSnapshot` — tiga kartu mode besar (`Legacy` / `Native (Rust)` / `Bypass`) dengan kalimat jujur dan penanda terpilih berlapis (border + lingkaran centang + badge `DIPILIH`, tidak mengandalkan warna saja; tanpa klaim bit-perfect), kartu Keadaan Sekarang (menonjolkan banner fallback & catatan bypass parsial `process.bypassStatusNote` termasuk resampler aktif atau tempo/pitch `!= 1,0`), sakelar Limiter dengan label efektif dari model, bagian Resampler yang memakai composable bersama `ResamplerControlsSection` + satu jalur simpan `saveAndDispatchResamplerSettings`, meter PCM hidup (`LivePcmMeterSection` terisolasi agar update `AudioAnalysisState` per buffer tidak me-recompose layar lain; skala `-60..0 dBFS` dengan tanda `-1 dBFS`; keadaan diam `<= -60 dBFS` tampil tenang sebagai meter kosong + `"diam"`, bukan `-120.0`), dan jalan pintas berlabel ke Equalizer, Efek DSP & Reverb, Tempo & Pitch, Visualizer, serta Pengaturan Output Audio.
+   - **Tab Diagnostik (`AudioDiagnosticsContent` di `HiResAudioDialog.kt`):** diekstrak dari `HiResAudioDialog` lama (pembungkus dialog lama dihapus karena tidak lagi punya pemanggil) tanpa menduplikasi pemilih mode maupun analyzer hidup. Tetap memuat utuh tiga lapis (Sumber, Proses termasuk catatan posisi analyzer, Output termasuk tingkat bukti rute, AudioTrack, kemampuan perangkat, daftar perangkat terhubung bertumpuk rapi, batas API Android) dan tombol **Perbarui Diagnostik**.
+
+2. **Now Playing (`MainActivity.kt`):**
+   - Header `"NOW PLAYING  •  HI-RES"` statis diganti menjadi `"NOW PLAYING"` saja; badge `"HI-RES"` hanya tampil di kartu status saat `diagnostics.source.isSourceHiRes == true`.
+   - **Waveform hiasan dibuang:** array karangan `FloatArray(40) { 0.16f + ((i * 17 + 9) % 23) / 30f }` dan 44 bar palsunya dihapus seluruhnya. Diganti seek bar bersih dengan state seret lokal (`isSeeking` + `seekPreview`) agar polling posisi 400 ms tidak melawan jari saat diseret, label waktu `12 sp`, dan kontrol A–B repeat berlabel (`Set A`, `Set B`, `Reset A–B`) dengan status aktif jelas.
+   - Isi Now Playing dapat di-scroll (`verticalScroll`) dengan `ShyntaxBottomBar` terpasang tetap di bawahnya; lebar maksimum sampul dibatasi adaptif (`208/244/308 dp`) agar kontrol tetap terjangkau di layar pendek (`360x640 dp`).
+   - Judul lagu mendukung hingga 2 baris + ellipsis, artis 1 baris + ellipsis, dan album 1 baris + ellipsis bila tersedia.
+   - Transport: tombol acak dan ulang memakai lingkaran terisi + border + titik indikator saat aktif (dan `RepeatOne` tetap berbeda dari `Repeat`).
+   - Kartu status ringkas 2 baris yang dapat ditekan (membuka Mesin Suara tab Diagnostik): baris 1 menampilkan ringkasan sumber + badge `HI-RES` sumber bila benar + pill mode efektif/fallback; baris 2 menampilkan rute output beserta penanda perkiraannya dengan ellipsis agar nama perangkat panjang tidak mendorong kolom lain, plus ikon chevron sebagai penanda ketuk.
+   - Baris aksi berlabel (ikon di atas, label 1 baris `11 sp` di bawah): `Suara`, `EQ`, `Lirik`, `Timer` (dengan indikator aktif), dan `Visual`, menggantikan chip 8 sp kapital lama.
+
+3. **Kurva Respons EQ Terhitung (`EqResponse.kt` & `EqualizerDialog.kt`):**
+   - **Yang dihitung:** fungsi murni `EqResponse.kt` (tanpa Compose/Android) mencerminkan persis biquad RBJ `f64` Rust (`biquad.rs`, `params.rs`, `engine.rs`): peaking, low shelf, high shelf, clamp frekuensi `10 Hz .. 0,48 * fs`, clamp Q `0,1 .. 20`, gain 0 dB -> identitas, cek stabilitas Schur-Cohn, band grafik di atas `0,48 * fs` dilewati (bukan menumpuk di Nyquist), 31-band ISO (`Q = 4,318473171369986`), 10-band (`Q = √2`, pemetaan indeks `i * 30 / 9`), parametrik 5-band, ditambah bass shelf 100 Hz (`0..100% -> 0..+9 dB`, `Q = 1/√2`), treble shelf 6,3 kHz (`-12..+12 dB`, `Q = 1/√2`), dan preamp. Evaluasi magnitudo memakai bentuk setengah-sudut `phi = sin^2(pi*f/fs)` di ~240 titik log-spaced (`20 Hz..20 kHz`) + penyisipan titik pusat band aktif, dengan skala vertikal otomatis (`±12 / ±18 / ±24 / ±36 / ±48 dB`) agar penumpukan band tidak terpotong diam-diam.
+   - **Yang TIDAK diklaim di Legacy / Fallback / Bypass:** grafik secara eksplisit menyatakan bahwa kurva adalah **model Native (Rust)** pada sample rate aliran aktif (atau `48 kHz (asumsi)` saat belum ada aliran). Pada mode **Legacy** atau **Fallback**, kurva digambar putus-putus/redup dengan keterangan bahwa EQ perangkat Android (umumnya 5 band) menghasilkan respons berbeda. Pada mode **Bypass**, kurva tampil datar `0 dB` dengan keterangan bahwa EQ dan kontrol nada tidak diproses. Keterangan di bawah grafik juga menyatakan bahwa loudness, reverb, stereo width, dan limiter tidak termasuk dalam kurva.
+   - **Perapian dialog EQ:** teks `8–9 sp` dinaikkan ke `10–12 sp`, 4 tab memakai `ScrollableTabRow`, scroll vertikal bertumpuk di tab Parametrik dihapus, knob reverb dikecilkan ke `64 dp` dalam kolom `weight(1f)` agar 3 sebaris tidak bertabrakan di dialog sempit, dan sakelar Reverb dipisah ke header panel.
+
+4. **Pustaka & Komponen Bersama (`MainActivity.kt`, `ShyntaxUiComponents.kt`, `AudioOutputSettingsDialog.kt`):**
+   - Header pustaka dipecah menjadi 2 baris: baris 1 merek `"SHYNTAX AUDIO"` (`maxLines = 1, softWrap = false`) + hanya 1 ikon (Pengaturan); baris 2 `"MUSIC LIBRARY"` + badge versi — memperbaiki keluhan judul pecah vertikal.
+   - Baris 7 ikon tanpa label (dengan dua ikon `GraphicEq` kembar) diganti baris chip berlabel horizontal: `Urutkan`, `Tambah` (tidak memakai `"Tambah Lagu"` agar tidak bertabrakan dengan tombol tambah lagu daftar putar), `Mesin Suara`, `Equalizer`, `Lirik`, `Visualizer`.
+   - Placeholder `Color.Gray` dinaikkan ke `0xFF93A8BC`; baris lagu dan mini player dilengkapi ellipsis, target sentuh >= 48 dp, dan state seret aman pada slider mini player.
+   - `ShyntaxUiComponents.kt` memusatkan palet warna, `ShyntaxTestTags`, `ShyntaxSectionHeader`, `ShyntaxInfoRow` (otomatis menumpuk vertikal untuk nilai panjang seperti nama Bluetooth / daftar sample rate), `ShyntaxActionRow`, `ShyntaxActionChip`, dan `ShyntaxNoticeBanner`.
+
+### 6C.2 Peta Jalan Masuk Fitur yang Berpindah (Kontrak `AUDIT_TAHAP_0.md` §7 Utuh)
+
+| Fitur | Jalan Masuk Lama | Jalan Masuk Sekarang |
+|---|---|---|
+| **Mesin Suara (Mode Legacy/Native/Bypass, Limiter, Resampler, Analyzer)** | Dialog `HiResAudioDialog` (dari ikon Headphone pustaka / tombol Info Now Playing / Pengaturan) & `AudioOutputSettingsDialog` | Bottom bar **Audio** (dari Pemutar & Pustaka), chip **Mesin Suara** di Pustaka, tombol **Suara** di Now Playing, menu titik tiga pemutar, dan dialog **Pengaturan -> Mesin Suara** |
+| **Diagnostik 3 Lapis (dulu `Analyzer Hi-Res`)** | Tombol Info kartu status Now Playing / Pengaturan -> `Analyzer Hi-Res` | Mengetuk **kartu status Now Playing** (langsung ke tab Diagnostik), tab **Diagnostik** di Mesin Suara, menu titik tiga pemutar -> **Diagnostik Audio**, dan **Pengaturan -> Diagnostik Audio** |
+| **Pengaturan Output Audio** | Bottom bar **Audio** / ikon Headphone header pustaka | Mesin Suara -> **Pengaturan Output Audio**, menu titik tiga pemutar, dan **Pengaturan -> Output Audio** (kontrol resampler kini juga tersedia langsung di tab Mesin) |
+| **Kembali ke Pemutar dari Pustaka** | Ikon Album di header pustaka + bottom bar **Putar** | Bottom bar **Putar**, ketuk judul mini player, atau tombol Back dari root Pustaka |
+| **DSP Lanjutan** | Ikon `GraphicEq` kedua tanpa label di pustaka | Mesin Suara -> **Efek DSP & Reverb**, tab **DSP** di Equalizer, dan **Pengaturan -> DSP Lanjutan** |
+
+---
+
+## 7. Daftar Tes (Tahap 2 + 3 + 4 + Resampler + Tahap A + Tahap 5 + Tahap 6)
 
 ### Rust (`rust-dsp/src/`: 50 lama + 19 baru = **69 unit test — LULUS LOKAL**)
 - **50 tes lama** (Tahap 2 + 3 + Resampler) dipertahankan; 2 tes snapshot di `params.rs` + 1 tes di `lib.rs` diperbarui mengikuti ukuran Snapshot V2 (276 byte).
@@ -374,13 +418,17 @@ Satu model terstruktur di `AudioOutputDiagnostics.kt` yang langsung siap dipakai
   - `params.rs` (1 tes): vektor emas FNV-1a 64-bit (`0xab2f17cbfce8d1f6`) untuk paritas byte-per-byte Kotlin <-> Rust V2.
   - `engine.rs` (4 tes): respons frekuensi Bass Boost (`40/60/100/250/1k Hz` lintas `25/50/75/100%` + `0%` bit-exact), respons & simetri Treble (`500/2k/6,3k/8k/16k Hz` untuk `±12/±6 dB` + `eq_enabled=false`), Loudness + seluruh efek ekstrem bersamaan + limiter `-1 dBFS` + kecocokan meter, serta invarian ukuran buffer + smoothing anti-klik tengah sinus + pemulihan NaN + penolakan ketat V1/corrupt V2 tanpa mutasi state.
 
-### Kotlin (`app/src/test/`: 104 lama + 24 tes baru Tahap 5 = **128 tes Kotlin PASSED di CI #228; 2 screenshot SKIPPED**)
-- **104 tes lama** dipertahankan utuh tanpa perubahan asersi (terverifikasi hijau di CI #226).
+### Kotlin (`app/src/test/`: 128 lama + 24 tes baru Tahap 6 = **152 tes Kotlin — menunggu eksekusi CI**; 2 screenshot `@Ignore` lama tetap dipertahankan)
+- **104 tes lama (Tahap 1–A)** dan **24 tes Tahap 5** dipertahankan seluruh kasusnya. Selector string statis lama `"NOW PLAYING  •  HI-RES"` pada `EmptyLibraryTest.kt`, `LibraryBackNavigationTest.kt`, dan `LibraryBackInstrumentedTest.kt` disesuaikan ke `ShyntaxTestTags.NOW_PLAYING_SCREEN` + `"NOW PLAYING"` tanpa menghapus kasus atau melemahkan asersi.
 - **10 tes baru Tahap A (CI #226):**
   - `RustDspBridgeTest.kt` (+1), `DspEngineControllerTest.kt` (+2), `AppBackupManagerTest.kt` (+3), `AudioVisualizerControllerTest.kt` (+4).
 - **24 tes baru Tahap 5 (pure JVM, tanpa perangkat; PASSED di CI #228):**
   - `AudioOutputDiagnosticsTest.kt` (+15): resolver rute lintas semua jenjang (routed device menang atas BT+USB, API 33 antisipasi saat idle/paused, `<33` BT+USB ambigu bukan tebakan, satu eksternal perkiraan, speaker saja, daftar kosong, routed device yang dicabut di tengah tidak lagi dilaporkan aktual, serta penjelasan sadar keadaan track saat `PLAYING` + `routedDevice == null` atau perangkat rute hilang dari daftar pada API 33+ dan di bawah API 33), `BoundedFollowUpScheduler` (batas maks 3 cek / `1,5 dtk`, berhenti lebih awal saat rute aktual terkonfirmasi, cancel-and-replace saat hint baru, pembatalan bersih saat idle/pause), penamaan perangkat (product name vs model HP vs kosong vs tipe tak dikenal), pemformatan kemampuan (rate kosong = `"rate sembarang menurut perangkat"`, urutan/dedup rate, encoding dikenal/tak dikenal, profil API 31 tidak mencampur rate antar-encoding, kanal apa adanya), tiga lapis diagnostik (Bypass bersih vs Bypass dengan resampler aktif vs Bypass dengan speed/pitch `!= 1,0`, kondisi idle tidak mengarang format proses/output, verifikasi eksplisit nol klaim terlarang).
   - `AiffHeaderAndMetadataTest.kt` (+9): parser header AIFF 16-bit 44,1 kHz, AIFF 24-bit 96 kHz, AIFC `sowt` + `FVER`, chunk asing termasuk panjang ganjil berpading sebelum `COMM`, penolakan bersih berkas terpotong/bukan AIFF/`COMM` rusak/rate `Inf`/`NaN`/negatif/melebihi anggaran baca tanpa exception lolos, penggabungan metadata (`Player.currentTracks` menang untuk lagu dimuat, URI tak cocok ditolak, `ENCODING_PCM_FLOAT` tidak pernah dikarang jadi kedalaman bit sumber atau badge HI-RES, ALAC belum dimuat jujur menunggu dimuat, badge HI-RES khusus fakta sumber).
+- **24 tes baru Tahap 6 (menunggu eksekusi CI):**
+  - `EqResponseTest.kt` (+16, pure JVM): verifikasi nilai acuan RBJ (peaking 1 kHz +6 dB Q 4,3185, peaking 1 kHz -12 dB Q √2, low shelf 100 Hz +9 dB, high shelf 6,3 kHz +12 dB, penumpukan 1 kHz + 1,25 kHz, semua 31 band +12 dB + riak + skala otomatis, peaking 20 kHz @ 44,1 kHz), rata = 0 dB, preamp-only, EQ mati menyisakan preamp + shelf, pemetaan indeks 10-band, parametrik 5-band, skip di atas `0,48 * fs` pada 8 kHz, input ekstrem/NaN/Infinity aman, pembulatan skala tidak memotong kurva, dan kemonotonan frekuensi log.
+  - `SoundEngineNavigationTest.kt` (+6, Robolectric Compose): buka tab Mesin dari Now Playing + tiga kartu mode, pindah ke tab Diagnostik menampilkan tiga lapis, Back kembali ke Now Playing, Back kembali ke Pustaka bila dibuka dari Pustaka, ketuk kartu status Now Playing membuka tab Diagnostik + Back kembali ke Now Playing, serta memilih mode Bypass memperbarui preferensi & `DspRuntimeState` secara aman (dibersihkan di `@After`).
+  - `UiPreviewScreenshotTest.kt` (+2, Robolectric `@GraphicsMode(GraphicsMode.Mode.NATIVE)`): menguji navigasi & menangkap pratinjau PNG best-effort di kualifikasi `w411dp-h915dp-xxhdpi` (Now Playing, Equalizer, Mesin Suara Mesin & Diagnostik, Pustaka) dan `w360dp-h640dp-xxhdpi` (Now Playing, Mesin Suara Mesin, Pustaka) ke `app/build/outputs/ui-previews/`, diunggah CI via `actions/upload-artifact@v4` dengan `if-no-files-found: ignore`. Kegagalan render dicatat ke log tanpa menggagalkan CI.
 
 ---
 
@@ -420,4 +468,9 @@ bash scripts/verify-native-in-apk.sh app/build/outputs/apk/release/app-release.a
 4. **Uji Visualizer re-attach nyata pada HP asli:** dengan `RECORD_AUDIO` diizinkan, buka Visualizer lalu ganti format/rate/track atau paksa pergantian `audio_session_id` (restart service / pindah output audio) untuk memastikan `android.media.audiofx.Visualizer` nyata pada AudioFlinger benar-benar tersambung ulang dan tidak macet; dan uji dengan `RECORD_AUDIO` ditolak untuk memastikan tidak crash dan tidak memunculkan dialog izin berulang.
 5. **Uji Backup ZIP SAF nyata pada HP asli:** ekspor ZIP lewat `CreateDocument`, ubah pengaturan/playlist/cache, lalu pulihkan lewat `OpenDocument` dan pastikan seluruh 9 pref + `library_cache.json` pulih dan efek langsung aktif.
 6. **Uji fallback perangkat non-`arm64-v8a` & pengukuran CPU/memori nyata:** memastikan jalur Fallback Legacy tetap mulus.
-7. **Tahap selanjutnya:** UI/UX refresh Tahap 6 (langsung memakai `AudioDiagnosticSnapshot` tiga lapis yang sudah disiapkan di Tahap 5).
+7. **Uji visual & ergonomi Tahap 6 langsung di HP pemilik (termasuk font sistem diperbesar & layar sempit):**
+   - Memeriksa header Pustaka ("SHYNTAX AUDIO" 1 baris tidak pecah) dan chip aksi horizontal berlabel.
+   - Memeriksa proporsi Now Playing di layar asli (sampul vs scroll, seek bar saat diseret, status kartu ringkas dengan nama perangkat Bluetooth/USB panjang, keterbacaan baris 5 aksi, serta tidak adanya sisa waveform hiasan).
+   - Memeriksa layar penuh Mesin Suara (tab Mesin & Diagnostik), responsivitas meter Peak/RMS hidup saat lagu berputar, pembukaan dialog EQ/Output di atas Mesin Suara, dan perilaku tombol Back sistem kembali ke layar asal.
+   - Memeriksa dialog Equalizer di lebar HP nyata: 4 tab `ScrollableTabRow`, skala & label kurva respons RBJ saat menggeser band/preamp/bass/treble di mode Legacy, Native, dan Bypass, serta keterbacaan 3 knob Reverb sebaris.
+   - Meninjau artefak PNG `SHYNTAX-AUDIO-ui-previews` dari CI (jika Robolectric Native Graphics berhasil merender di runner Linux) sebagai pemeriksaan awal sebelum tes HP asli.

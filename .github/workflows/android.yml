@@ -131,3 +131,12 @@ jobs:
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
+
+      - name: Upload UI preview screenshots (Robolectric)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SHYNTAX-AUDIO-ui-previews
+          path: app/build/outputs/ui-previews/*.png
+          if-no-files-found: ignore
+          retention-days: 14

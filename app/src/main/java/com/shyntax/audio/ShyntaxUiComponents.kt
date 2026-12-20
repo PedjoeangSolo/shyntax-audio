@@ -1,0 +1,312 @@
+package com.shyntax.audio
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+/**
+ * Shared visual tokens and small UI building blocks reused across Now Playing,
+ * Library, Sound Engine, Equalizer, and Output Settings.
+ */
+internal val ShyntaxIce = Color(0xFF62D9FF)
+internal val ShyntaxBackground = Color(0xFF000000)
+internal val ShyntaxPanel = Color(0xFF0A0D11)
+internal val ShyntaxPanelRaised = Color(0xFF12181F)
+internal val ShyntaxSelectedFill = Color(0xFF123040)
+internal val ShyntaxBorder = Color(0xFF23303D)
+internal val ShyntaxMuted = Color(0xFF93A8BC)
+internal val ShyntaxWarning = Color(0xFFFFC168)
+internal val ShyntaxDanger = Color(0xFFFF9B9B)
+
+/**
+ * Stable Compose test tags shared across production UI and unit/instrumented tests.
+ */
+internal object ShyntaxTestTags {
+    const val NOW_PLAYING_SCREEN = "now_playing_screen"
+    const val NOW_PLAYING_STATUS_CARD = "now_playing_status_card"
+    const val LIBRARY_SCREEN = "library_screen"
+    const val BOTTOM_NAV_PLAYER = "bottom_nav_player"
+    const val BOTTOM_NAV_LIBRARY = "bottom_nav_library"
+    const val BOTTOM_NAV_LYRICS = "bottom_nav_lyrics"
+    const val BOTTOM_NAV_AUDIO = "bottom_nav_audio"
+    const val SOUND_ENGINE_SCREEN = "sound_engine_screen"
+    const val SOUND_ENGINE_BACK = "sound_engine_back"
+    const val SOUND_ENGINE_TAB_ENGINE = "sound_engine_tab_engine"
+    const val SOUND_ENGINE_TAB_DIAGNOSTICS = "sound_engine_tab_diagnostics"
+    const val SOUND_ENGINE_PANEL_ENGINE = "sound_engine_panel_engine"
+    const val SOUND_ENGINE_PANEL_DIAGNOSTICS = "sound_engine_panel_diagnostics"
+    const val SOUND_ENGINE_MODE_LEGACY = "sound_engine_mode_legacy"
+    const val SOUND_ENGINE_MODE_NATIVE = "sound_engine_mode_native"
+    const val SOUND_ENGINE_MODE_BYPASS = "sound_engine_mode_bypass"
+    const val DIAGNOSTICS_LAYER_SOURCE = "diagnostics_layer_source"
+    const val DIAGNOSTICS_LAYER_PROCESS = "diagnostics_layer_process"
+    const val DIAGNOSTICS_LAYER_OUTPUT = "diagnostics_layer_output"
+    const val DIAGNOSTICS_REFRESH_BUTTON = "diagnostics_refresh_button"
+}
+
+@Composable
+internal fun ShyntaxSectionHeader(
+    title: String,
+    modifier: Modifier = Modifier
+) {
+    Text(
+        text = title.uppercase(),
+        color = ShyntaxIce,
+        fontSize = 10.sp,
+        fontWeight = FontWeight.Bold,
+        letterSpacing = 1.5.sp,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = modifier
+    )
+}
+
+/**
+ * Label-value row that adapts cleanly to long values (Bluetooth names, sample rate lists,
+ * API 31 profiles) by stacking vertically instead of crushing text into narrow columns.
+ */
+@Composable
+internal fun ShyntaxInfoRow(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier,
+    valueColor: Color = Color.White
+) {
+    if (label.isBlank()) {
+        Text(
+            text = value,
+            color = valueColor,
+            fontSize = 12.sp,
+            modifier = modifier
+                .fillMaxWidth()
+                .padding(vertical = 2.dp)
+        )
+        return
+    }
+    val stackVertically = value.length > 28 || label.length > 24
+    if (stackVertically) {
+        Column(
+            modifier = modifier
+                .fillMaxWidth()
+                .padding(vertical = 3.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = label,
+                color = ShyntaxMuted,
+                fontSize = 12.sp
+            )
+            Text(
+                text = value,
+                color = valueColor,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium
+            )
+        }
+    } else {
+        Row(
+            modifier = modifier
+                .fillMaxWidth()
+                .padding(vertical = 3.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.Top
+        ) {
+            Text(
+                text = label,
+                color = ShyntaxMuted,
+                fontSize = 12.sp,
+                modifier = Modifier.weight(0.45f)
+            )
+            Text(
+                text = value,
+                color = valueColor,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                textAlign = TextAlign.End,
+                modifier = Modifier.weight(0.55f)
+            )
+        }
+    }
+}
+
+/**
+ * Full-width shortcut/navigation row used in both Settings and Sound Engine.
+ */
+@Composable
+internal fun ShyntaxActionRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = ShyntaxPanelRaised,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, ShyntaxBorder),
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 54.dp)
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = ShyntaxIce,
+                modifier = Modifier.size(22.dp)
+            )
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    color = Color.White,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = subtitle,
+                    color = ShyntaxMuted,
+                    fontSize = 12.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(Modifier.width(6.dp))
+            Icon(
+                imageVector = Icons.Default.ChevronRight,
+                contentDescription = null,
+                tint = ShyntaxMuted,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+    }
+}
+
+/**
+ * Labeled action chip with icon + readable single-line label and Material3 48dp touch target.
+ */
+@Composable
+internal fun ShyntaxActionChip(
+    label: String,
+    icon: ImageVector,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    selected: Boolean = false
+) {
+    FilterChip(
+        selected = selected,
+        onClick = onClick,
+        modifier = modifier,
+        leadingIcon = {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp)
+            )
+        },
+        label = {
+            Text(
+                text = label,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false
+            )
+        },
+        colors = FilterChipDefaults.filterChipColors(
+            containerColor = ShyntaxPanelRaised,
+            labelColor = Color.White,
+            iconColor = ShyntaxIce,
+            selectedContainerColor = ShyntaxSelectedFill,
+            selectedLabelColor = ShyntaxIce,
+            selectedLeadingIconColor = ShyntaxIce
+        )
+    )
+}
+
+/**
+ * Compact status or warning callout banner for fallback, bypass notes, and pending reconfigure.
+ */
+@Composable
+internal fun ShyntaxNoticeBanner(
+    message: String,
+    isWarning: Boolean,
+    modifier: Modifier = Modifier,
+    title: String? = null
+) {
+    val accent = if (isWarning) ShyntaxWarning else ShyntaxIce
+    val fill = if (isWarning) Color(0x24FFC168) else Color(0x1A62D9FF)
+    Surface(
+        color = fill,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(
+                imageVector = if (isWarning) Icons.Default.Warning else Icons.Default.Info,
+                contentDescription = null,
+                tint = accent,
+                modifier = Modifier
+                    .padding(top = 1.dp)
+                    .size(18.dp)
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                if (!title.isNullOrBlank()) {
+                    Text(
+                        text = title,
+                        color = accent,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Text(
+                    text = message,
+                    color = if (isWarning) Color(0xFFFFE4B5) else Color.White,
+                    fontSize = 12.sp
+                )
+            }
+        }
+    }
+}
