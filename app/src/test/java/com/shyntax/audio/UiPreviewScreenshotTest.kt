@@ -71,6 +71,15 @@ class UiPreviewScreenshotTest {
             composeRule.onAllNodesWithText("Belum ada lagu").fetchSemanticsNodes().isEmpty()
         }
         composeRule.waitForIdle()
+        // Freeze the animation clock only after launch has settled.
+        // Material3 selection animations on the Sound Engine screen
+        // intermittently never reach idle under Robolectric's
+        // auto-advancing clock (60 s AppNotIdleException on several CI
+        // runs, identical navigation passing on others), while a manual
+        // clock from the very start starves launch and restore instead.
+        // These tests assert navigation and capture previews, not
+        // animation timing; waitUntil() still advances where needed.
+        composeRule.mainClock.autoAdvance = false
         return launched!!
     }
 
