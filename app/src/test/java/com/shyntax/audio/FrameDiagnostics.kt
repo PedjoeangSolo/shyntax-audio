@@ -1,7 +1,7 @@
 package com.shyntax.audio
 
 import android.app.Activity
-import android.os.Choreographer
+import android.view.Choreographer
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
@@ -149,15 +149,16 @@ object FrameDiagnostics {
         )
 
         out.appendLine("-- Recomposer yang berjalan --")
-        val recomposers = runCatching { Recomposer.runningRecomposers.value }.getOrElse {
-            out.appendLine("  runningRecomposers tidak terbaca: $it"); emptySet()
-        }
+        val recomposers: Collection<Any> =
+            runCatching { Recomposer.runningRecomposers.value }.getOrElse {
+                out.appendLine("  runningRecomposers tidak terbaca: $it"); emptyList()
+            }
         if (recomposers.isEmpty()) out.appendLine("  (tidak ada)")
         recomposers.forEach { info ->
             out.appendLine(
                 "  ${info.javaClass.name}@${System.identityHashCode(info).toString(16)}" +
-                    " state=${runCatching { info.state.value }.getOrNull()}" +
-                    " hasPendingWork=${runCatching { info.hasPendingWork }.getOrNull()}" +
+                    " state=${readProperty(info, "getState")?.let { readProperty(it, "getValue") }}" +
+                    " hasPendingWork=${readProperty(info, "getHasPendingWork")}" +
                     " changeCount=${readProperty(info, "getChangeCount")}"
             )
             // Field internalnya yang menentukan: invalidations yang tidak
