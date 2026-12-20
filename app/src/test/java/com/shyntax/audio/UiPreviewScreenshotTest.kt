@@ -90,6 +90,19 @@ class UiPreviewScreenshotTest {
         captureTopDialogWindowOrLog("phone_411dp_equalizer.png")
         composeRule.onNodeWithText("SELESAI").performClick()
         composeRule.waitForIdle()
+        composeRule.onNodeWithTag(ShyntaxTestTags.NOW_PLAYING_SCREEN).assertIsDisplayed()
+    }
+
+    // Separate activity on purpose. Continuing straight from a dismissed
+    // Equalizer dialog into Sound Engine left Robolectric unable to reach
+    // idle on some CI runs (50643221706, 50643983715), while the same Sound
+    // Engine navigation from a fresh activity passes in
+    // SoundEngineNavigationTest and in the compact preview below. The
+    // navigation assertions stay strict; only the sequencing changes.
+    @Test
+    @Config(sdk = [34], qualifiers = "w411dp-h915dp-xxhdpi")
+    fun captureStandardPhone411dpSoundEngineAndLibraryPreviews() {
+        val activity = launchSeeded()
 
         // 3. Sound Engine — Mesin tab
         composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_AUDIO).performClick()
