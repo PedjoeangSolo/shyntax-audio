@@ -22,8 +22,6 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 
-private val LyricsIce = Color(0xFF62D9FF)
-
 data class LyricLine(val timeMs: Long?, val text: String)
 
 fun parseLyrics(raw: String): List<LyricLine> {
@@ -52,9 +50,15 @@ fun parseLyrics(raw: String): List<LyricLine> {
     return result.sortedWith(compareBy<LyricLine> { it.timeMs ?: Long.MAX_VALUE })
 }
 
-/** Deep tint sampled from the artwork (Spotify-style backdrop); falls back to deep ice blue. */
-private fun artworkTint(bitmap: Bitmap?): Color {
-    if (bitmap == null) return Color(0xFF0E2A38)
+/**
+ * Tint sampled from the artwork (Spotify-style backdrop); falls back to ice
+ * blue. Gelap deepens the cover colour so white lines sit on it, Terang washes
+ * it out towards the background instead, because dark lines over a deep tint
+ * wouldn't be readable at all.
+ */
+private fun artworkTint(bitmap: Bitmap?, isDark: Boolean): Color {
+    val fallback = if (isDark) Color(0xFF0E2A38) else Color(0xFFD3EAF5)
+    if (bitmap == null) return fallback
     return try {
         val small = Bitmap.createScaledBitmap(bitmap, 12, 12, true)
         var r = 0L
@@ -70,21 +74,28 @@ private fun artworkTint(bitmap: Bitmap?): Color {
                 n++
             }
         }
-        if (n == 0) return Color(0xFF0E2A38)
-        val darken = 0.5f
-        Color(
-            red = (r.toFloat() / n / 255f) * darken,
-            green = (g.toFloat() / n / 255f) * darken,
-            blue = (b.toFloat() / n / 255f) * darken
+        if (n == 0) return fallback
+        val cover = Color(
+            red = r.toFloat() / n / 255f,
+            green = g.toFloat() / n / 255f,
+            blue = b.toFloat() / n / 255f
         )
+        if (isDark) {
+            Color(cover.red * 0.5f, cover.green * 0.5f, cover.blue * 0.5f)
+        } else {
+            // 80% of the way to the light background: the cover still tints
+            // the screen, but the darkest possible cover lands near #BABFC3,
+            // which keeps the sung line near 9.8:1.
+            androidx.compose.ui.graphics.lerp(cover, ShyntaxLightPalette.background, 0.80f)
+        }
     } catch (e: Exception) {
-        Color(0xFF0E2A38)
+        fallback
     }
 }
 
 /**
  * Full-screen Spotify-style lyrics: large bold lines over an artwork-tinted
- * backdrop, the line being sung in bright white, the rest dimmed, auto-scrolling
+ * backdrop, the line being sung at full strength, the rest dimmed, auto-scrolling
  * with playback. Tapping a timestamped line seeks to it. Tempo & pitch controls
  * live in the Equalizer dialog now, not here.
  */
@@ -102,7 +113,11 @@ fun LyricsDialog(
     val lines = remember(lyrics) { parseLyrics(lyrics) }
     val synced = lines.any { it.timeMs != null }
     val activeIndex = if (synced) lines.indexOfLast { it.timeMs != null && it.timeMs <= positionMs } else -1
-    val tint = remember(artwork) { artworkTint(artwork) }
+    val isDark = ShyntaxThemeState.palette.isDark
+    val tint = remember(artwork, isDark) { artworkTint(artwork, isDark) }
+    // Dimmed lines need more opacity in Terang: dark text at 42% over a pale
+    // tint is much weaker than white at 42% over black.
+    val dimAlpha = if (isDark) 0.42f else 0.60f
     val listState = rememberLazyListState()
     LaunchedEffect(activeIndex) {
         if (activeIndex >= 0) {
@@ -111,17 +126,17 @@ fun LyricsDialog(
         }
     }
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Column(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(tint, Color.Black)))) {
+        Column(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(tint, ShyntaxBackground)))) {
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    "Lirik", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold,
+                    "Lirik", color = ShyntaxText, fontSize = 17.sp, fontWeight = FontWeight.Bold,
                     modifier = Modifier.padding(start = 12.dp)
                 )
                 Spacer(Modifier.weight(1f))
-                IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, "Tutup", tint = Color.White) }
+                IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, "Tutup", tint = ShyntaxText) }
             }
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp),
@@ -133,7 +148,7 @@ fun LyricsDialog(
             if (onlineStatus.isNotBlank()) {
                 Text(
                     onlineStatus,
-                    color = LyricsIce, fontSize = 12.sp, textAlign = TextAlign.Center,
+                    color = ShyntaxIce, fontSize = 12.sp, textAlign = TextAlign.Center,
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)
                 )
             }
@@ -141,7 +156,7 @@ fun LyricsDialog(
                 Box(Modifier.weight(1f).fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
                     Text(
                         "Belum ada lirik untuk lagu ini.\nKetuk Cari Lirik Online untuk mengambil lirik dari internet, atau Impor dari File untuk memilih file .lrc / .txt.",
-                        color = Color.White.copy(alpha = .75f), fontSize = 16.sp, lineHeight = 24.sp,
+                        color = ShyntaxText.copy(alpha = .75f), fontSize = 16.sp, lineHeight = 24.sp,
                         textAlign = TextAlign.Center
                     )
                 }
@@ -156,9 +171,9 @@ fun LyricsDialog(
                         Text(
                             line.text,
                             color = when {
-                                !synced -> Color.White.copy(alpha = .9f)
-                                index == activeIndex -> Color.White
-                                else -> Color.White.copy(alpha = .42f)
+                                !synced -> ShyntaxText.copy(alpha = .9f)
+                                index == activeIndex -> ShyntaxText
+                                else -> ShyntaxText.copy(alpha = dimAlpha)
                             },
                             fontSize = 24.sp, lineHeight = 33.sp, fontWeight = FontWeight.Bold,
                             modifier = Modifier.fillMaxWidth()
@@ -171,7 +186,7 @@ fun LyricsDialog(
             if (synced) {
                 Text(
                     "Ketuk baris lirik untuk melompat ke bagian itu",
-                    color = Color.White.copy(alpha = .45f), fontSize = 11.sp,
+                    color = ShyntaxText.copy(alpha = dimAlpha + 0.08f), fontSize = 11.sp,
                     modifier = Modifier.fillMaxWidth().padding(bottom = 14.dp),
                     textAlign = TextAlign.Center
                 )

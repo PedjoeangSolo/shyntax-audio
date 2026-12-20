@@ -68,7 +68,10 @@ internal object LibraryTestSeed {
         "shyntax_dsp",
         "shyntax_eq",
         "shyntax_visualizer",
-        "shyntax_lyrics"
+        "shyntax_lyrics",
+        // Theme choice, so a test that picks Terang can't leave the next
+        // test in the same JVM looking at a light app.
+        "shyntax_appearance"
     )
 
     fun seed(context: Context, trackUris: List<String>) {

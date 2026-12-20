@@ -35,16 +35,32 @@ import androidx.compose.ui.unit.sp
 /**
  * Shared visual tokens and small UI building blocks reused across Now Playing,
  * Library, Sound Engine, Equalizer, and Output Settings.
+ *
+ * The tokens resolve through [ShyntaxThemeState] instead of holding dark
+ * constants, so Gelap, Terang and Auto reach every screen and dialog from one
+ * place. Screens should paint with these rather than `Color.White` or a hex
+ * literal: a literal that reads well on black is exactly what turns invisible
+ * in Terang. The exceptions are colours that sit on something the theme
+ * doesn't own, such as a white icon on a coloured category circle.
  */
-internal val ShyntaxIce = Color(0xFF62D9FF)
-internal val ShyntaxBackground = Color(0xFF000000)
-internal val ShyntaxPanel = Color(0xFF0A0D11)
-internal val ShyntaxPanelRaised = Color(0xFF12181F)
-internal val ShyntaxSelectedFill = Color(0xFF123040)
-internal val ShyntaxBorder = Color(0xFF23303D)
-internal val ShyntaxMuted = Color(0xFF93A8BC)
-internal val ShyntaxWarning = Color(0xFFFFC168)
-internal val ShyntaxDanger = Color(0xFFFF9B9B)
+internal val ShyntaxIce: Color get() = ShyntaxThemeState.palette.ice
+internal val ShyntaxOnIce: Color get() = ShyntaxThemeState.palette.onIce
+internal val ShyntaxBackground: Color get() = ShyntaxThemeState.palette.background
+internal val ShyntaxBackgroundTop: Color get() = ShyntaxThemeState.palette.backgroundTop
+internal val ShyntaxPanel: Color get() = ShyntaxThemeState.palette.panel
+internal val ShyntaxPanelRaised: Color get() = ShyntaxThemeState.palette.panelRaised
+internal val ShyntaxSelectedFill: Color get() = ShyntaxThemeState.palette.selectedFill
+internal val ShyntaxBorder: Color get() = ShyntaxThemeState.palette.border
+internal val ShyntaxText: Color get() = ShyntaxThemeState.palette.text
+internal val ShyntaxMuted: Color get() = ShyntaxThemeState.palette.muted
+internal val ShyntaxWarning: Color get() = ShyntaxThemeState.palette.warning
+internal val ShyntaxDanger: Color get() = ShyntaxThemeState.palette.danger
+internal val ShyntaxBottomBar: Color get() = ShyntaxThemeState.palette.bottomBar
+internal val ShyntaxInactiveTrack: Color get() = ShyntaxThemeState.palette.inactiveTrack
+internal val ShyntaxMeterTrack: Color get() = ShyntaxThemeState.palette.meterTrack
+internal val ShyntaxPlayButton: Color get() = ShyntaxThemeState.palette.playButton
+internal val ShyntaxOnPlayButton: Color get() = ShyntaxThemeState.palette.onPlayButton
+internal val ShyntaxArtworkScrim: Color get() = ShyntaxThemeState.palette.artworkScrim
 
 /**
  * Stable Compose test tags shared across production UI and unit/instrumented tests.
@@ -70,6 +86,10 @@ internal object ShyntaxTestTags {
     const val DIAGNOSTICS_LAYER_PROCESS = "diagnostics_layer_process"
     const val DIAGNOSTICS_LAYER_OUTPUT = "diagnostics_layer_output"
     const val DIAGNOSTICS_REFRESH_BUTTON = "diagnostics_refresh_button"
+    const val SETTINGS_BUTTON = "settings_button"
+    const val THEME_OPTION_DARK = "theme_option_dark"
+    const val THEME_OPTION_LIGHT = "theme_option_light"
+    const val THEME_OPTION_AUTO = "theme_option_auto"
 }
 
 @Composable
@@ -98,7 +118,7 @@ internal fun ShyntaxInfoRow(
     label: String,
     value: String,
     modifier: Modifier = Modifier,
-    valueColor: Color = Color.White
+    valueColor: Color = ShyntaxText
 ) {
     if (label.isBlank()) {
         Text(
@@ -191,7 +211,7 @@ internal fun ShyntaxActionRow(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = title,
-                    color = Color.White,
+                    color = ShyntaxText,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
@@ -249,7 +269,7 @@ internal fun ShyntaxActionChip(
         },
         colors = FilterChipDefaults.filterChipColors(
             containerColor = ShyntaxPanelRaised,
-            labelColor = Color.White,
+            labelColor = ShyntaxText,
             iconColor = ShyntaxIce,
             selectedContainerColor = ShyntaxSelectedFill,
             selectedLabelColor = ShyntaxIce,
@@ -269,7 +289,7 @@ internal fun ShyntaxNoticeBanner(
     title: String? = null
 ) {
     val accent = if (isWarning) ShyntaxWarning else ShyntaxIce
-    val fill = if (isWarning) Color(0x24FFC168) else Color(0x1A62D9FF)
+    val fill = accent.copy(alpha = if (isWarning) 0.14f else 0.10f)
     Surface(
         color = fill,
         shape = RoundedCornerShape(12.dp),
@@ -303,7 +323,7 @@ internal fun ShyntaxNoticeBanner(
                 }
                 Text(
                     text = message,
-                    color = if (isWarning) Color(0xFFFFE4B5) else Color.White,
+                    color = ShyntaxText,
                     fontSize = 12.sp
                 )
             }

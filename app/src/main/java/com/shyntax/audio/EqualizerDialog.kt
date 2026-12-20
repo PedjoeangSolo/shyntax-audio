@@ -167,7 +167,7 @@ fun EqualizerDialog(
                 )
                 Text(
                     "Equalizer",
-                    color = Color.White,
+                    color = ShyntaxText,
                     fontSize = 22.sp,
                     fontWeight = FontWeight.Bold
                 )
@@ -216,7 +216,7 @@ fun EqualizerDialog(
                                 } else {
                                     "Band EQ dilewati (preamp & shelf tetap tampil di kurva Native)"
                                 },
-                                color = Color.White,
+                                color = ShyntaxText,
                                 fontSize = 12.sp
                             )
                         }
@@ -286,7 +286,7 @@ fun EqualizerDialog(
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("PREAMP", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
+                                Text("PREAMP", color = ShyntaxText, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
                                 Text(String.format(Locale.US, "%+.1f dB", preamp), color = ShyntaxIce, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             }
                             Slider(value = preamp, onValueChange = onPreampChange, valueRange = -12f..12f)
@@ -300,7 +300,7 @@ fun EqualizerDialog(
                                         .weight(1f)
                                         .padding(end = 8.dp)
                                 ) {
-                                    Text("LIMITER", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
+                                    Text("LIMITER", color = ShyntaxText, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
                                     Text(
                                         if (limiterEnabled) "Proteksi puncak -1 dBFS aktif" else "Proteksi puncak nonaktif",
                                         color = ShyntaxMuted,
@@ -310,7 +310,7 @@ fun EqualizerDialog(
                                 Switch(checked = limiterEnabled, onCheckedChange = onLimiterChange)
                             }
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("BASS BOOST", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
+                                Text("BASS BOOST", color = ShyntaxText, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
                                 Text("$bassBoost%", color = ShyntaxIce, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             }
                             Slider(
@@ -384,7 +384,7 @@ fun EqualizerDialog(
                                     .fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Text("GRAPHIC EQUALIZER", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
+                                Text("GRAPHIC EQUALIZER", color = ShyntaxText, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
                                 Text(if (bandCount == 31) "31 BAND" else "10 BAND", color = ShyntaxIce, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                             }
                             Row(
@@ -462,7 +462,7 @@ fun EqualizerDialog(
                                 ) {
                                     Text(
                                         "Band ${i + 1} • ${f.roundToInt()} Hz",
-                                        color = Color.White,
+                                        color = ShyntaxText,
                                         fontSize = 13.sp,
                                         fontWeight = FontWeight.Bold
                                     )
@@ -529,7 +529,7 @@ fun EqualizerDialog(
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("TEMPO / KECEPATAN", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
+                                Text("TEMPO / KECEPATAN", color = ShyntaxText, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
                                 Text(String.format(Locale.US, "%.2f×", speed), color = ShyntaxIce, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             }
                             Slider(value = speed, onValueChange = onSpeedChange, valueRange = 0.5f..2f)
@@ -539,7 +539,7 @@ fun EqualizerDialog(
                                 Text("200%", color = ShyntaxMuted, fontSize = 11.sp)
                             }
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("PITCH", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
+                                Text("PITCH", color = ShyntaxText, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
                                 Text(
                                     "${if (pitchSemitones > 0) "+" else ""}$pitchSemitones semitone",
                                     color = ShyntaxIce,
@@ -577,9 +577,9 @@ fun EqualizerDialog(
                     var dspW by remember(dspWidth) { mutableFloatStateOf(dspWidth.toFloat()) }
                     var dspL by remember(dspLoudness) { mutableFloatStateOf(dspLoudness.toFloat()) }
                     val dspSliderColors = SliderDefaults.colors(
-                        thumbColor = Color.White,
+                        thumbColor = ShyntaxText,
                         activeTrackColor = ShyntaxIce,
-                        inactiveTrackColor = Color(0xFF3A4652)
+                        inactiveTrackColor = ShyntaxInactiveTrack
                     )
                     Surface(
                         color = ShyntaxPanel,
@@ -592,22 +592,22 @@ fun EqualizerDialog(
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("BASS BOOST", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
+                                Text("BASS BOOST", color = ShyntaxText, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
                                 Text("${dspB.toInt()}%", color = ShyntaxIce, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             }
                             Slider(value = dspB, onValueChange = { dspB = it }, valueRange = 0f..100f, colors = dspSliderColors)
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("TREBLE", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
+                                Text("TREBLE", color = ShyntaxText, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
                                 Text("${dspT.toInt()} dB", color = ShyntaxIce, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             }
                             Slider(value = dspT, onValueChange = { dspT = it }, valueRange = -12f..12f, colors = dspSliderColors)
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("STEREO WIDTH", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
+                                Text("STEREO WIDTH", color = ShyntaxText, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
                                 Text("${dspW.toInt()}%", color = ShyntaxIce, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             }
                             Slider(value = dspW, onValueChange = { dspW = it }, valueRange = 0f..100f, colors = dspSliderColors)
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("LOUDNESS ENHANCER", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
+                                Text("LOUDNESS ENHANCER", color = ShyntaxText, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
                                 Text("${dspL.toInt()} mB", color = ShyntaxIce, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             }
                             Slider(value = dspL, onValueChange = { dspL = it }, valueRange = 0f..1000f, steps = 19, colors = dspSliderColors)
@@ -715,7 +715,7 @@ private fun EqResponseChartCard(
                     horizontalAlignment = Alignment.End
                 ) {
                     Text("+$scale", color = ShyntaxMuted, fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
-                    Text("0 dB", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                    Text("0 dB", color = ShyntaxText, fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                     Text("-$scale", color = ShyntaxMuted, fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                 }
                 Spacer(Modifier.width(6.dp))
@@ -733,7 +733,7 @@ private fun EqResponseChartCard(
                         val y = padY + plotHeight * i / 4f
                         val isZero = i == 2
                         drawLine(
-                            color = if (isZero) Color.White.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.08f),
+                            color = if (isZero) ShyntaxText.copy(alpha = 0.28f) else ShyntaxText.copy(alpha = 0.08f),
                             start = Offset(0f, y),
                             end = Offset(size.width, y),
                             strokeWidth = if (isZero) 1.2.dp.toPx() else 1.dp.toPx()
@@ -744,7 +744,7 @@ private fun EqResponseChartCard(
                     listOf(200.0, 2_000.0).forEach { freqMark ->
                         val x = size.width * EqResponse.logPositionFor(freqMark)
                         drawLine(
-                            color = Color.White.copy(alpha = 0.08f),
+                            color = ShyntaxText.copy(alpha = 0.08f),
                             start = Offset(x, padY),
                             end = Offset(x, size.height - padY),
                             strokeWidth = 1.dp.toPx()
@@ -892,10 +892,10 @@ private fun VerticalEqFader(
             val bottom = size.height - 6.dp.toPx()
             val zero = (top + bottom) / 2f
             val thumb = top + ((12f - v) / 24f) * (bottom - top)
-            drawLine(Color(0xFF34495C), Offset(x, top), Offset(x, bottom), 4.dp.toPx(), cap = StrokeCap.Round)
+            drawLine(ShyntaxInactiveTrack, Offset(x, top), Offset(x, bottom), 4.dp.toPx(), cap = StrokeCap.Round)
             drawLine(ShyntaxIce.copy(alpha = 0.75f), Offset(x, zero), Offset(x, thumb), 4.dp.toPx(), cap = StrokeCap.Round)
-            drawLine(Color.White.copy(alpha = 0.35f), Offset(x - 8.dp.toPx(), zero), Offset(x + 8.dp.toPx(), zero), 1.dp.toPx())
-            drawCircle(Color.White, 7.dp.toPx(), Offset(x, thumb))
+            drawLine(ShyntaxText.copy(alpha = 0.35f), Offset(x - 8.dp.toPx(), zero), Offset(x + 8.dp.toPx(), zero), 1.dp.toPx())
+            drawCircle(ShyntaxText, 7.dp.toPx(), Offset(x, thumb))
             drawCircle(ShyntaxIce, 4.dp.toPx(), Offset(x, thumb))
         }
         Text(
@@ -936,13 +936,13 @@ private fun ReverbKnob(
             val cx = size.width / 2f
             val cy = size.height / 2f
             val r = size.minDimension / 2f - 1.5.dp.toPx()
-            drawCircle(Color(0xFF1B1E24), radius = r, center = Offset(cx, cy))
-            drawCircle(Color(0xFF3A4652), radius = r, center = Offset(cx, cy), style = Stroke(width = 1.5.dp.toPx()))
+            drawCircle(ShyntaxPanelRaised, radius = r, center = Offset(cx, cy))
+            drawCircle(ShyntaxInactiveTrack, radius = r, center = Offset(cx, cy), style = Stroke(width = 1.5.dp.toPx()))
             val theta = Math.toRadians((135f + current * 270f).toDouble())
             val inner = r - 10.dp.toPx()
             val outer = r - 3.dp.toPx()
             drawLine(
-                color = Color.White,
+                color = ShyntaxText,
                 start = Offset(cx + inner * cos(theta).toFloat(), cy + inner * sin(theta).toFloat()),
                 end = Offset(cx + outer * cos(theta).toFloat(), cy + outer * sin(theta).toFloat()),
                 strokeWidth = 3.5.dp.toPx(),
@@ -952,7 +952,7 @@ private fun ReverbKnob(
         if (showCaption) {
             Text(
                 text = label,
-                color = Color.White,
+                color = ShyntaxText,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
                 textAlign = TextAlign.Center,
@@ -1036,7 +1036,7 @@ private fun ReverbPanel(reverb: ReverbSettings, onReverbChange: (ReverbSettings)
                             .fillMaxWidth()
                             .heightIn(min = 48.dp)
                     ) {
-                        Text("Preset", fontSize = 12.sp, color = Color.White, maxLines = 1)
+                        Text("Preset", fontSize = 12.sp, color = ShyntaxText, maxLines = 1)
                     }
                     DropdownMenu(expanded = presetMenu, onDismissRequest = { presetMenu = false }) {
                         presets.forEach { (name, preset) ->
@@ -1053,7 +1053,7 @@ private fun ReverbPanel(reverb: ReverbSettings, onReverbChange: (ReverbSettings)
                         .weight(1f)
                         .heightIn(min = 48.dp)
                 ) {
-                    Text("Simpan", fontSize = 12.sp, color = Color.White, maxLines = 1)
+                    Text("Simpan", fontSize = 12.sp, color = ShyntaxText, maxLines = 1)
                 }
             }
             Row(
@@ -1062,7 +1062,7 @@ private fun ReverbPanel(reverb: ReverbSettings, onReverbChange: (ReverbSettings)
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column {
-                    Text("Mix", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    Text("Mix", color = ShyntaxText, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                     Text(
                         String.format(Locale("id", "ID"), "%.2f", rv.mix),
                         color = ShyntaxMuted,

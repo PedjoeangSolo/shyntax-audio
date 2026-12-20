@@ -71,8 +71,8 @@ fun TrackMetadataDialog(
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = ShyntaxIce,
         unfocusedBorderColor = ShyntaxBorder,
-        focusedTextColor = Color.White,
-        unfocusedTextColor = Color.White,
+        focusedTextColor = ShyntaxText,
+        unfocusedTextColor = ShyntaxText,
         focusedLabelColor = ShyntaxIce,
         unfocusedLabelColor = ShyntaxMuted,
         cursorColor = ShyntaxIce
@@ -92,7 +92,7 @@ fun TrackMetadataDialog(
                 )
                 Text(
                     text = "Detail & Edit",
-                    color = Color.White,
+                    color = ShyntaxText,
                     fontSize = 20.sp,
                     fontWeight = FontWeight.Bold
                 )
@@ -269,8 +269,8 @@ fun TrackMetadataDialog(
 
 private fun sourceTint(source: MetadataSource): Color = when (source) {
     MetadataSource.MANUAL -> ShyntaxIce
-    MetadataSource.EMBEDDED_TAG -> Color.White
-    MetadataSource.ONLINE_MUSICBRAINZ -> Color(0xFF9BE7FF)
+    MetadataSource.EMBEDDED_TAG -> ShyntaxText
+    MetadataSource.ONLINE_MUSICBRAINZ -> ShyntaxIce
     MetadataSource.LOCAL_GUESS -> ShyntaxWarning
     MetadataSource.NONE -> ShyntaxMuted
 }

@@ -65,7 +65,7 @@ fun ResamplerControlsSection(
             }
         }
         if (safe.mode == ResamplerMode.MANUAL) {
-            Text("Target sample rate", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            Text("Target sample rate", color = ShyntaxText, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             resamplerRates.chunked(3).forEach { row ->
                 Row(
                     modifier = Modifier
@@ -89,7 +89,7 @@ fun ResamplerControlsSection(
                     }
                 }
             }
-            Text("Kualitas interpolasi", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            Text("Kualitas interpolasi", color = ShyntaxText, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -156,7 +156,7 @@ fun AudioOutputSettingsDialog(onDismiss: () -> Unit) {
         title = {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text("SHYNTAX", color = ShyntaxIce, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
-                Text("Pengaturan Output Audio", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                Text("Pengaturan Output Audio", color = ShyntaxText, fontSize = 20.sp, fontWeight = FontWeight.Bold)
                 Text("Driver, resampler & preferensi keluaran", color = ShyntaxMuted, fontSize = 12.sp)
             }
         },
@@ -226,11 +226,11 @@ fun AudioOutputSettingsDialog(onDismiss: () -> Unit) {
 
                 HorizontalDivider(color = ShyntaxBorder)
                 ShyntaxSectionHeader("Buffer & Penundaan")
-                Text("Ukuran Buffer: ${buffer.toInt()} ms", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Text("Ukuran Buffer: ${buffer.toInt()} ms", color = ShyntaxText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 Slider(value = buffer, onValueChange = { buffer = it }, onValueChangeFinished = { savePreferencesOnly() }, valueRange = 100f..1000f, steps = 17)
-                Text("Penundaan Rekonfigurasi: ${reconfigure.toInt()} ms", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Text("Penundaan Rekonfigurasi: ${reconfigure.toInt()} ms", color = ShyntaxText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 Slider(value = reconfigure, onValueChange = { reconfigure = it }, onValueChangeFinished = { savePreferencesOnly() }, valueRange = 0f..3000f, steps = 29)
-                Text("Delay Visualisasi / Lirik: ${lyricDelay.toInt()} ms", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Text("Delay Visualisasi / Lirik: ${lyricDelay.toInt()} ms", color = ShyntaxText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 Slider(value = lyricDelay, onValueChange = { lyricDelay = it }, onValueChangeFinished = { savePreferencesOnly() }, valueRange = -1000f..1000f, steps = 39)
 
                 HorizontalDivider(color = ShyntaxBorder)
@@ -270,7 +270,7 @@ private fun SettingSwitch(
         ) {
             Text(
                 text = title,
-                color = Color.White,
+                color = ShyntaxText,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier

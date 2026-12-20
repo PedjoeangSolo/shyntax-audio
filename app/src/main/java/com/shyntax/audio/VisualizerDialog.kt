@@ -37,6 +37,9 @@ import kotlin.math.pow
 import kotlin.math.sin
 import kotlinx.coroutines.delay
 
+// The canvas stays black with the bright ice blue in every theme: it's a
+// spectrum display, and a pale one would wash the bars out. The dialog
+// around it follows the theme like everything else.
 private val VisualIce = Color(0xFF62D9FF)
 private val VisualBg = Color(0xFF000000)
 
@@ -67,7 +70,7 @@ fun VisualizerDialog(
         properties = DialogProperties(usePlatformDefaultWidth = fullscreen)
     ) {
         Surface(
-            color = Color(0xFF0A0D11),
+            color = ShyntaxPanel,
             shape = RoundedCornerShape(22.dp),
             modifier = if (fullscreen) Modifier.fillMaxSize() else Modifier.fillMaxWidth()
         ) {
@@ -77,14 +80,14 @@ fun VisualizerDialog(
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
-                        Text("AUDIO VISUALIZER", color = VisualIce, style = MaterialTheme.typography.labelLarge)
-                        Text("SHYNTAX • LIVE FFT", color = Color.LightGray, style = MaterialTheme.typography.labelSmall)
+                        Text("AUDIO VISUALIZER", color = ShyntaxIce, style = MaterialTheme.typography.labelLarge)
+                        Text("SHYNTAX • LIVE FFT", color = ShyntaxMuted, style = MaterialTheme.typography.labelSmall)
                     }
                     IconButton(onClick = { fullscreen = !fullscreen }) {
                         Icon(
                             if (fullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
                             contentDescription = if (fullscreen) "Keluar layar penuh" else "Layar penuh",
-                            tint = VisualIce
+                            tint = ShyntaxIce
                         )
                     }
                     TextButton(onClick = onDismiss) { Text("Tutup") }
@@ -94,21 +97,21 @@ fun VisualizerDialog(
                     if (fullscreen) Modifier.fillMaxWidth().weight(1f)
                     else Modifier.fillMaxWidth().height(210.dp)
                 )
-                Text(status, color = if (status.startsWith("Terhubung")) VisualIce else Color.LightGray,
+                Text(status, color = if (status.startsWith("Terhubung")) ShyntaxIce else ShyntaxMuted,
                     style = MaterialTheme.typography.bodySmall)
-                Text("MODE", color = VisualIce, style = MaterialTheme.typography.labelSmall)
+                Text("MODE", color = ShyntaxIce, style = MaterialTheme.typography.labelSmall)
                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf("Waveform", "Spectrum", "Circular", "Oscilloscope", "Particles").forEach {
                         FilterChip(selected = mode == it, onClick = { onMode(it) }, label = { Text(it) })
                     }
                 }
-                Text("FRAME RATE  •  ${fps} FPS", color = Color.White, style = MaterialTheme.typography.labelMedium)
+                Text("FRAME RATE  •  ${fps} FPS", color = ShyntaxText, style = MaterialTheme.typography.labelMedium)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf(15, 30, 60).forEach { value ->
                         FilterChip(selected = fps == value, onClick = { onFps(value) }, label = { Text("${value}") })
                     }
                 }
-                Text("KUALITAS  •  ${quality} BINS", color = Color.White, style = MaterialTheme.typography.labelMedium)
+                Text("KUALITAS  •  ${quality} BINS", color = ShyntaxText, style = MaterialTheme.typography.labelMedium)
                 Slider(value = quality.toFloat(), onValueChange = { onQuality((it.toInt() / 32 * 32).coerceIn(32, 128)) },
                     valueRange = 32f..128f, steps = 2)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
@@ -116,7 +119,7 @@ fun VisualizerDialog(
                     OutlinedButton(onClick = onStop, modifier = Modifier.weight(1f)) { Text("Jeda") }
                 }
                 Text("Visualizer membaca output sesi pemutar. FPS dan jumlah bin dapat diturunkan untuk menghemat baterai.",
-                    color = Color.LightGray, style = MaterialTheme.typography.bodySmall)
+                    color = ShyntaxMuted, style = MaterialTheme.typography.bodySmall)
             }
         }
     }

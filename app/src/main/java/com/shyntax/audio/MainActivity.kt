@@ -22,6 +22,9 @@ import android.provider.OpenableColumns
 import android.provider.MediaStore
 import androidx.documentfile.provider.DocumentFile
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.enableEdgeToEdge
+import androidx.core.view.WindowCompat
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -30,6 +33,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -78,11 +82,21 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.MoreExecutors
 
-private val Ice = Color(0xFF62D9FF)
-private val Background = Color(0xFF000000)
-private val Panel = Color(0xFF0A0D11)
-private val PanelRaised = Color(0xFF12181F)
-private val MutedText = Color(0xFF93A8BC)
+// Short names for the shared theme tokens; see ShyntaxTheme.kt. These used
+// to be dark constants, which is why the phone's light/dark setting never
+// changed anything in this app.
+private val Ice: Color get() = ShyntaxIce
+private val Background: Color get() = ShyntaxBackground
+private val Panel: Color get() = ShyntaxPanel
+private val PanelRaised: Color get() = ShyntaxPanelRaised
+private val MutedText: Color get() = ShyntaxMuted
+
+/**
+ * Bright ice for icons sitting on the dark artwork placeholder. That
+ * placeholder stays dark in every theme, like a cover would, so the deeper
+ * Terang ice would disappear into it.
+ */
+private val ArtworkIce = Color(0xFF62D9FF)
 private const val PREFS = "shyntax_library"
 private const val TRACK_URIS = "track_uris"
 private val artworkBitmapCache = object : LruCache<String, Bitmap>(12 * 1024 * 1024) {
@@ -205,6 +219,7 @@ class MainActivity : ComponentActivity() {
     private var currentArtwork by mutableStateOf<Bitmap?>(null)
     private var scanStatus by mutableStateOf("Menyiapkan pemindaian musik…")
     private var onlineMetadataEnabled by mutableStateOf(OnlineMetadataSettings.DEFAULT_ENABLED)
+    private var themeMode by mutableStateOf(ShyntaxThemeMode.DARK)
     private val onlineMetadataClient by lazy { MusicBrainzHttpClient(versionName = BuildConfig.VERSION_NAME) }
     private val onlineEnricher by lazy { OnlineMetadataEnricher(onlineMetadataClient) }
     private var onlineEnrichmentJob: Job? = null
@@ -275,6 +290,24 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // targetSdk 35 already forces edge-to-edge on Android 15+, which is
+        // how the header ended up under the clock. Asking for it everywhere
+        // keeps one layout path, and ShyntaxTheme pads the content clear of
+        // the bars. Bars stay transparent so the theme's own background and
+        // bottom bar show through instead of a scrim that fights them.
+        // Guarded because window decoration must never be able to stop the
+        // player starting; the insets padding does the real work either way.
+        runCatching {
+            val transparentBars = SystemBarStyle.auto(
+                android.graphics.Color.TRANSPARENT,
+                android.graphics.Color.TRANSPARENT
+            )
+            enableEdgeToEdge(
+                statusBarStyle = transparentBars,
+                navigationBarStyle = transparentBars
+            )
+        }
+        themeMode = ShyntaxThemeSettings.load(this)
         onlineMetadataEnabled = OnlineMetadataSettings.isEnabled(this)
         restoreLibrary()
         restorePlayHistory()
@@ -361,12 +394,17 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme(
-                primary = Ice, background = Background, surface = Panel,
-                onBackground = Color.White, onSurface = Color.White,
-                secondaryContainer = ShyntaxSelectedFill, onSecondaryContainer = Ice,
-                surfaceVariant = PanelRaised, onSurfaceVariant = MutedText
-            )) {
+            ShyntaxTheme(mode = themeMode) { isDark ->
+                // Clock and gesture pill follow the theme King picked, not
+                // whatever the phone is set to: Terang on a dark phone still
+                // needs dark status-bar icons.
+                SideEffect {
+                    runCatching {
+                        val controller = WindowCompat.getInsetsController(window, window.decorView)
+                        controller.isAppearanceLightStatusBars = !isDark
+                        controller.isAppearanceLightNavigationBars = !isDark
+                    }
+                }
                 val activeTrackForDiagnostics = tracks.getOrNull(currentTrackIndex)
                 val displayedUri = activeTrackForDiagnostics?.uri?.toString()
                 val matchingProbe = sourceFallbackProbe?.takeIf { it.uri == displayedUri }
@@ -533,6 +571,11 @@ class MainActivity : ComponentActivity() {
                     },
                     onlineMetadataEnabled = onlineMetadataEnabled,
                     onOnlineMetadataEnabledChange = { enabled -> updateOnlineMetadataEnabled(enabled) },
+                    themeMode = themeMode,
+                    onThemeModeChange = { mode ->
+                        themeMode = mode
+                        ShyntaxThemeSettings.save(this, mode)
+                    },
                     metadataDialogTrack = metadataDialogTrackUri?.let { uriKey ->
                         tracks.firstOrNull { it.uri.toString() == uriKey }
                     },
@@ -1081,6 +1124,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun reloadUiPreferencesAfterRestore() {
+        themeMode = ShyntaxThemeSettings.load(this)
         onlineMetadataEnabled = OnlineMetadataSettings.isEnabled(this)
         if (!onlineMetadataEnabled) {
             onlineEnrichmentJob?.cancel()
@@ -1438,7 +1482,9 @@ class MainActivity : ComponentActivity() {
 
     /**
      * Enriches eligible tracks in the background (strictly non-blocking, bounded batch,
-     * 1 req/s rate limit enforced by [MusicBrainzHttpClient], silent failure, zero greedy retries).
+     * 1 req/s rate limit and polite busy-server retries in [MusicBrainzHttpClient]).
+     * A missing cover makes a track eligible on its own, complete file tags included,
+     * and a failed attempt stays eligible instead of being benched for the session.
      * When [onlineMetadataEnabled] is OFF, cancels any pending job and performs ZERO network calls.
      */
     private fun scheduleOnlineEnrichment(priorityUri: String? = null) {
@@ -1486,14 +1532,28 @@ class MainActivity : ComponentActivity() {
                     )
                 }.getOrNull() ?: continue
 
-                if (outcome.networkError) continue
+                // A failure is not an answer. Give the URI back so the next trigger
+                // (playing the track, reopening the app, toggling the switch) tries
+                // again, instead of the old behaviour where one 503 quietly benched
+                // the track for the whole session while it still said "Belum dicari".
+                val serverOrNetworkDown = outcome.failure?.kind == OnlineFailureKind.SERVER_BUSY ||
+                    outcome.failure?.kind == OnlineFailureKind.NO_CONNECTION
+                if (outcome.failure != null) sessionAttemptedOnlineUris.remove(uriKey)
+                if (outcome.networkError) {
+                    // MusicBrainz is shedding load or the network is gone: the rest
+                    // of the batch would only collect the same answer 31 more times.
+                    if (serverOrNetworkDown) break
+                    continue
+                }
 
                 val mbid = outcome.updatedTrack.onlineReleaseMbid
                 if (outcome.artworkBytes != null && MusicBrainzMatcher.isValidMbid(mbid)) {
                     OnlineArtworkCache.save(this@MainActivity, mbid, outcome.artworkBytes)
                 }
 
-                withContext(Dispatchers.Main) {
+                // NonCancellable: switching tracks cancels this job to reprioritise,
+                // but the request that already finished must not throw its result away.
+                withContext(NonCancellable + Dispatchers.Main) {
                     val idx = tracks.indexOfFirst { it.uri.toString() == uriKey }
                     if (idx in tracks.indices) {
                         // Re-merge against live state so any manual edit made while the request
@@ -1515,6 +1575,9 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+                // The match above is saved; its cover failed because the archive is
+                // busy or the network dropped, so stop rather than pound either one.
+                if (serverOrNetworkDown) break
             }
         }
     }
@@ -1592,14 +1655,10 @@ class MainActivity : ComponentActivity() {
                 }
             }
             metadataDialogOnlineBusy = false
-            metadataDialogOnlineStatus = when {
-                outcome == null || outcome.networkError ->
-                    "Gagal menghubungi MusicBrainz. Periksa koneksi internet lalu coba lagi."
-                outcome.updatedTrack.onlineLookupStatus == OnlineLookupStatus.FOUND ->
-                    "Kecocokan kuat ditemukan di MusicBrainz (edit manual & tag asli tetap dipertahankan)."
-                else ->
-                    "Tidak ditemukan kecocokan kuat (judul + durasi ±5 detik) di MusicBrainz."
-            }
+            // The outcome names its own failure: a busy MusicBrainz (503/429) must
+            // never be reported as a problem with the user's internet again.
+            metadataDialogOnlineStatus = outcome?.statusMessage()
+                ?: "Judul lagu ini belum bisa dipakai untuk pencarian MusicBrainz."
         }
     }
 
@@ -1790,12 +1849,12 @@ private fun EmptyLibrary(onChooseMusicFolder: () -> Unit, onImport: () -> Unit) 
     ) {
         Icon(Icons.Default.LibraryMusic, null, tint = Ice, modifier = Modifier.size(54.dp))
         Spacer(Modifier.height(12.dp))
-        Text("Perpustakaan masih kosong", color = Color.White, fontWeight = FontWeight.SemiBold)
+        Text("Perpustakaan masih kosong", color = ShyntaxText, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(6.dp))
         Text(
             "Pilih folder tempat lagu-lagumu disimpan. Shyntax akan memindainya sekali, " +
                 "lalu semua lagu di folder itu muncul di sini dan siap diputar.",
-            color = Color.LightGray, fontSize = 12.sp, textAlign = TextAlign.Center
+            color = MutedText, fontSize = 12.sp, textAlign = TextAlign.Center
         )
         Spacer(Modifier.height(16.dp))
         Button(onClick = onChooseMusicFolder) {
@@ -1816,11 +1875,11 @@ private fun LoadingLibrary() {
     ) {
         Icon(Icons.Default.LibraryMusic, null, tint = Ice, modifier = Modifier.size(54.dp))
         Spacer(Modifier.height(12.dp))
-        Text("Memuat perpustakaan…", color = Color.White, fontWeight = FontWeight.SemiBold)
+        Text("Memuat perpustakaan…", color = ShyntaxText, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(6.dp))
         Text(
             "Membaca daftar lagu yang tersimpan.",
-            color = Color.LightGray, fontSize = 12.sp, textAlign = TextAlign.Center
+            color = MutedText, fontSize = 12.sp, textAlign = TextAlign.Center
         )
     }
 }
@@ -1861,6 +1920,8 @@ private fun AudioHome(
     onParametricApply: (List<Float>, List<Float>, List<Float>) -> Unit,
     onlineMetadataEnabled: Boolean,
     onOnlineMetadataEnabledChange: (Boolean) -> Unit,
+    themeMode: ShyntaxThemeMode,
+    onThemeModeChange: (ShyntaxThemeMode) -> Unit,
     metadataDialogTrack: Track?,
     metadataDialogOnlineBusy: Boolean,
     metadataDialogOnlineStatus: String,
@@ -2116,6 +2177,8 @@ private fun AudioHome(
             versionName = BuildConfig.VERSION_NAME,
             onlineMetadataEnabled = onlineMetadataEnabled,
             onOnlineMetadataEnabledChange = onOnlineMetadataEnabledChange,
+            themeMode = themeMode,
+            onThemeModeChange = onThemeModeChange,
             onDismiss = { showSettings = false },
             onOpenLibrary = { showSettings = false; showSoundEngine = false; showLibraryChoice = true },
             onSleepTimer = { showSettings = false; showSleepTimer = true },
@@ -2136,7 +2199,7 @@ private fun AudioHome(
         AlertDialog(
             onDismissRequest = { showSleepTimer = false },
             containerColor = Panel,
-            title = { Text("Timer Tidur", color = Color.White) },
+            title = { Text("Timer Tidur", color = ShyntaxText) },
             text = {
                 Column {
                     Text(
@@ -2153,7 +2216,7 @@ private fun AudioHome(
                     }
                     if (sleepTimerEndMs > 0L) {
                         TextButton(onClick = { sleepTimerEndMs = 0L; showSleepTimer = false }) {
-                            Text("Matikan timer", color = Color(0xFFFFA3A3))
+                            Text("Matikan timer", color = ShyntaxDanger)
                         }
                     }
                 }
@@ -2195,7 +2258,7 @@ private fun AudioHome(
         Modifier
             .fillMaxSize()
             .background(
-                androidx.compose.ui.graphics.Brush.verticalGradient(listOf(Color(0xFF0B0F14), Color(0xFF000000), Background))
+                androidx.compose.ui.graphics.Brush.verticalGradient(listOf(ShyntaxBackgroundTop, Background, Background))
             )
             .testTag(ShyntaxTestTags.LIBRARY_SCREEN)
     ) {
@@ -2211,7 +2274,7 @@ private fun AudioHome(
             Spacer(Modifier.width(8.dp))
             Text(
                 text = buildAnnotatedString {
-                    withStyle(SpanStyle(color = Color.White)) { append("SHYNTAX") }
+                    withStyle(SpanStyle(color = ShyntaxText)) { append("SHYNTAX") }
                     withStyle(SpanStyle(color = Ice)) { append(" AUDIO") }
                 },
                 fontSize = 21.sp,
@@ -2221,7 +2284,10 @@ private fun AudioHome(
                 softWrap = false,
                 modifier = Modifier.weight(1f)
             )
-            IconButton(onClick = { showSettings = true }, modifier = Modifier.size(48.dp)) {
+            IconButton(
+                onClick = { showSettings = true },
+                modifier = Modifier.size(48.dp).testTag(ShyntaxTestTags.SETTINGS_BUTTON)
+            ) {
                 Icon(Icons.Default.Settings, "Pengaturan", tint = Ice)
             }
         }
@@ -2276,8 +2342,8 @@ private fun AudioHome(
             leadingIcon = { Icon(Icons.Default.Search, null, tint = Ice) },
             trailingIcon = { if (query.isNotEmpty()) IconButton(onClick = { query = "" }) { Icon(Icons.Default.Close, "Hapus") } },
             shape = RoundedCornerShape(14.dp), colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = Ice, unfocusedBorderColor = Color(0xFF2A343E),
-                focusedTextColor = Color.White, unfocusedTextColor = Color.White
+                focusedBorderColor = Ice, unfocusedBorderColor = ShyntaxBorder,
+                focusedTextColor = ShyntaxText, unfocusedTextColor = ShyntaxText
             )
         )
         Spacer(Modifier.height(8.dp))
@@ -2391,7 +2457,7 @@ private fun AudioHome(
                                 Icon(category.icon, null, tint = Color.White, modifier = Modifier.size(24.dp))
                             }
                             Spacer(Modifier.width(16.dp))
-                            Text(category.label, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                            Text(category.label, color = ShyntaxText, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                             if (category.count.isNotBlank()) Text(category.count, color = MutedText, fontSize = 11.sp)
                         }
                     }
@@ -2406,12 +2472,12 @@ private fun AudioHome(
                     LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         items(tracks, key = { it.uri.toString() }) { track ->
                             val added = playlists[currentPlaylist].orEmpty().contains(track.uri.toString())
-                            Surface(color = Color(0xFF0A0D11), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                            Surface(color = Panel, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
                                 Row(Modifier.padding(start = 8.dp, end = 2.dp, top = 7.dp, bottom = 7.dp), verticalAlignment = Alignment.CenterVertically) {
                                     TrackArtwork(track.uri, Modifier.size(48.dp), releaseMbid = track.onlineReleaseMbid)
                                     Spacer(Modifier.width(11.dp))
                                     Column(Modifier.weight(1f)) {
-                                        Text(track.title, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                                        Text(track.title, color = ShyntaxText, fontWeight = FontWeight.SemiBold, maxLines = 1)
                                         Text(track.artist, color = MutedText, fontSize = 11.sp, maxLines = 1)
                                     }
                                     IconButton(onClick = {
@@ -2423,7 +2489,7 @@ private fun AudioHome(
                         if (libraryDisplayState == LibraryDisplayState.LOADING) {
                             item { LoadingLibrary() }
                         } else if (tracks.isEmpty()) {
-                            item { Text("Belum ada lagu di pustaka.", color = Color.LightGray, modifier = Modifier.padding(18.dp)) }
+                            item { Text("Belum ada lagu di pustaka.", color = MutedText, modifier = Modifier.padding(18.dp)) }
                         }
                     }
                 }
@@ -2437,7 +2503,7 @@ private fun AudioHome(
                     }
                     LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         items(playlistTracks, key = { it.uri.toString() }) { track ->
-                            Surface(color = Color(0xFF0A0D11), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                            Surface(color = Panel, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
                                 Row(Modifier.padding(start = 8.dp, end = 2.dp, top = 7.dp, bottom = 7.dp), verticalAlignment = Alignment.CenterVertically) {
                                     TrackArtwork(track.uri, Modifier.size(48.dp), releaseMbid = track.onlineReleaseMbid)
                                     Spacer(Modifier.width(11.dp))
@@ -2445,16 +2511,16 @@ private fun AudioHome(
                                         val idx = playlistTracks.indexOfFirst { it.uri == track.uri }
                                         if (idx >= 0) onPlayQueue(playlistTracks, idx)
                                     }.padding(vertical = 5.dp)) {
-                                        Text(track.title, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                                        Text(track.title, color = ShyntaxText, fontWeight = FontWeight.SemiBold, maxLines = 1)
                                         Text("${track.artist}  •  ${formatDurationMs(track.durationMs)}", color = MutedText, fontSize = 11.sp, maxLines = 1)
                                     }
                                     IconButton(onClick = {
                                         savePlaylists(playlists + (currentPlaylist to playlists[currentPlaylist].orEmpty().filter { it != track.uri.toString() }))
-                                    }) { Icon(Icons.Default.Close, "Keluarkan dari daftar putar", tint = Color.LightGray) }
+                                    }) { Icon(Icons.Default.Close, "Keluarkan dari daftar putar", tint = MutedText) }
                                 }
                             }
                         }
-                        if (playlistTracks.isEmpty()) item { Text("Daftar putar ini masih kosong. Ketuk Tambah Lagu untuk mengisinya.", color = Color.LightGray, modifier = Modifier.padding(18.dp)) }
+                        if (playlistTracks.isEmpty()) item { Text("Daftar putar ini masih kosong. Ketuk Tambah Lagu untuk mengisinya.", color = MutedText, modifier = Modifier.padding(18.dp)) }
                     }
                 }
             } else {
@@ -2466,7 +2532,7 @@ private fun AudioHome(
                             modifier = Modifier.weight(1f), singleLine = true,
                             placeholder = { Text("Nama daftar putar baru", color = MutedText, fontSize = 13.sp) },
                             shape = RoundedCornerShape(12.dp),
-                            colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Ice, unfocusedBorderColor = Color(0xFF2A343E), focusedTextColor = Color.White, unfocusedTextColor = Color.White)
+                            colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Ice, unfocusedBorderColor = ShyntaxBorder, focusedTextColor = ShyntaxText, unfocusedTextColor = ShyntaxText)
                         )
                         Spacer(Modifier.width(8.dp))
                         Button(onClick = {
@@ -2478,25 +2544,25 @@ private fun AudioHome(
                     LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         items(playlists.keys.sorted(), key = { it }) { name ->
                             val uris = playlists[name].orEmpty()
-                            Surface(color = Color(0xFF0A0D11), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                            Surface(color = Panel, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
                                 Row(Modifier.padding(start = 8.dp, end = 2.dp, top = 7.dp, bottom = 7.dp), verticalAlignment = Alignment.CenterVertically) {
                                     Box(Modifier.size(46.dp).background(Color(0xFFB08968), androidx.compose.foundation.shape.CircleShape), contentAlignment = Alignment.Center) {
                                         Icon(Icons.Default.QueueMusic, null, tint = Color.White, modifier = Modifier.size(24.dp))
                                     }
                                     Spacer(Modifier.width(11.dp))
                                     Column(Modifier.weight(1f).clickable { openPlaylist = name }.padding(vertical = 5.dp)) {
-                                        Text(name, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                                        Text(name, color = ShyntaxText, fontWeight = FontWeight.SemiBold, maxLines = 1)
                                         Text("${uris.size} lagu", color = MutedText, fontSize = 11.sp)
                                     }
                                     IconButton(onClick = {
                                         val pts = uris.mapNotNull { u -> tracks.firstOrNull { it.uri.toString() == u } }
                                         if (pts.isNotEmpty()) onPlayQueue(pts, 0)
                                     }) { Icon(Icons.Default.PlayArrow, "Putar daftar putar", tint = Ice) }
-                                    IconButton(onClick = { savePlaylists(playlists - name) }) { Icon(Icons.Default.Delete, "Hapus daftar putar", tint = Color.LightGray) }
+                                    IconButton(onClick = { savePlaylists(playlists - name) }) { Icon(Icons.Default.Delete, "Hapus daftar putar", tint = MutedText) }
                                 }
                             }
                         }
-                        if (playlists.isEmpty()) item { Text("Belum ada daftar putar. Buat yang pertama dengan kolom di atas.", color = Color.LightGray, modifier = Modifier.padding(18.dp)) }
+                        if (playlists.isEmpty()) item { Text("Belum ada daftar putar. Buat yang pertama dengan kolom di atas.", color = MutedText, modifier = Modifier.padding(18.dp)) }
                     }
                 }
             }
@@ -2521,17 +2587,17 @@ private fun AudioHome(
                     }) { Icon(Icons.Default.ArrowBack, null); Text(if (currentPath == rootPath) "Kembali ke pustaka" else "Folder di atasnya") }
                 }
                 item {
-                    Text(currentPath.substringAfterLast('/').ifBlank { "Folder" }, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                    Text(currentPath.substringAfterLast('/').ifBlank { "Folder" }, color = ShyntaxText, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                 }
                 items(childFolders, key = { it.second }) { child ->
-                    Surface(color = Color(0xFF0A0D11), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                    Surface(color = Panel, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
                         Row(Modifier.padding(10.dp).clickable { hierarchyPath = child.second }, verticalAlignment = Alignment.CenterVertically) {
                             Box(Modifier.size(46.dp).background(Color(0xFF4C7DD9), androidx.compose.foundation.shape.CircleShape), contentAlignment = Alignment.Center) {
                                 Icon(Icons.Default.Folder, null, tint = Color.White, modifier = Modifier.size(24.dp))
                             }
                             Spacer(Modifier.width(11.dp))
                             Column(Modifier.weight(1f)) {
-                                Text(child.first, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                                Text(child.first, color = ShyntaxText, fontWeight = FontWeight.SemiBold, maxLines = 1)
                                 Text("${child.third} lagu", color = MutedText, fontSize = 11.sp)
                             }
                             Icon(Icons.Default.ChevronRight, null, tint = MutedText)
@@ -2543,12 +2609,12 @@ private fun AudioHome(
                         Row(Modifier.padding(10.dp).clickable { tab = "Folder"; groupFilter = currentPath }, verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Default.PlayArrow, null, tint = Ice)
                             Spacer(Modifier.width(8.dp))
-                            Text("Lihat ${directTracks.size} lagu di folder ini", color = Color.White, fontWeight = FontWeight.SemiBold)
+                            Text("Lihat ${directTracks.size} lagu di folder ini", color = ShyntaxText, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
                 if (childFolders.isEmpty() && directTracks.isEmpty()) item {
-                    Text("Tidak ada folder di sini.", color = Color.LightGray, modifier = Modifier.padding(18.dp))
+                    Text("Tidak ada folder di sini.", color = MutedText, modifier = Modifier.padding(18.dp))
                 }
             }
         } else if (libraryDisplayState != LibraryDisplayState.FILLED) {
@@ -2577,7 +2643,7 @@ private fun AudioHome(
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         rowNames.forEach { name ->
                             val groupTracks = groups[name].orEmpty()
-                            Surface(color = Color(0xFF10151C), shape = RoundedCornerShape(14.dp),
+                            Surface(color = Panel, shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier.weight(1f).clickable { groupFilter = name }) {
                                 Column(Modifier.padding(10.dp)) {
                                     val coverTrack = groupTracks.firstOrNull()
@@ -2587,13 +2653,13 @@ private fun AudioHome(
                                         Box(Modifier.fillMaxWidth().aspectRatio(1f).background(
                                             androidx.compose.ui.graphics.Brush.linearGradient(listOf(Color(0xFF14425C), Color(0xFF0A0D11), Color(0xFF123240))),
                                             RoundedCornerShape(10.dp)), contentAlignment = Alignment.Center) {
-                                            Icon(when (tab) { "Folder" -> Icons.Default.Folder; "Aliran" -> Icons.Default.MusicNote; "Tahun" -> Icons.Default.DateRange; "Komposer" -> Icons.Default.LibraryMusic; else -> Icons.Default.Person }, null, tint = Ice, modifier = Modifier.size(48.dp))
+                                            Icon(when (tab) { "Folder" -> Icons.Default.Folder; "Aliran" -> Icons.Default.MusicNote; "Tahun" -> Icons.Default.DateRange; "Komposer" -> Icons.Default.LibraryMusic; else -> Icons.Default.Person }, null, tint = ArtworkIce, modifier = Modifier.size(48.dp))
                                         }
                                     }
                                     Spacer(Modifier.height(9.dp))
                                     Text(
                                         if (tab == "Folder") groupTracks.firstOrNull()?.folderName?.ifBlank { "Tidak diketahui" } ?: "Tidak diketahui" else name,
-                                        color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1
+                                        color = ShyntaxText, fontWeight = FontWeight.SemiBold, maxLines = 1
                                     )
                                     Text("${groupTracks.size} lagu", color = MutedText, fontSize = 11.sp)
                                 }
@@ -2634,7 +2700,7 @@ private fun AudioHome(
                             Column(Modifier.weight(1f).clickable { playIndexed(indexed) }.padding(vertical = 5.dp)) {
                                 Text(
                                     track.title,
-                                    color = if (isActiveTrack) Ice else Color.White,
+                                    color = if (isActiveTrack) Ice else ShyntaxText,
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
@@ -2691,7 +2757,7 @@ private fun AudioHome(
                         Text("SEDANG DIPUTAR", color = MutedText, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp, maxLines = 1)
                         Text(
                             title,
-                            color = Color.White,
+                            color = ShyntaxText,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
@@ -2700,7 +2766,7 @@ private fun AudioHome(
                     }
                     FilledIconButton(
                         onClick = onPlayPause,
-                        colors = IconButtonDefaults.filledIconButtonColors(containerColor = Ice, contentColor = Color(0xFF07131E))
+                        colors = IconButtonDefaults.filledIconButtonColors(containerColor = Ice, contentColor = ShyntaxOnIce)
                     ) {
                         Icon(if (playing) Icons.Default.Pause else Icons.Default.PlayArrow, "Putar/Jeda")
                     }
@@ -2713,7 +2779,12 @@ private fun AudioHome(
                         miniSeeking = false
                         onSeek(target)
                     },
-                    valueRange = 0f..miniMaxDuration
+                    valueRange = 0f..miniMaxDuration,
+                    colors = SliderDefaults.colors(
+                        thumbColor = Ice,
+                        activeTrackColor = Ice,
+                        inactiveTrackColor = ShyntaxInactiveTrack
+                    )
                 )
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceAround, verticalAlignment = Alignment.CenterVertically) {
                     TransportToggleIconButton(
@@ -2723,10 +2794,10 @@ private fun AudioHome(
                         onClick = onToggleShuffle
                     )
                     IconButton(onClick = onPrevious, modifier = Modifier.size(48.dp)) {
-                        Icon(Icons.Default.SkipPrevious, "Sebelumnya", tint = Color.White)
+                        Icon(Icons.Default.SkipPrevious, "Sebelumnya", tint = ShyntaxText)
                     }
                     IconButton(onClick = onNext, modifier = Modifier.size(48.dp)) {
-                        Icon(Icons.Default.SkipNext, "Berikutnya", tint = Color.White)
+                        Icon(Icons.Default.SkipNext, "Berikutnya", tint = ShyntaxText)
                     }
                     TransportToggleIconButton(
                         icon = if (repeatMode == Player.REPEAT_MODE_ONE) Icons.Default.RepeatOne else Icons.Default.Repeat,
@@ -2783,7 +2854,7 @@ private fun AudioHome(
         ) {
             if (dynamicBackground && artwork != null) {
                 Image(artwork.asImageBitmap(), null, Modifier.fillMaxSize().blur(42.dp), contentScale = ContentScale.Crop, alpha = 0.36f)
-                Box(Modifier.fillMaxSize().background(Color(0xCC000000)))
+                Box(Modifier.fillMaxSize().background(ShyntaxArtworkScrim))
             }
             Column(Modifier.fillMaxSize()) {
                 Column(
@@ -2802,7 +2873,7 @@ private fun AudioHome(
                                 Spacer(Modifier.width(6.dp))
                                 Text(
                                     text = buildAnnotatedString {
-                                        withStyle(SpanStyle(color = Color.White)) { append("SHYNTAX") }
+                                        withStyle(SpanStyle(color = ShyntaxText)) { append("SHYNTAX") }
                                         withStyle(SpanStyle(color = Ice)) { append(" AUDIO") }
                                     },
                                     fontSize = 18.sp,
@@ -2828,7 +2899,7 @@ private fun AudioHome(
                         Box {
                             var menuExpanded by remember { mutableStateOf(false) }
                             IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(48.dp)) {
-                                Icon(Icons.Default.MoreVert, "Menu", tint = Color.White)
+                                Icon(Icons.Default.MoreVert, "Menu", tint = ShyntaxText)
                             }
                             DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
                                 if (activeTrack != null) {
@@ -2859,7 +2930,7 @@ private fun AudioHome(
                         shape = RoundedCornerShape(18.dp),
                         color = PanelRaised,
                         shadowElevation = 18.dp,
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f))
+                        border = BorderStroke(1.dp, ShyntaxText.copy(alpha = 0.14f))
                     ) {
                         if (artwork != null) {
                             Image(artwork.asImageBitmap(), "Sampul album", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
@@ -2870,7 +2941,7 @@ private fun AudioHome(
                                 ),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Icon(Icons.Default.MusicNote, null, tint = Ice, modifier = Modifier.size(72.dp))
+                                Icon(Icons.Default.MusicNote, null, tint = ArtworkIce, modifier = Modifier.size(72.dp))
                             }
                         }
                     }
@@ -2879,7 +2950,7 @@ private fun AudioHome(
 
                     // Track metadata (2-line title, artist, album when available) + Favorite
                     Surface(
-                        color = Color(0xB30A0D11),
+                        color = Panel.copy(alpha = 0.72f),
                         shape = RoundedCornerShape(14.dp),
                         border = BorderStroke(1.dp, ShyntaxBorder),
                         modifier = Modifier
@@ -2900,7 +2971,7 @@ private fun AudioHome(
                             ) {
                                 Text(
                                     text = activeTrack?.title ?: "Belum ada lagu",
-                                    color = Color.White,
+                                    color = ShyntaxText,
                                     fontSize = if (compactLayout) 17.sp else 19.sp,
                                     fontWeight = FontWeight.Bold,
                                     maxLines = 2,
@@ -2949,9 +3020,9 @@ private fun AudioHome(
                         },
                         valueRange = 0f..maxDuration,
                         colors = SliderDefaults.colors(
-                            thumbColor = Color.White,
+                            thumbColor = ShyntaxText,
                             activeTrackColor = Ice,
-                            inactiveTrackColor = Color(0xFF3A4652)
+                            inactiveTrackColor = ShyntaxInactiveTrack
                         ),
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -2962,7 +3033,7 @@ private fun AudioHome(
                     ) {
                         Text(
                             text = timeLabel(displayedPositionMs),
-                            color = Color.White,
+                            color = ShyntaxText,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium
                         )
@@ -2990,7 +3061,7 @@ private fun AudioHome(
                             border = BorderStroke(1.dp, if (aActive) Ice else ShyntaxBorder),
                             colors = ButtonDefaults.outlinedButtonColors(
                                 containerColor = if (aActive) ShyntaxSelectedFill else Color.Transparent,
-                                contentColor = if (aActive) Ice else Color.White
+                                contentColor = if (aActive) Ice else ShyntaxText
                             ),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                             modifier = Modifier.heightIn(min = 40.dp)
@@ -3009,7 +3080,7 @@ private fun AudioHome(
                             border = BorderStroke(1.dp, if (bActive) Ice else ShyntaxBorder),
                             colors = ButtonDefaults.outlinedButtonColors(
                                 containerColor = if (bActive) ShyntaxSelectedFill else Color.Transparent,
-                                contentColor = if (bActive) Ice else Color.White,
+                                contentColor = if (bActive) Ice else ShyntaxText,
                                 disabledContentColor = MutedText.copy(alpha = 0.6f)
                             ),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
@@ -3056,20 +3127,20 @@ private fun AudioHome(
                             onClick = onToggleShuffle
                         )
                         IconButton(onClick = onPrevious, modifier = Modifier.size(52.dp)) {
-                            Icon(Icons.Default.SkipPrevious, "Sebelumnya", tint = Color.White, modifier = Modifier.size(34.dp))
+                            Icon(Icons.Default.SkipPrevious, "Sebelumnya", tint = ShyntaxText, modifier = Modifier.size(34.dp))
                         }
                         FilledIconButton(
                             onClick = onPlayPause,
                             modifier = Modifier.size(70.dp),
                             colors = IconButtonDefaults.filledIconButtonColors(
-                                containerColor = Color(0xFFE5F8FF),
-                                contentColor = Color(0xFF0B141B)
+                                containerColor = ShyntaxPlayButton,
+                                contentColor = ShyntaxOnPlayButton
                             )
                         ) {
                             Icon(if (playing) Icons.Default.Pause else Icons.Default.PlayArrow, "Putar/Jeda", modifier = Modifier.size(40.dp))
                         }
                         IconButton(onClick = onNext, modifier = Modifier.size(52.dp)) {
-                            Icon(Icons.Default.SkipNext, "Berikutnya", tint = Color.White, modifier = Modifier.size(34.dp))
+                            Icon(Icons.Default.SkipNext, "Berikutnya", tint = ShyntaxText, modifier = Modifier.size(34.dp))
                         }
                         TransportToggleIconButton(
                             icon = if (repeatMode == Player.REPEAT_MODE_ONE) Icons.Default.RepeatOne else Icons.Default.Repeat,
@@ -3219,11 +3290,11 @@ private fun NowPlayingStatusCard(
         dspStatus.fallbackActive -> ShyntaxWarning
         dspStatus.effectiveMode == EffectiveDspMode.NATIVE -> Ice
         dspStatus.effectiveMode == EffectiveDspMode.BYPASS -> MutedText
-        else -> Color.White
+        else -> ShyntaxText
     }
 
     Surface(
-        color = Color(0xCC0A0D11),
+        color = Panel.copy(alpha = 0.82f),
         shape = RoundedCornerShape(14.dp),
         border = BorderStroke(1.dp, ShyntaxBorder),
         modifier = Modifier
@@ -3249,7 +3320,7 @@ private fun NowPlayingStatusCard(
                 ) {
                     Text(
                         text = compactSourceSummary(diagnostics.source),
-                        color = Color.White,
+                        color = ShyntaxText,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
@@ -3326,7 +3397,7 @@ private fun NowPlayingActionButton(
     modifier: Modifier = Modifier
 ) {
     Surface(
-        color = if (active) ShyntaxSelectedFill else Color(0xCC12181F),
+        color = if (active) ShyntaxSelectedFill else PanelRaised.copy(alpha = 0.82f),
         shape = RoundedCornerShape(12.dp),
         border = BorderStroke(1.dp, if (active) Ice.copy(alpha = 0.6f) else ShyntaxBorder),
         modifier = modifier
@@ -3341,7 +3412,7 @@ private fun NowPlayingActionButton(
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                tint = if (active) Ice else Color.White,
+                tint = if (active) Ice else ShyntaxText,
                 modifier = Modifier.size(20.dp)
             )
             Spacer(Modifier.height(4.dp))
@@ -3358,7 +3429,7 @@ private fun NowPlayingActionButton(
                 }
                 Text(
                     text = label,
-                    color = if (active) Ice else Color.White,
+                    color = if (active) Ice else ShyntaxText,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
@@ -3377,6 +3448,8 @@ private fun ShyntaxSettingsDialog(
     versionName: String,
     onlineMetadataEnabled: Boolean,
     onOnlineMetadataEnabledChange: (Boolean) -> Unit,
+    themeMode: ShyntaxThemeMode,
+    onThemeModeChange: (ShyntaxThemeMode) -> Unit,
     onDismiss: () -> Unit,
     onOpenLibrary: () -> Unit,
     onSleepTimer: () -> Unit,
@@ -3398,8 +3471,8 @@ private fun ShyntaxSettingsDialog(
         title = {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text("SHYNTAX", color = Ice, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
-                Text("Pengaturan", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-                Text("Pemutaran, audio, pustaka, dan cadangan", color = MutedText, fontSize = 12.sp)
+                Text("Pengaturan", color = ShyntaxText, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                Text("Tampilan, pemutaran, audio, pustaka, dan cadangan", color = MutedText, fontSize = 12.sp)
             }
         },
         text = {
@@ -3407,6 +3480,65 @@ private fun ShyntaxSettingsDialog(
                 Modifier.fillMaxWidth().heightIn(max = 560.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
+                SettingsSection("TAMPILAN") {
+                    Surface(
+                        color = PanelRaised,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, ShyntaxBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "Tema",
+                                color = ShyntaxText,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                listOf(
+                                    Triple(ShyntaxThemeMode.DARK, "Gelap", ShyntaxTestTags.THEME_OPTION_DARK),
+                                    Triple(ShyntaxThemeMode.LIGHT, "Terang", ShyntaxTestTags.THEME_OPTION_LIGHT),
+                                    Triple(ShyntaxThemeMode.AUTO, "Auto", ShyntaxTestTags.THEME_OPTION_AUTO)
+                                ).forEach { (mode, label, tag) ->
+                                    FilterChip(
+                                        selected = themeMode == mode,
+                                        onClick = { onThemeModeChange(mode) },
+                                        modifier = Modifier.testTag(tag),
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = when (mode) {
+                                                    ShyntaxThemeMode.DARK -> Icons.Default.DarkMode
+                                                    ShyntaxThemeMode.LIGHT -> Icons.Default.LightMode
+                                                    ShyntaxThemeMode.AUTO -> Icons.Default.BrightnessAuto
+                                                },
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        },
+                                        label = { Text(label, fontSize = 12.sp, maxLines = 1, softWrap = false) }
+                                    )
+                                }
+                            }
+                            Text(
+                                text = when (themeMode) {
+                                    ShyntaxThemeMode.DARK ->
+                                        "Gelap ice blue, tampilan bawaan SHYNTAX."
+                                    ShyntaxThemeMode.LIGHT ->
+                                        "Terang terus, tidak peduli tema HP."
+                                    ShyntaxThemeMode.AUTO ->
+                                        "Mengikuti tema HP. Kalau tema HP berubah selagi aplikasi " +
+                                            "terbuka, tampilannya ikut berubah; lagu tetap jalan, " +
+                                            "tapi layar kembali ke awal."
+                                },
+                                color = MutedText,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                }
                 SettingsSection("PEMUTARAN") {
                     ShyntaxActionRow(Icons.Default.QueueMusic, "Pustaka & Daftar Putar", "Jelajahi lagu, album, artis, folder, dan riwayat", onOpenLibrary)
                     ShyntaxActionRow(Icons.Default.Timer, "Timer Tidur", "Hentikan pemutaran secara otomatis", onSleepTimer)
@@ -3443,7 +3575,7 @@ private fun ShyntaxSettingsDialog(
                             ) {
                                 Text(
                                     text = "Cari metadata online (MusicBrainz)",
-                                    color = Color.White,
+                                    color = ShyntaxText,
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.SemiBold
                                 )
@@ -3472,7 +3604,7 @@ private fun ShyntaxSettingsDialog(
                             Icon(Icons.Default.MusicNote, null, tint = Ice, modifier = Modifier.size(21.dp))
                             Spacer(Modifier.width(11.dp))
                             Column(Modifier.weight(1f)) {
-                                Text("SHYNTAX AUDIO", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                Text("SHYNTAX AUDIO", color = ShyntaxText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                                 Text("Pemutar musik lokal berbasis Media3", color = MutedText, fontSize = 12.sp)
                             }
                             Text("v$versionName", color = Ice, fontSize = 12.sp, fontWeight = FontWeight.Bold)
@@ -3548,14 +3680,14 @@ private fun TrackArtwork(uri: Uri, modifier: Modifier = Modifier, releaseMbid: S
             resolved?.also { artworkBitmapCache.put(key, it) }
         }
     }
-    Surface(modifier = modifier, color = Color(0xFF12181F), shape = RoundedCornerShape(9.dp)) {
+    Surface(modifier = modifier, color = PanelRaised, shape = RoundedCornerShape(9.dp)) {
         if (bitmap != null) {
             Image(bitmap!!.asImageBitmap(), contentDescription = "Sampul album", modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
         } else {
             Box(Modifier.fillMaxSize().background(
                 androidx.compose.ui.graphics.Brush.linearGradient(listOf(Color(0xFF14425C), Color(0xFF0A0D11)))
             ), contentAlignment = Alignment.Center) {
-                Icon(Icons.Default.MusicNote, null, tint = Ice, modifier = Modifier.size(25.dp))
+                Icon(Icons.Default.MusicNote, null, tint = ArtworkIce, modifier = Modifier.size(25.dp))
             }
         }
     }
@@ -3570,8 +3702,8 @@ private fun ShyntaxBottomBar(
     onAudio: () -> Unit
 ) {
     NavigationBar(
-        containerColor = Color(0xFF05080C),
-        contentColor = Color(0xFF62D9FF),
+        containerColor = ShyntaxBottomBar,
+        contentColor = Ice,
         tonalElevation = 8.dp,
         modifier = Modifier.fillMaxWidth()
     ) {
@@ -3582,11 +3714,11 @@ private fun ShyntaxBottomBar(
             icon = { Icon(Icons.Default.Home, contentDescription = "Pemutar") },
             label = { Text("Putar") },
             colors = NavigationBarItemDefaults.colors(
-                selectedIconColor = Color(0xFF07131E),
-                selectedTextColor = Color(0xFF62D9FF),
-                indicatorColor = Color(0xFF62D9FF),
-                unselectedIconColor = Color(0xFF93A8BC),
-                unselectedTextColor = Color(0xFF93A8BC)
+                selectedIconColor = ShyntaxOnIce,
+                selectedTextColor = Ice,
+                indicatorColor = Ice,
+                unselectedIconColor = MutedText,
+                unselectedTextColor = MutedText
             )
         )
         NavigationBarItem(
@@ -3596,11 +3728,11 @@ private fun ShyntaxBottomBar(
             icon = { Icon(Icons.Default.LibraryMusic, contentDescription = "Pustaka") },
             label = { Text("Pustaka") },
             colors = NavigationBarItemDefaults.colors(
-                selectedIconColor = Color(0xFF07131E),
-                selectedTextColor = Color(0xFF62D9FF),
-                indicatorColor = Color(0xFF62D9FF),
-                unselectedIconColor = Color(0xFF93A8BC),
-                unselectedTextColor = Color(0xFF93A8BC)
+                selectedIconColor = ShyntaxOnIce,
+                selectedTextColor = Ice,
+                indicatorColor = Ice,
+                unselectedIconColor = MutedText,
+                unselectedTextColor = MutedText
             )
         )
         NavigationBarItem(
@@ -3610,11 +3742,11 @@ private fun ShyntaxBottomBar(
             icon = { Icon(Icons.Default.Lyrics, contentDescription = "Lirik") },
             label = { Text("Lirik") },
             colors = NavigationBarItemDefaults.colors(
-                selectedIconColor = Color(0xFF07131E),
-                selectedTextColor = Color(0xFF62D9FF),
-                indicatorColor = Color(0xFF62D9FF),
-                unselectedIconColor = Color(0xFF93A8BC),
-                unselectedTextColor = Color(0xFF93A8BC)
+                selectedIconColor = ShyntaxOnIce,
+                selectedTextColor = Ice,
+                indicatorColor = Ice,
+                unselectedIconColor = MutedText,
+                unselectedTextColor = MutedText
             )
         )
         NavigationBarItem(
@@ -3624,11 +3756,11 @@ private fun ShyntaxBottomBar(
             icon = { Icon(Icons.Default.GraphicEq, contentDescription = "Audio") },
             label = { Text("Audio") },
             colors = NavigationBarItemDefaults.colors(
-                selectedIconColor = Color(0xFF07131E),
-                selectedTextColor = Color(0xFF62D9FF),
-                indicatorColor = Color(0xFF62D9FF),
-                unselectedIconColor = Color(0xFF93A8BC),
-                unselectedTextColor = Color(0xFF93A8BC)
+                selectedIconColor = ShyntaxOnIce,
+                selectedTextColor = Ice,
+                indicatorColor = Ice,
+                unselectedIconColor = MutedText,
+                unselectedTextColor = MutedText
             )
         )
     }

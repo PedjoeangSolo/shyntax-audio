@@ -115,7 +115,7 @@ fun SoundEngineScreen(
                 Icon(
                     imageVector = Icons.Default.ArrowBack,
                     contentDescription = "Kembali",
-                    tint = Color.White
+                    tint = ShyntaxText
                 )
             }
             Spacer(Modifier.width(4.dp))
@@ -131,7 +131,7 @@ fun SoundEngineScreen(
                 )
                 Text(
                     text = "Mesin Suara",
-                    color = Color.White,
+                    color = ShyntaxText,
                     fontSize = 20.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
@@ -306,7 +306,7 @@ private fun SoundEngineControlsTab(
                 valueColor = when (dspStatus.nativeLibraryStatus) {
                     is NativeLoadStatus.Available -> ShyntaxIce
                     is NativeLoadStatus.Unavailable -> ShyntaxWarning
-                    null -> Color.White
+                    null -> ShyntaxText
                 }
             )
             val unavailableReason = (dspStatus.nativeLibraryStatus as? NativeLoadStatus.Unavailable)?.reason
@@ -345,7 +345,7 @@ private fun SoundEngineControlsTab(
                 ) {
                     Text(
                         text = "Limiter -1 dBFS",
-                        color = Color.White,
+                        color = ShyntaxText,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -486,7 +486,7 @@ private fun DspModeCardOption(
                     Icon(
                         imageVector = Icons.Default.Check,
                         contentDescription = null,
-                        tint = Color(0xFF07131E),
+                        tint = ShyntaxOnIce,
                         modifier = Modifier.size(14.dp)
                     )
                 }
@@ -503,7 +503,7 @@ private fun DspModeCardOption(
                 ) {
                     Text(
                         text = title,
-                        color = if (selected) ShyntaxIce else Color.White,
+                        color = if (selected) ShyntaxIce else ShyntaxText,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
@@ -513,7 +513,7 @@ private fun DspModeCardOption(
                     if (selected) {
                         Text(
                             text = "DIPILIH",
-                            color = Color(0xFF07131E),
+                            color = ShyntaxOnIce,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
                             letterSpacing = 0.8.sp,
@@ -527,7 +527,7 @@ private fun DspModeCardOption(
                 }
                 Text(
                     text = description,
-                    color = if (selected) Color.White else ShyntaxMuted,
+                    color = if (selected) ShyntaxText else ShyntaxMuted,
                     fontSize = 12.sp
                 )
             }
@@ -575,7 +575,7 @@ private fun LivePcmMeterSection(analyzerPositionNote: String) {
         ShyntaxInfoRow(
             label = "Mendekati clipping",
             value = clippingSamples.toString(),
-            valueColor = if (clippingSamples > 0L) ShyntaxWarning else Color.White
+            valueColor = if (clippingSamples > 0L) ShyntaxWarning else ShyntaxText
         )
         Text(
             text = analyzerPositionNote,
@@ -607,7 +607,7 @@ private fun PcmLevelBarRow(
         isPeak && dbValue >= METER_LIMITER_MARK_DBFS -> ShyntaxDanger
         isPeak && dbValue >= -3f -> ShyntaxWarning
         isPeak -> ShyntaxIce
-        else -> Color(0xFF3DA6CC)
+        else -> ShyntaxIce
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -618,7 +618,7 @@ private fun PcmLevelBarRow(
         ) {
             Text(
                 text = label,
-                color = Color.White,
+                color = ShyntaxText,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold
             )
@@ -636,7 +636,7 @@ private fun PcmLevelBarRow(
         ) {
             val radius = CornerRadius(size.height / 2f, size.height / 2f)
             drawRoundRect(
-                color = Color(0xFF1A232D),
+                color = ShyntaxMeterTrack,
                 topLeft = Offset.Zero,
                 size = size,
                 cornerRadius = radius

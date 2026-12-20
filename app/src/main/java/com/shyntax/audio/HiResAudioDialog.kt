@@ -121,7 +121,7 @@ fun AudioDiagnosticsContent(
                 valueColor = when (dspStatus.nativeLibraryStatus) {
                     is NativeLoadStatus.Available -> ShyntaxIce
                     is NativeLoadStatus.Unavailable -> ShyntaxWarning
-                    null -> Color.White
+                    null -> ShyntaxText
                 }
             )
             val unavailableReason = (dspStatus.nativeLibraryStatus as? NativeLoadStatus.Unavailable)?.reason
@@ -137,7 +137,7 @@ fun AudioDiagnosticsContent(
             ShyntaxInfoRow(
                 "Fallback aktif",
                 if (dspStatus.fallbackActive) "Ya (ke Legacy)" else "Tidak",
-                valueColor = if (dspStatus.fallbackActive) ShyntaxWarning else Color.White
+                valueColor = if (dspStatus.fallbackActive) ShyntaxWarning else ShyntaxText
             )
             ShyntaxInfoRow("Efek sesi Android", process.androidSessionEffectsLabel)
             ShyntaxInfoRow("Efek Native aktif", dspStatus.nativeEffectsSummary)
@@ -215,7 +215,7 @@ fun AudioDiagnosticsContent(
                 ) {
                     ShyntaxWarning
                 } else {
-                    Color.White
+                    ShyntaxText
                 }
             )
             Text(
@@ -238,7 +238,7 @@ fun AudioDiagnosticsContent(
             ShyntaxInfoRow(
                 label = "Underrun AudioTrack",
                 value = output.audioTrack.underrunLabel,
-                valueColor = if (output.audioTrack.hasObservedUnderruns) ShyntaxWarning else Color.White
+                valueColor = if (output.audioTrack.hasObservedUnderruns) ShyntaxWarning else ShyntaxText
             )
 
             output.routedDeviceCapabilities?.let { caps ->
@@ -288,7 +288,7 @@ fun AudioDiagnosticsContent(
                         ) {
                             Text(
                                 text = title,
-                                color = if (isRouted) ShyntaxIce else Color.White,
+                                color = if (isRouted) ShyntaxIce else ShyntaxText,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold
                             )

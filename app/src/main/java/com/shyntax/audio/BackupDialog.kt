@@ -27,7 +27,11 @@ object AppBackupManager {
         "shyntax_eq",
         "shyntax_playlists",
         "shyntax_output",
-        "shyntax_eq_custom_presets"
+        "shyntax_eq_custom_presets",
+        // Theme choice. Backups made before it existed simply don't carry
+        // the section, and restore skips what's missing, so an old backup
+        // won't reset the theme King is using now.
+        ShyntaxThemeSettings.PREFS
     )
 
     fun export(context: Context, uri: Uri): Result<Unit> = runCatching {
@@ -306,7 +310,7 @@ fun BackupDialog(
 ) {
     androidx.compose.material3.AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = androidx.compose.ui.graphics.Color(0xFF0A0D11),
+        containerColor = ShyntaxPanel,
         title = { androidx.compose.material3.Text("Backup & Pemulihan") },
         text = {
             androidx.compose.foundation.layout.Column(
@@ -316,13 +320,13 @@ fun BackupDialog(
                     "Simpan atau pulihkan pengaturan SHYNTAX AUDIO dalam satu file ZIP."
                 )
                 androidx.compose.material3.Text(
-                    "Termasuk EQ & preset kustom, DSP, output/resampler, tempo/pitch, visualizer, playlist, cache perpustakaan, favorit, dan lirik. File musik tidak disalin."
+                    "Termasuk tema, EQ & preset kustom, DSP, output/resampler, tempo/pitch, visualizer, playlist, cache perpustakaan, favorit, dan lirik. File musik tidak disalin."
                 )
                 androidx.compose.material3.Text(
                     "Pengaturan EQ/DSP langsung disinkronkan; perubahan resampler berlaku pada track berikutnya atau setelah membuka ulang aplikasi."
                 )
                 if (status.isNotBlank()) {
-                    androidx.compose.material3.Text(status, color = androidx.compose.ui.graphics.Color(0xFF62D9FF))
+                    androidx.compose.material3.Text(status, color = ShyntaxIce)
                 }
             }
         },
