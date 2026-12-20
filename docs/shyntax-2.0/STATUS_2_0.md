@@ -17,7 +17,7 @@
 | **Tahap 3 (Inti, tanpa Resampler)** | Mesin DSP Rust nyata (biquad RBJ, Graphic 31/10 & Parametric 5, smoothing per-frame, stereo width/balance, limiter, meter post-DSP, snapshot V1, bridge Kotlin) | **Selesai & terverifikasi CI** | Commit `6187fd4`: 38 tes Rust + 69 tes Kotlin (termasuk cache pustaka `5698db6`). |
 | **Tahap 4 (Integrasi Media3)** | `RustDspAudioProcessor` di `PlaybackService`, mode Legacy/Native/Bypass live, fallback otomatis, penghapusan `synchronized(lock)` di jalur audio, guard anti-efek-ganda, status & pemilih mode di `HiResAudioDialog` | **Selesai & terverifikasi CI (#223)** | Commit `228bf6e`: 38 tes Rust + 84 tes Kotlin PASSED. |
 | **Tahap 4+ (Resampler Rust Stateful)** | `rust-dsp/src/resampler.rs` (polyphase Kaiser windowed-sinc), 8 simbol JNI baru, integrasi mode Native (PCM16 + Float32), fallback rate-benar (`onConfigure` probe + Kotlin emergency mid-stream), status resampler & pending reconfigure di `HiResAudioDialog`, perbaikan AUD-05 & AUD-10 | **Selesai & terverifikasi CI (#225)** | Commit `9bc44bf`: 94 tes Kotlin + 50 tes Rust PASSED. |
-| **Tahap A (Efek Native Rust + 3 Utang Kecil)** | Bass Boost, Treble, Dynamic Loudness, & Stereo Reverb di rantai Rust sebelum limiter; Snapshot V2 (276 byte); status jujur di dialog; Backup ZIP V2 (9 prefs + `library_cache.json`); Visualizer re-attach; `release.yml` + skrip bersama `scripts/setup-media3-ffmpeg.sh` | **Implementasi + putaran koreksi selesai; 69 tes Rust lulus lokal, 104 tes Kotlin menunggu CI & HP asli** | Default tetap `Legacy`; fallback otomatis tidak berubah. |
+| **Tahap A (Efek Native Rust + 3 Utang Kecil)** | Bass Boost, Treble, Dynamic Loudness, & Stereo Reverb di rantai Rust sebelum limiter; Snapshot V2 (276 byte); status jujur di dialog; Backup ZIP V2 (9 prefs + `library_cache.json`); Visualizer re-attach; `release.yml` + skrip bersama `scripts/setup-media3-ffmpeg.sh` | **Selesai & terverifikasi CI (#226)** | Commit `72d9d30` (DSP) + `f15e420` (utang kecil): 69 tes Rust + 104 tes Kotlin PASSED (2 screenshot SKIPPED disengaja), `.so` arm64 567.800 byte, APK release 14,5 MB / debug 21,3 MB. Default tetap `Legacy`; fallback otomatis tidak berubah; HP asli belum dites. |
 
 ---
 
@@ -292,7 +292,7 @@ Ditambahkan di dialog yang sudah ada **`HiResAudioDialog` ("Advanced Audio Analy
   - `params.rs` (1 tes): vektor emas FNV-1a 64-bit (`0xab2f17cbfce8d1f6`) untuk paritas byte-per-byte Kotlin <-> Rust V2.
   - `engine.rs` (4 tes): respons frekuensi Bass Boost (`40/60/100/250/1k Hz` lintas `25/50/75/100%` + `0%` bit-exact), respons & simetri Treble (`500/2k/6,3k/8k/16k Hz` untuk `±12/±6 dB` + `eq_enabled=false`), Loudness + seluruh efek ekstrem bersamaan + limiter `-1 dBFS` + kecocokan meter, serta invarian ukuran buffer + smoothing anti-klik tengah sinus + pemulihan NaN + penolakan ketat V1/corrupt V2 tanpa mutasi state.
 
-### Kotlin (`app/src/test/`: 94 lama + 10 tes baru = **104 tes total — menunggu CI**)
+### Kotlin (`app/src/test/`: 94 lama + 10 tes baru = **104 tes PASSED di CI #226, 2 screenshot SKIPPED**)
 - **94 tes lama** dipertahankan; 2 tes snapshot di `RustDspBridgeTest.kt` diperbarui dari V1 (236 byte) ke V2 (276 byte) + verifikasi penolakan V1 dan FNV-1a 64-bit byte-per-byte dengan Rust.
 - **10 tes baru Tahap A:**
   - `RustDspBridgeTest.kt` (+1): pemetaan UI settings Bass/Treble/Loudness/Reverb 7 knob ke V2 snapshot & sanitasi nilai korup.
@@ -302,9 +302,9 @@ Ditambahkan di dialog yang sudah ada **`HiResAudioDialog` ("Advanced Audio Analy
 
 ---
 
-## 8. Verifikasi & Yang Masih Menunggu CI / Perangkat Asli
+## 8. Verifikasi CI & Yang Masih Menunggu Perangkat Asli
 
-Mesin ini memiliki **Rust `1.85.0` lokal** (`cargo test --locked` -> **69 passed, 0 failed**), namun **tidak memiliki JDK maupun Android SDK**, sehingga kompilasi & unit test Kotlin (104 tes) serta cross-compile `aarch64-linux-android` diverifikasi di CI.
+Mesin ini memiliki **Rust `1.85.0` lokal** (`cargo test --locked` -> **69 passed, 0 failed**), namun **tidak memiliki JDK maupun Android SDK**, kompilasi & unit test Kotlin serta cross-compile `aarch64-linux-android` terbukti di CI #226 (run 50633678217, 2026-12-20, hijau sekali jalan 4m54s): 69 tes Rust + 104 tes Kotlin PASSED, BUILD SUCCESSFUL, `.so` 567.800 byte di APK release 14,5 MB dan debug 21,3 MB.
 
 ### Perintah Verifikasi di CI
 ```bash
