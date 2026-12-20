@@ -532,7 +532,7 @@ class MainActivity : ComponentActivity() {
                         persistAndDispatchAudioEffects(saveEq = true)
                     },
                     onlineMetadataEnabled = onlineMetadataEnabled,
-                    onOnlineMetadataEnabledChange = { enabled -> setOnlineMetadataEnabled(enabled) },
+                    onOnlineMetadataEnabledChange = { enabled -> updateOnlineMetadataEnabled(enabled) },
                     metadataDialogTrack = metadataDialogTrackUri?.let { uriKey ->
                         tracks.firstOrNull { it.uri.toString() == uriKey }
                     },
@@ -1424,7 +1424,7 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    private fun setOnlineMetadataEnabled(enabled: Boolean) {
+    private fun updateOnlineMetadataEnabled(enabled: Boolean) {
         onlineMetadataEnabled = enabled
         OnlineMetadataSettings.setEnabled(this, enabled)
         if (!enabled) {
