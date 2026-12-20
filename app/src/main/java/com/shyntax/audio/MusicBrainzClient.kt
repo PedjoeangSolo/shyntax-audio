@@ -5,9 +5,14 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
+import java.net.ConnectException
 import java.net.HttpURLConnection
+import java.net.NoRouteToHostException
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLEncoder
+import java.net.UnknownHostException
 import java.text.Normalizer
 import kotlin.math.abs
 
@@ -25,10 +30,72 @@ data class MusicBrainzMatch(
     val score: Int
 )
 
+/**
+ * Why an online lookup failed, kept apart because the honest advice differs per kind.
+ *
+ * Verified live on 2026-12-21: MusicBrainz answers most search requests right now
+ * with `503 {"error":"The MusicBrainz web server is currently busy..."}` plus
+ * `Retry-After: 1`. The old client folded that into one "check your internet"
+ * message, which blamed the user's connection for the server's load shedding.
+ */
+enum class OnlineFailureKind {
+    /** 503/429: the server itself asked us to come back later. */
+    SERVER_BUSY,
+
+    /** DNS/connect failed outright: nothing on this network can reach the host. */
+    NO_CONNECTION,
+
+    /** The connection opened but the answer never arrived in time. */
+    TIMEOUT,
+
+    /** Any other HTTP or transport failure. */
+    HTTP_ERROR
+}
+
+data class OnlineLookupFailure(
+    val kind: OnlineFailureKind,
+    val httpCode: Int? = null
+) {
+    /**
+     * Indonesian explanation for [stageLabel] ("MusicBrainz" for the search,
+     * "Cover Art Archive" for the artwork). A busy server is never dressed up
+     * as a problem with the user's internet.
+     */
+    fun message(stageLabel: String): String = when (kind) {
+        OnlineFailureKind.SERVER_BUSY ->
+            "Server $stageLabel sedang sibuk, sudah dicoba ulang tapi masih ditolak. " +
+                "Internetmu belum tentu bermasalah — coba lagi beberapa menit lagi."
+        OnlineFailureKind.NO_CONNECTION ->
+            "Tidak ada koneksi internet yang bisa menjangkau $stageLabel. " +
+                "Periksa data seluler atau Wi-Fi, lalu coba lagi."
+        OnlineFailureKind.TIMEOUT ->
+            "Koneksi ke $stageLabel kehabisan waktu, servernya lambat menjawab. " +
+                "Coba lagi sebentar lagi."
+        OnlineFailureKind.HTTP_ERROR ->
+            "$stageLabel menjawab dengan galat" +
+                (httpCode?.let { " HTTP $it" } ?: "") + ". Coba lagi sebentar lagi."
+    }
+}
+
 sealed class RecordingSearchResult {
     data class Matched(val match: MusicBrainzMatch) : RecordingSearchResult()
+
+    /** The server answered; no candidate passed the strict title + duration checks. */
     data object NotFound : RecordingSearchResult()
+    data class Failed(val failure: OnlineLookupFailure) : RecordingSearchResult()
+
+    /** Unclassified failure, kept for callers that cannot tell the kinds apart. */
     data object NetworkError : RecordingSearchResult()
+}
+
+/**
+ * Cover-art answer with the failure kept apart from a definitive 404, so a busy
+ * archive can never be remembered as "this release has no cover".
+ */
+sealed class CoverArtResult {
+    class Found(val bytes: ByteArray) : CoverArtResult()
+    data object NotFound : CoverArtResult()
+    data class Failed(val failure: OnlineLookupFailure) : CoverArtResult()
 }
 
 /**
@@ -40,6 +107,14 @@ sealed class RecordingSearchResult {
 interface OnlineMetadataClient {
     fun searchRecording(cleanTitle: String, durationMs: Long): RecordingSearchResult
     fun fetchCoverArt(releaseMbid: String): ByteArray?
+
+    /**
+     * Cover art with the failure kind preserved. The default wraps [fetchCoverArt]
+     * for simple fakes; the live client overrides it with the real classification.
+     */
+    fun fetchCoverArtResult(releaseMbid: String): CoverArtResult =
+        fetchCoverArt(releaseMbid)?.takeIf { it.isNotEmpty() }
+            ?.let { CoverArtResult.Found(it) } ?: CoverArtResult.NotFound
 }
 
 /**
@@ -337,16 +412,33 @@ object MusicBrainzMatcher {
 /**
  * Live HTTPS client for MusicBrainz `/ws/2/recording` + Cover Art Archive `/release/{mbid}/front-500`.
  *
- * - Honest User-Agent containing app name, version, and repository URL
- * - Enforces 1 request/second rate limit via [RequestRateLimiter]
- * - Short timeouts, bounded response sizes, HTTPS-only redirects, zero greedy retries
+ * - Honest User-Agent containing app name, version, and repository URL (verified
+ *   live: MusicBrainz accepts it, no 403)
+ * - Enforces 1 request/second via [RequestRateLimiter], retries included
+ * - Polite retries only where they can help: a busy server (503/429) gets two more
+ *   attempts after a real pause that never undercuts `Retry-After`, a timeout gets
+ *   one. No connection at all is not retried — the network will not appear because
+ *   we asked twice in the same second.
+ * - Timeouts sized for mobile data. The old 5 s connect + 5 s read was shorter
+ *   than the lyrics fetch in the same app (10 s/10 s), and MusicBrainz search is
+ *   the slower of the two services.
+ * - Bounded response sizes, HTTPS-only redirects. Cover Art Archive verified live:
+ *   307 to `archive.org/download/...`, then 302 to a `*.archive.org` host, both
+ *   HTTPS, so the manual redirect walk stays — just with room for one more hop.
+ *
+ * [connectionFactory] and [sleeper] exist so unit tests can script 503s, redirects,
+ * and timeouts without ever touching the real network.
  */
 class MusicBrainzHttpClient(
     versionName: String = BuildConfig.VERSION_NAME,
     private val rateLimiter: RequestRateLimiter = RequestRateLimiter(minIntervalMs = 1_050L),
-    private val connectTimeoutMs: Int = 5_000,
-    private val readTimeoutMs: Int = 5_000,
-    private val artReadTimeoutMs: Int = 8_000
+    private val connectTimeoutMs: Int = 10_000,
+    private val readTimeoutMs: Int = 15_000,
+    private val artReadTimeoutMs: Int = 20_000,
+    private val sleeper: (Long) -> Unit = { Thread.sleep(it) },
+    private val connectionFactory: (URL) -> HttpURLConnection = {
+        it.openConnection() as HttpURLConnection
+    }
 ) : OnlineMetadataClient {
 
     private val userAgent: String = MusicBrainzMatcher.buildUserAgent(versionName)
@@ -354,52 +446,89 @@ class MusicBrainzHttpClient(
     override fun searchRecording(cleanTitle: String, durationMs: Long): RecordingSearchResult {
         val urlText = MusicBrainzMatcher.buildRecordingSearchUrl(cleanTitle, durationMs)
             ?: return RecordingSearchResult.NotFound
-        return try {
-            rateLimiter.acquire()
-            val response = httpGetBounded(
-                urlText = urlText,
-                acceptHeader = "application/json",
-                readTimeout = readTimeoutMs,
-                maxBytes = MAX_JSON_BYTES
-            )
-            when (response) {
-                is HttpResult.Ok -> {
-                    val match = MusicBrainzMatcher.findBestMatch(
-                        queryTitle = cleanTitle,
-                        queryDurationMs = durationMs,
-                        responseJson = response.bytes.toString(Charsets.UTF_8)
-                    )
-                    if (match != null) RecordingSearchResult.Matched(match) else RecordingSearchResult.NotFound
-                }
-                HttpResult.NotFound -> RecordingSearchResult.NotFound
-                HttpResult.Failed -> RecordingSearchResult.NetworkError
+        return when (val response = httpGetWithRetry(
+            urlText = urlText,
+            acceptHeader = "application/json",
+            readTimeout = readTimeoutMs,
+            maxBytes = MAX_JSON_BYTES
+        )) {
+            is HttpResult.Ok -> {
+                val match = MusicBrainzMatcher.findBestMatch(
+                    queryTitle = cleanTitle,
+                    queryDurationMs = durationMs,
+                    responseJson = response.bytes.toString(Charsets.UTF_8)
+                )
+                if (match != null) RecordingSearchResult.Matched(match) else RecordingSearchResult.NotFound
             }
-        } catch (_: Exception) {
-            RecordingSearchResult.NetworkError
+            HttpResult.NotFound -> RecordingSearchResult.NotFound
+            is HttpResult.Failed -> RecordingSearchResult.Failed(response.failure)
         }
     }
 
-    override fun fetchCoverArt(releaseMbid: String): ByteArray? {
-        if (!MusicBrainzMatcher.isValidMbid(releaseMbid)) return null
+    override fun fetchCoverArt(releaseMbid: String): ByteArray? =
+        (fetchCoverArtResult(releaseMbid) as? CoverArtResult.Found)?.bytes
+
+    override fun fetchCoverArtResult(releaseMbid: String): CoverArtResult {
+        if (!MusicBrainzMatcher.isValidMbid(releaseMbid)) return CoverArtResult.NotFound
         val urlText = "https://coverartarchive.org/release/${releaseMbid.trim()}/front-500"
-        return runCatching {
-            rateLimiter.acquire()
-            when (val res = httpGetBounded(
-                urlText = urlText,
-                acceptHeader = "image/*",
-                readTimeout = artReadTimeoutMs,
-                maxBytes = MAX_ARTWORK_BYTES
-            )) {
-                is HttpResult.Ok -> res.bytes
-                else -> null
-            }
-        }.getOrNull()
+        return when (val res = httpGetWithRetry(
+            urlText = urlText,
+            acceptHeader = "image/*",
+            readTimeout = artReadTimeoutMs,
+            maxBytes = MAX_ARTWORK_BYTES
+        )) {
+            is HttpResult.Ok -> CoverArtResult.Found(res.bytes)
+            HttpResult.NotFound -> CoverArtResult.NotFound
+            is HttpResult.Failed -> CoverArtResult.Failed(res.failure)
+        }
     }
 
     private sealed class HttpResult {
         class Ok(val bytes: ByteArray) : HttpResult()
         data object NotFound : HttpResult()
-        data object Failed : HttpResult()
+        class Failed(
+            val failure: OnlineLookupFailure,
+            val retryAfterMs: Long? = null
+        ) : HttpResult()
+    }
+
+    /**
+     * One logical GET, retried only for the failures that time can fix. Every
+     * attempt — first try and retries alike — passes through the rate limiter, so
+     * retrying can never break MusicBrainz's 1 request/second rule.
+     */
+    private fun httpGetWithRetry(
+        urlText: String,
+        acceptHeader: String,
+        readTimeout: Int,
+        maxBytes: Int
+    ): HttpResult {
+        var lastFailure: HttpResult.Failed? = null
+        for (attempt in 0..MAX_RETRIES) {
+            if (attempt > 0) {
+                val failure = lastFailure ?: break
+                // MusicBrainz currently says "Retry-After: 1" and is still busy
+                // seconds later, so our own pause is the floor and the header can
+                // only ever make it longer.
+                val pause = maxOf(failure.retryAfterMs ?: 0L, RETRY_PAUSES_MS[attempt - 1])
+                    .coerceAtMost(MAX_RETRY_PAUSE_MS)
+                sleeper(pause)
+            }
+            rateLimiter.acquire()
+            when (val result = httpGetBounded(urlText, acceptHeader, readTimeout, maxBytes)) {
+                is HttpResult.Ok, HttpResult.NotFound -> return result
+                is HttpResult.Failed -> {
+                    lastFailure = result
+                    val retriesLeft = when (result.failure.kind) {
+                        OnlineFailureKind.SERVER_BUSY -> MAX_RETRIES
+                        OnlineFailureKind.TIMEOUT -> 1
+                        OnlineFailureKind.NO_CONNECTION, OnlineFailureKind.HTTP_ERROR -> 0
+                    }
+                    if (attempt >= retriesLeft) return result
+                }
+            }
+        }
+        return lastFailure ?: HttpResult.Failed(OnlineLookupFailure(OnlineFailureKind.HTTP_ERROR))
     }
 
     private fun httpGetBounded(
@@ -409,53 +538,93 @@ class MusicBrainzHttpClient(
         maxBytes: Int
     ): HttpResult {
         var currentUrl = urlText
-        repeat(MAX_REDIRECTS + 1) {
-            val parsed = URL(currentUrl)
-            if (!parsed.protocol.equals("https", ignoreCase = true)) return HttpResult.Failed
-            val conn = (parsed.openConnection() as? HttpURLConnection) ?: return HttpResult.Failed
-            try {
-                conn.requestMethod = "GET"
-                conn.connectTimeout = connectTimeoutMs
-                conn.readTimeout = readTimeout
-                conn.instanceFollowRedirects = false
-                conn.setRequestProperty("User-Agent", userAgent)
-                conn.setRequestProperty("Accept", acceptHeader)
-                val code = conn.responseCode
-                if (code in 300..399) {
-                    val location = conn.getHeaderField("Location")?.trim()
-                    if (location.isNullOrBlank()) return HttpResult.Failed
-                    val resolved = URL(parsed, location)
-                    if (!resolved.protocol.equals("https", ignoreCase = true)) return HttpResult.Failed
-                    currentUrl = resolved.toString()
-                    return@repeat
+        try {
+            repeat(MAX_REDIRECTS + 1) {
+                val parsed = URL(currentUrl)
+                if (!parsed.protocol.equals("https", ignoreCase = true)) {
+                    return HttpResult.Failed(OnlineLookupFailure(OnlineFailureKind.HTTP_ERROR))
                 }
-                if (code == HttpURLConnection.HTTP_NOT_FOUND) return HttpResult.NotFound
-                if (code != HttpURLConnection.HTTP_OK) return HttpResult.Failed
-                val bytes = conn.inputStream.use { stream ->
-                    val out = ByteArrayOutputStream()
-                    val buf = ByteArray(8192)
-                    var total = 0
-                    while (true) {
-                        val n = stream.read(buf)
-                        if (n < 0) break
-                        total += n
-                        if (total > maxBytes) return@use null
-                        out.write(buf, 0, n)
+                val conn = connectionFactory(parsed)
+                try {
+                    conn.requestMethod = "GET"
+                    conn.connectTimeout = connectTimeoutMs
+                    conn.readTimeout = readTimeout
+                    conn.instanceFollowRedirects = false
+                    conn.setRequestProperty("User-Agent", userAgent)
+                    conn.setRequestProperty("Accept", acceptHeader)
+                    val code = conn.responseCode
+                    if (code in 300..399) {
+                        val location = conn.getHeaderField("Location")?.trim()
+                        if (location.isNullOrBlank()) {
+                            return HttpResult.Failed(OnlineLookupFailure(OnlineFailureKind.HTTP_ERROR, code))
+                        }
+                        val resolved = URL(parsed, location)
+                        if (!resolved.protocol.equals("https", ignoreCase = true)) {
+                            return HttpResult.Failed(OnlineLookupFailure(OnlineFailureKind.HTTP_ERROR, code))
+                        }
+                        currentUrl = resolved.toString()
+                        return@repeat
                     }
-                    out.toByteArray().takeIf { it.isNotEmpty() }
+                    if (code == HttpURLConnection.HTTP_NOT_FOUND) return HttpResult.NotFound
+                    if (code == 429 || code == HttpURLConnection.HTTP_UNAVAILABLE) {
+                        return HttpResult.Failed(
+                            failure = OnlineLookupFailure(OnlineFailureKind.SERVER_BUSY, code),
+                            retryAfterMs = parseRetryAfterMs(conn.getHeaderField("Retry-After"))
+                        )
+                    }
+                    if (code != HttpURLConnection.HTTP_OK) {
+                        return HttpResult.Failed(OnlineLookupFailure(OnlineFailureKind.HTTP_ERROR, code))
+                    }
+                    val bytes = conn.inputStream.use { stream ->
+                        val out = ByteArrayOutputStream()
+                        val buf = ByteArray(8192)
+                        var total = 0
+                        while (true) {
+                            val n = stream.read(buf)
+                            if (n < 0) break
+                            total += n
+                            if (total > maxBytes) return@use null
+                            out.write(buf, 0, n)
+                        }
+                        out.toByteArray().takeIf { it.isNotEmpty() }
+                    }
+                    return if (bytes != null) {
+                        HttpResult.Ok(bytes)
+                    } else {
+                        HttpResult.Failed(OnlineLookupFailure(OnlineFailureKind.HTTP_ERROR, code))
+                    }
+                } finally {
+                    conn.disconnect()
                 }
-                return if (bytes != null) HttpResult.Ok(bytes) else HttpResult.Failed
-            } finally {
-                conn.disconnect()
             }
+        } catch (e: IOException) {
+            return HttpResult.Failed(OnlineLookupFailure(classify(e)))
+        } catch (_: Exception) {
+            return HttpResult.Failed(OnlineLookupFailure(OnlineFailureKind.HTTP_ERROR))
         }
-        return HttpResult.Failed
+        return HttpResult.Failed(OnlineLookupFailure(OnlineFailureKind.HTTP_ERROR))
     }
 
     companion object {
-        private const val MAX_REDIRECTS = 3
+        private const val MAX_REDIRECTS = 5
         private const val MAX_JSON_BYTES = 512 * 1024 // 512 KB
         private const val MAX_ARTWORK_BYTES = 4 * 1024 * 1024 // 4 MB
+
+        /** Two retries after the first try, for a busy server only. */
+        private const val MAX_RETRIES = 2
+        private val RETRY_PAUSES_MS = longArrayOf(2_500L, 7_000L)
+        private const val MAX_RETRY_PAUSE_MS = 30_000L
+
+        internal fun classify(e: IOException): OnlineFailureKind = when (e) {
+            is SocketTimeoutException -> OnlineFailureKind.TIMEOUT
+            is UnknownHostException, is ConnectException, is NoRouteToHostException ->
+                OnlineFailureKind.NO_CONNECTION
+            else -> OnlineFailureKind.HTTP_ERROR
+        }
+
+        /** `Retry-After` in its seconds form; an HTTP-date falls back to our own pause. */
+        internal fun parseRetryAfterMs(raw: String?): Long? =
+            raw?.trim()?.toLongOrNull()?.takeIf { it >= 0L }?.times(1_000L)
     }
 }
 
@@ -530,19 +699,71 @@ object OnlineArtworkCache {
     }
 }
 
+/** Which online step failed, so the message can name the right server. */
+enum class OnlineLookupStage(val label: String) {
+    SEARCH("MusicBrainz"),
+    COVER("Cover Art Archive")
+}
+
 data class EnrichmentOutcome(
     val updatedTrack: CachedTrack,
     val artworkBytes: ByteArray? = null,
     val networkQueried: Boolean = false,
-    val networkError: Boolean = false
+    /**
+     * Nothing in [updatedTrack] is worth persisting — the lookup never got an
+     * answer, so the track stays exactly as eligible as it was before.
+     */
+    val networkError: Boolean = false,
+    val failure: OnlineLookupFailure? = null,
+    val failureStage: OnlineLookupStage? = null
 ) {
+    /**
+     * What the user reads in the metadata dialog. Server busy, no internet,
+     * timeout, no strong match, and match-without-cover are five different
+     * sentences, because they call for five different reactions.
+     */
+    fun statusMessage(): String {
+        val failed = failure
+        if (failed != null) {
+            val stage = failureStage ?: OnlineLookupStage.SEARCH
+            return if (stage == OnlineLookupStage.COVER &&
+                updatedTrack.onlineLookupStatus == OnlineLookupStatus.FOUND
+            ) {
+                // The match itself is saved; only the picture is still owed, and
+                // the background pass will ask for it again on its own.
+                "Kecocokan kuat ditemukan di MusicBrainz, tapi sampulnya belum bisa " +
+                    "diunduh. " + failed.message(stage.label)
+            } else {
+                failed.message(stage.label)
+            }
+        }
+        return when (updatedTrack.onlineLookupStatus) {
+            OnlineLookupStatus.FOUND -> if (artworkBytes != null) {
+                "Kecocokan kuat ditemukan di MusicBrainz dan sampulnya sudah diunduh " +
+                    "(edit manual & tag asli tetap dipertahankan)."
+            } else {
+                "Kecocokan kuat ditemukan di MusicBrainz " +
+                    "(edit manual & tag asli tetap dipertahankan)."
+            }
+            OnlineLookupStatus.FOUND_NO_COVER ->
+                "Kecocokan kuat ditemukan di MusicBrainz, tapi Cover Art Archive memang " +
+                    "tidak punya sampul untuk rilis itu."
+            OnlineLookupStatus.NOT_FOUND ->
+                "Tidak ditemukan kecocokan kuat (judul + durasi ±5 detik) di MusicBrainz."
+            OnlineLookupStatus.NONE ->
+                "Pencarian MusicBrainz belum menghasilkan jawaban. Coba lagi sebentar lagi."
+        }
+    }
+
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is EnrichmentOutcome) return false
         return updatedTrack == other.updatedTrack &&
             artworkBytes.contentEquals(other.artworkBytes) &&
             networkQueried == other.networkQueried &&
-            networkError == other.networkError
+            networkError == other.networkError &&
+            failure == other.failure &&
+            failureStage == other.failureStage
     }
 
     override fun hashCode(): Int {
@@ -550,6 +771,8 @@ data class EnrichmentOutcome(
         result = 31 * result + (artworkBytes?.contentHashCode() ?: 0)
         result = 31 * result + networkQueried.hashCode()
         result = 31 * result + networkError.hashCode()
+        result = 31 * result + (failure?.hashCode() ?: 0)
+        result = 31 * result + (failureStage?.hashCode() ?: 0)
         return result
     }
 }
@@ -558,6 +781,12 @@ data class EnrichmentOutcome(
  * Pure JVM coordinator that decides whether a track needs online enrichment, enforces the
  * master toggle (OFF = zero calls), queries [OnlineMetadataClient] with ONLY clean title +
  * duration, and merges results using strict [MetadataPrecedence].
+ *
+ * A missing cover is a reason to look on its own, even when title, artist, and album
+ * all came from the file's own tags — a fully tagged WAV without artwork is exactly
+ * the case that used to stay coverless. The lookup only ever fills gaps:
+ * [MetadataPrecedence.applyOnlineResult] refuses to overwrite manual edits and
+ * embedded tags, so complete tags come back untouched apart from the picture.
  */
 class OnlineMetadataEnricher(
     private val client: OnlineMetadataClient
@@ -566,18 +795,24 @@ class OnlineMetadataEnricher(
         if (track.durationMs <= 0L) return false
         val cleanTitle = cleanQueryTitle(track) ?: return false
         if (cleanTitle.length < 2) return false
+        if (force) return true
 
-        if (!force && track.onlineLookupStatus != OnlineLookupStatus.NONE) {
-            return false
-        }
-
-        val artistMissingOrGuessed = MetadataPrecedence.isPlaceholderArtist(track.artist) ||
-            track.artistSource.rank < MetadataSource.EMBEDDED_TAG.rank
-        val albumMissingOrGuessed = MetadataPrecedence.isPlaceholderAlbum(track.album) ||
-            track.albumSource.rank < MetadataSource.EMBEDDED_TAG.rank
         val artworkMissing = track.artworkSource == MetadataSource.NONE
-
-        return force || artistMissingOrGuessed || albumMissingOrGuessed || artworkMissing
+        return when (track.onlineLookupStatus) {
+            // Definitive answers: only a manual "Cari ulang" asks again.
+            OnlineLookupStatus.NOT_FOUND, OnlineLookupStatus.FOUND_NO_COVER -> false
+            // The match is known but the picture never arrived — the archive was
+            // busy, the connection dropped, or an older version swallowed the
+            // failure. The cover is still owed, so the track stays eligible.
+            OnlineLookupStatus.FOUND -> artworkMissing
+            OnlineLookupStatus.NONE -> {
+                val artistMissingOrGuessed = MetadataPrecedence.isPlaceholderArtist(track.artist) ||
+                    track.artistSource.rank < MetadataSource.EMBEDDED_TAG.rank
+                val albumMissingOrGuessed = MetadataPrecedence.isPlaceholderAlbum(track.album) ||
+                    track.albumSource.rank < MetadataSource.EMBEDDED_TAG.rank
+                artistMissingOrGuessed || albumMissingOrGuessed || artworkMissing
+            }
+        }
     }
 
     fun cleanQueryTitle(track: CachedTrack): String? {
@@ -594,6 +829,11 @@ class OnlineMetadataEnricher(
      *
      * Guaranteed invariant: when [onlineEnabled] is `false`, [client] is NEVER invoked
      * (zero network requests).
+     *
+     * Failure invariant: a busy server, a missing connection, or a timeout is never
+     * persisted as "not found" or "no cover". The returned track keeps whatever
+     * definitive knowledge it already had (including a fresh match whose cover
+     * failed to download) and stays eligible for the next attempt.
      */
     fun enrich(
         track: CachedTrack,
@@ -603,51 +843,105 @@ class OnlineMetadataEnricher(
         if (!onlineEnabled) return null
         if (!needsEnrichment(track, force = force)) return null
 
+        // Match already known, only the cover is missing: ask the archive
+        // directly instead of spending a MusicBrainz search on a settled question.
+        if (!force &&
+            track.onlineLookupStatus == OnlineLookupStatus.FOUND &&
+            track.artworkSource == MetadataSource.NONE &&
+            MusicBrainzMatcher.isValidMbid(track.onlineReleaseMbid)
+        ) {
+            return coverOutcome(track, track.onlineReleaseMbid.trim())
+        }
+
         val queryTitle = cleanQueryTitle(track) ?: return null
         return when (val searchResult = client.searchRecording(cleanTitle = queryTitle, durationMs = track.durationMs)) {
             is RecordingSearchResult.Matched -> {
                 val match = searchResult.match
-                val shouldFetchArt = MusicBrainzMatcher.isValidMbid(match.releaseMbid) &&
-                    track.artworkSource.rank < MetadataSource.EMBEDDED_TAG.rank
-                val artBytes = if (shouldFetchArt) {
-                    client.fetchCoverArt(match.releaseMbid!!)
+                val wantsArt = track.artworkSource.rank < MetadataSource.EMBEDDED_TAG.rank
+                val releaseMbid = match.releaseMbid?.trim()
+                if (!wantsArt) {
+                    EnrichmentOutcome(
+                        updatedTrack = MetadataPrecedence.applyOnlineResult(track, match, hasOnlineArtwork = false),
+                        networkQueried = true
+                    )
+                } else if (!MusicBrainzMatcher.isValidMbid(releaseMbid)) {
+                    // No release to ask the archive about: that is a definitive
+                    // "no cover from this match", not a failure to retry forever.
+                    EnrichmentOutcome(
+                        updatedTrack = MetadataPrecedence.applyOnlineResult(track, match, hasOnlineArtwork = false)
+                            .copy(onlineLookupStatus = OnlineLookupStatus.FOUND_NO_COVER),
+                        networkQueried = true
+                    )
                 } else {
-                    null
+                    // Save the match first, then let the cover step decide between
+                    // picture, definitive 404, and a failure that keeps the match.
+                    val merged = MetadataPrecedence.applyOnlineResult(track, match, hasOnlineArtwork = false)
+                    coverOutcome(merged, releaseMbid!!)
                 }
-                val merged = MetadataPrecedence.applyOnlineResult(
-                    track = track,
-                    match = match,
-                    hasOnlineArtwork = artBytes != null && artBytes.isNotEmpty()
-                )
-                EnrichmentOutcome(
-                    updatedTrack = merged,
-                    artworkBytes = artBytes,
-                    networkQueried = true
-                )
             }
-            RecordingSearchResult.NotFound -> {
-                val merged = MetadataPrecedence.applyOnlineResult(
+            RecordingSearchResult.NotFound -> EnrichmentOutcome(
+                updatedTrack = MetadataPrecedence.applyOnlineResult(
                     track = track,
                     match = null,
                     hasOnlineArtwork = false
-                )
-                EnrichmentOutcome(
-                    updatedTrack = merged,
-                    artworkBytes = null,
-                    networkQueried = true
-                )
-            }
-            RecordingSearchResult.NetworkError -> {
-                // Fail silently without poisoning the persisted cache as NOT_FOUND.
-                EnrichmentOutcome(
-                    updatedTrack = track,
-                    artworkBytes = null,
-                    networkQueried = true,
-                    networkError = true
-                )
-            }
+                ),
+                networkQueried = true
+            )
+            is RecordingSearchResult.Failed -> EnrichmentOutcome(
+                updatedTrack = track,
+                networkQueried = true,
+                networkError = true,
+                failure = searchResult.failure,
+                failureStage = OnlineLookupStage.SEARCH
+            )
+            RecordingSearchResult.NetworkError -> EnrichmentOutcome(
+                updatedTrack = track,
+                networkQueried = true,
+                networkError = true,
+                failure = OnlineLookupFailure(OnlineFailureKind.HTTP_ERROR),
+                failureStage = OnlineLookupStage.SEARCH
+            )
         }
     }
+
+    /**
+     * Fetches the cover for a track whose match is already settled. A transport
+     * failure keeps the match and leaves the track eligible ([EnrichmentOutcome.networkError]
+     * stays false when [track] carries a match worth saving, and the caller must not
+     * mark the URI as done for the session); only the archive's own 404 is final.
+     */
+    private fun coverOutcome(track: CachedTrack, releaseMbid: String): EnrichmentOutcome =
+        when (val art = client.fetchCoverArtResult(releaseMbid)) {
+            is CoverArtResult.Found -> EnrichmentOutcome(
+                updatedTrack = track.copy(
+                    artworkSource = if (MetadataSource.ONLINE_MUSICBRAINZ.rank >= track.artworkSource.rank) {
+                        MetadataSource.ONLINE_MUSICBRAINZ
+                    } else {
+                        track.artworkSource
+                    },
+                    onlineLookupStatus = OnlineLookupStatus.FOUND,
+                    onlineReleaseMbid = releaseMbid
+                ),
+                artworkBytes = art.bytes,
+                networkQueried = true
+            )
+            CoverArtResult.NotFound -> EnrichmentOutcome(
+                updatedTrack = track.copy(
+                    onlineLookupStatus = OnlineLookupStatus.FOUND_NO_COVER,
+                    onlineReleaseMbid = releaseMbid
+                ),
+                networkQueried = true
+            )
+            is CoverArtResult.Failed -> EnrichmentOutcome(
+                updatedTrack = track.copy(
+                    onlineLookupStatus = OnlineLookupStatus.FOUND,
+                    onlineReleaseMbid = releaseMbid
+                ),
+                networkQueried = true,
+                failure = art.failure,
+                failureStage = OnlineLookupStage.COVER
+            )
+        }
 
     companion object {
         const val MAX_BACKGROUND_BATCH = 32

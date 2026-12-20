@@ -22,10 +22,18 @@ enum class MetadataSource(val rank: Int, val label: String) {
 /**
  * Persisted result of online lookup so tracks (including not-found results) are not
  * queried repeatedly on every app launch.
+ *
+ * Only *definitive* answers are persisted here. A busy server (503/429), a missing
+ * connection, or a timeout never lands in this enum: the track keeps its previous
+ * status so a later launch, playback, or manual retry can try again.
+ * [FOUND_NO_COVER] is the one definitive cover answer (Cover Art Archive answered
+ * 404, or the matched release has no MBID to ask about) — without it, every launch
+ * would re-ask the archive about the same coverless release forever.
  */
 enum class OnlineLookupStatus(val label: String) {
     NONE("Belum dicari"),
     FOUND("Ditemukan (MusicBrainz)"),
+    FOUND_NO_COVER("Ditemukan, sampul tidak ada"),
     NOT_FOUND("Tidak ditemukan");
 
     companion object {
