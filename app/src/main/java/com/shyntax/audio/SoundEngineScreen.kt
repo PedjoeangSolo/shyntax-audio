@@ -284,7 +284,14 @@ private fun SoundEngineControlsTab(
                 )
             }
             ShyntaxInfoRow("Mode efektif", dspStatus.effectiveMode.label, valueColor = ShyntaxIce)
-            if (dspStatus.requestedMode.label != dspStatus.effectiveMode.label) {
+            // Compare modes, not labels: "Legacy" vs "Legacy (Kotlin/Android)"
+            // is the same mode and must not look like a mismatch.
+            val requestedMatchesEffective = when (dspStatus.requestedMode) {
+                DspProcessingMode.LEGACY -> dspStatus.effectiveMode == EffectiveDspMode.LEGACY
+                DspProcessingMode.NATIVE -> dspStatus.effectiveMode == EffectiveDspMode.NATIVE
+                DspProcessingMode.BYPASS -> dspStatus.effectiveMode == EffectiveDspMode.BYPASS
+            }
+            if (!requestedMatchesEffective) {
                 ShyntaxInfoRow("Mode diminta", dspStatus.requestedMode.label)
             }
             ShyntaxInfoRow(
@@ -305,7 +312,9 @@ private fun SoundEngineControlsTab(
                 Text(
                     text = "Alasan: $unavailableReason",
                     color = ShyntaxWarning,
-                    fontSize = 12.sp
+                    fontSize = 12.sp,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
             ShyntaxInfoRow("Format PCM", dspStatus.formatLabel)

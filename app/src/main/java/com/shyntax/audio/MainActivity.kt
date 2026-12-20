@@ -347,7 +347,9 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(
                 primary = Ice, background = Background, surface = Panel,
-                onBackground = Color.White, onSurface = Color.White
+                onBackground = Color.White, onSurface = Color.White,
+                secondaryContainer = ShyntaxSelectedFill, onSecondaryContainer = Ice,
+                surfaceVariant = PanelRaised, onSurfaceVariant = MutedText
             )) {
                 val displayedUri = tracks.getOrNull(currentTrackIndex)?.uri?.toString()
                 val matchingProbe = sourceFallbackProbe?.takeIf { it.uri == displayedUri }
@@ -2404,10 +2406,10 @@ private fun AudioHome(
 
                     // Artwork: primary hero, capped so short screens keep controls accessible
                     Surface(
-                        modifier = Modifier
-                            .fillMaxWidth(0.72f)
-                            .widthIn(max = maxArtworkSize)
-                            .aspectRatio(1f),
+                        // Fixed size, not fillMaxWidth+widthIn: fillMaxWidth wins
+                        // that fight, and the 360x640 preview showed the artwork
+                        // pushing the play button below the fold.
+                        modifier = Modifier.size(maxArtworkSize),
                         shape = RoundedCornerShape(18.dp),
                         color = PanelRaised,
                         shadowElevation = 18.dp,
@@ -2461,7 +2463,7 @@ private fun AudioHome(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                if (activeTrack != null && activeTrack.album.isNotBlank()) {
+                                if (activeTrack != null && activeTrack.album.isNotBlank() && !activeTrack.album.equals("Album tidak diketahui", ignoreCase = true)) {
                                     Text(
                                         text = activeTrack.album,
                                         color = MutedText,
@@ -2737,10 +2739,9 @@ private fun TransportToggleIconButton(
 private fun compactSourceSummary(source: AudioSourceLayer): String {
     val parts = mutableListOf<String>()
     val rawCodec = source.codecOrMime
-    if (rawCodec.isNotBlank() &&
-        !rawCodec.equals("Belum tersedia", ignoreCase = true) &&
-        !rawCodec.equals("Tidak diketahui", ignoreCase = true)
-    ) {
+    // Only a real MIME type counts. Placeholders like "Terbaca saat lagu
+    // dimuat" must never be shortened into a fake codec name ("TERBACA").
+    if (rawCodec.contains("/")) {
         val shortCodec = rawCodec
             .substringAfter("audio/", rawCodec)
             .substringBefore(" ")

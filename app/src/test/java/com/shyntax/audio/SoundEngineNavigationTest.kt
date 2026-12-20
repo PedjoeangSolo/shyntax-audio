@@ -18,13 +18,19 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 /**
  * Navigation and live-state tests for the full-screen Sound Engine hub
  * (Mesin + Diagnostik tabs) driven through [MainActivity] under Robolectric.
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34], qualifiers = "w411dp-h915dp")
+// Same proven configuration as UiPreviewScreenshotTest, which drives the
+// identical navigation and passes. The default legacy graphics mode at
+// mdpi never reached idle around the TabRow (60 s AppNotIdleException in
+// every case, CI run 50641770385), while native graphics settles at once.
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [34], qualifiers = "w411dp-h915dp-xxhdpi")
 class SoundEngineNavigationTest {
 
     @get:Rule

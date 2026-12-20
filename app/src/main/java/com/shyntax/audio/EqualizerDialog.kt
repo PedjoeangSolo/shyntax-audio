@@ -647,7 +647,7 @@ private fun EqResponseChartCard(
     val isNative = effectiveMode == EffectiveDspMode.NATIVE
     val scale = curve.scaleHalfRangeDb
     val rateLabel = AudioCapabilityFormatter.formatRateHz(curve.sampleRateHz) +
-        if (hasActiveStreamRate) " (aliran aktif)" else " (asumsi)"
+        if (hasActiveStreamRate) ", aliran aktif" else ", asumsi"
 
     val modeBadgeText = when {
         isBypass -> "BYPASS • TIDAK AKTIF"
