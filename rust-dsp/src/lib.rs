@@ -1,24 +1,35 @@
-//! JNI boundary for the Stage 2 Shyntax Audio 2.0 Rust DSP prototype.
+//! JNI boundary for the Shyntax Audio 2.0 Rust DSP engine (Stages 2 & 3).
 //!
 //! # Handle Lifetime & Threading Contract
 //! - `nativeCreate` allocates a boxed [`DspEngine`] and returns its raw pointer
 //!   encoded as a non-zero `jlong`, or `0` on invalid configuration / panic.
 //! - `nativeDestroy(0)` is a safe no-op.
-//! - **Double-destroy and concurrent use-after-free prevention are enforced by
-//!   the Kotlin wrapper (`RustDspEngine`)**, which guards the handle with an
-//!   `AtomicLong` and serializes access per handle instance. Rust cannot safely
-//!   validate an arbitrary non-zero dangling pointer after it has been freed.
+//! - **Stage 3 synchronization note:** Double-destroy prevention and mutual
+//!   exclusion across JNI calls are currently enforced on the Kotlin side
+//!   (`RustDspEngine`'s `AtomicLong` + `synchronized(lock)`). Before Stage 4
+//!   wires `RustDspEngine` into Media3's live audio callback thread, this lock
+//!   must be replaced with a lock-free parameter/meter handoff (triple-buffer
+//!   or seqlock + read-side handle pinning) so UI updates can never block the
+//!   audio thread.
 //!
 //! # Buffer Contract
 //! - `nativeProcess` expects a **direct `ByteBuffer`** containing interleaved
 //!   `Float32` samples in **native byte order** (`ByteOrder.nativeOrder()`),
 //!   starting at byte offset `0` of the direct buffer (JNI `GetDirectBufferAddress`
 //!   ignores `ByteBuffer.position()` unless the caller passes a `slice()`).
-//! - Pointer alignment is NOT assumed: Rust reads/writes via `&mut [u8]` and
-//!   `f32::from_ne_bytes` / `to_ne_bytes`, never constructing `&mut [f32]` from
-//!   an unverified address.
+//! - `nativeApplySnapshot` expects a **direct `ByteBuffer`** containing a
+//!   236-byte V1 little-endian snapshot starting at byte offset `0`.
+//! - `nativeReadMeter` writes a 40-byte V1 little-endian meter snapshot starting
+//!   at byte offset `0` of a direct `ByteBuffer`.
+//! - Pointer alignment is NOT assumed: Rust reads/writes via `&[u8]`/`&mut [u8]`
+//!   and explicit `from_*_bytes` / `to_*_bytes`.
 
+pub mod biquad;
 pub mod engine;
+pub mod limiter;
+pub mod meter;
+pub mod params;
+pub mod stereo;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
@@ -29,8 +40,11 @@ use jni::JNIEnv;
 
 use crate::engine::{
     DspEngine, STATUS_BUFFER_TOO_SMALL, STATUS_INTERNAL_PANIC, STATUS_INVALID_HANDLE,
-    STATUS_INVALID_SAMPLE_COUNT, STATUS_NOT_DIRECT_BUFFER, STATUS_NULL_BUFFER, STATUS_OK,
+    STATUS_INVALID_SAMPLE_COUNT, STATUS_INVALID_SNAPSHOT, STATUS_NOT_DIRECT_BUFFER,
+    STATUS_NULL_BUFFER, STATUS_OK,
 };
+use crate::meter::METER_V1_BYTE_SIZE;
+use crate::params::SNAPSHOT_V1_BYTE_SIZE;
 
 #[inline]
 fn handle_to_ptr(handle: i64) -> Option<*mut DspEngine> {
@@ -57,7 +71,7 @@ pub(crate) fn create_handle(sample_rate: i32, channels: i32) -> i64 {
 ///
 /// # Safety
 /// If `handle != 0`, it must be a live handle returned by [`create_handle`] that
-/// is not concurrently mutated or destroyed by another thread.
+/// is not concurrently accessed or destroyed by another thread.
 pub(crate) unsafe fn set_enabled_handle(handle: i64, enabled: bool) -> i32 {
     let Some(ptr) = handle_to_ptr(handle) else {
         return STATUS_INVALID_HANDLE;
@@ -76,6 +90,90 @@ pub(crate) unsafe fn set_gain_handle(handle: i64, gain: f32) -> i32 {
     };
     let engine = &mut *ptr;
     engine.set_gain(gain)
+}
+
+/// Pure-Rust handle `apply_snapshot` helper over raw snapshot bytes.
+///
+/// # Safety
+/// - If `handle != 0`, it must be a live handle with exclusive access.
+/// - If `byte_length > 0` and `ptr` is non-null, `ptr` must be valid for reads
+///   of at least `capacity_bytes` bytes.
+pub(crate) unsafe fn apply_snapshot_handle_raw_bytes(
+    handle: i64,
+    ptr: *const u8,
+    capacity_bytes: usize,
+    byte_length: i32,
+) -> i32 {
+    let Some(engine_ptr) = handle_to_ptr(handle) else {
+        return STATUS_INVALID_HANDLE;
+    };
+    if byte_length != SNAPSHOT_V1_BYTE_SIZE as i32 {
+        return STATUS_INVALID_SNAPSHOT;
+    }
+    if capacity_bytes < SNAPSHOT_V1_BYTE_SIZE {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    if ptr.is_null() {
+        return STATUS_NULL_BUFFER;
+    }
+    let engine = &mut *engine_ptr;
+    let bytes = slice::from_raw_parts(ptr, SNAPSHOT_V1_BYTE_SIZE);
+    engine.apply_snapshot_bytes(bytes)
+}
+
+/// Pure-Rust handle `read_meter` helper writing 40-byte V1 meter payload.
+///
+/// # Safety
+/// - If `handle != 0`, it must be a live handle with exclusive access.
+/// - If `ptr` is non-null, `ptr` must be valid for writes of at least
+///   `capacity_bytes` bytes.
+pub(crate) unsafe fn read_meter_handle_raw_bytes(
+    handle: i64,
+    ptr: *mut u8,
+    capacity_bytes: usize,
+    byte_length: i32,
+) -> i32 {
+    let Some(engine_ptr) = handle_to_ptr(handle) else {
+        return STATUS_INVALID_HANDLE;
+    };
+    if byte_length < METER_V1_BYTE_SIZE as i32 {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    if capacity_bytes < METER_V1_BYTE_SIZE {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    if ptr.is_null() {
+        return STATUS_NULL_BUFFER;
+    }
+    let engine = &*engine_ptr;
+    let encoded = engine.meter_snapshot().to_le_bytes();
+    let out = slice::from_raw_parts_mut(ptr, METER_V1_BYTE_SIZE);
+    out.copy_from_slice(&encoded);
+    STATUS_OK
+}
+
+/// Pure-Rust handle `reset_meter` helper.
+///
+/// # Safety
+/// Same requirements as [`set_enabled_handle`].
+pub(crate) unsafe fn reset_meter_handle(handle: i64) -> i32 {
+    let Some(ptr) = handle_to_ptr(handle) else {
+        return STATUS_INVALID_HANDLE;
+    };
+    let engine = &mut *ptr;
+    engine.reset_meter()
+}
+
+/// Pure-Rust handle `reset_state` helper.
+///
+/// # Safety
+/// Same requirements as [`set_enabled_handle`].
+pub(crate) unsafe fn reset_state_handle(handle: i64) -> i32 {
+    let Some(ptr) = handle_to_ptr(handle) else {
+        return STATUS_INVALID_HANDLE;
+    };
+    let engine = &mut *ptr;
+    engine.reset_state()
 }
 
 /// Pure-Rust handle `process` helper over a raw byte pointer and capacity.
@@ -110,7 +208,7 @@ pub(crate) unsafe fn process_handle_raw_bytes(
         return STATUS_NULL_BUFFER;
     }
 
-    let engine = &*engine_ptr;
+    let engine = &mut *engine_ptr;
     // SAFETY: `u8` has alignment 1, `ptr` is non-null, and `byte_len <= capacity_bytes`.
     let bytes = slice::from_raw_parts_mut(ptr, byte_len);
     engine.process_bytes_ne(bytes)
@@ -158,6 +256,96 @@ pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeSetGain<'local
     gain: jfloat,
 ) -> jint {
     catch_unwind(AssertUnwindSafe(|| unsafe { set_gain_handle(handle, gain) }))
+        .unwrap_or(STATUS_INTERNAL_PANIC)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeApplySnapshot<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    snapshot: JByteBuffer<'local>,
+    byte_length: jint,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle_to_ptr(handle).is_none() {
+            return STATUS_INVALID_HANDLE;
+        }
+        if snapshot.is_null() {
+            return STATUS_NULL_BUFFER;
+        }
+        if byte_length != SNAPSHOT_V1_BYTE_SIZE as i32 {
+            return STATUS_INVALID_SNAPSHOT;
+        }
+        let capacity_bytes = match env.get_direct_buffer_capacity(&snapshot) {
+            Ok(cap) => cap,
+            Err(_) => return STATUS_NOT_DIRECT_BUFFER,
+        };
+        if capacity_bytes < SNAPSHOT_V1_BYTE_SIZE {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        let ptr = match env.get_direct_buffer_address(&snapshot) {
+            Ok(addr) if !addr.is_null() => addr,
+            _ => return STATUS_NOT_DIRECT_BUFFER,
+        };
+        unsafe {
+            apply_snapshot_handle_raw_bytes(handle, ptr as *const u8, capacity_bytes, byte_length)
+        }
+    }))
+    .unwrap_or(STATUS_INTERNAL_PANIC)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeReadMeter<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    out_buffer: JByteBuffer<'local>,
+    byte_length: jint,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle_to_ptr(handle).is_none() {
+            return STATUS_INVALID_HANDLE;
+        }
+        if out_buffer.is_null() {
+            return STATUS_NULL_BUFFER;
+        }
+        if byte_length < METER_V1_BYTE_SIZE as i32 {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        let capacity_bytes = match env.get_direct_buffer_capacity(&out_buffer) {
+            Ok(cap) => cap,
+            Err(_) => return STATUS_NOT_DIRECT_BUFFER,
+        };
+        if capacity_bytes < METER_V1_BYTE_SIZE {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        let ptr = match env.get_direct_buffer_address(&out_buffer) {
+            Ok(addr) if !addr.is_null() => addr,
+            _ => return STATUS_NOT_DIRECT_BUFFER,
+        };
+        unsafe { read_meter_handle_raw_bytes(handle, ptr, capacity_bytes, byte_length) }
+    }))
+    .unwrap_or(STATUS_INTERNAL_PANIC)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeResetMeter<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| unsafe { reset_meter_handle(handle) }))
+        .unwrap_or(STATUS_INTERNAL_PANIC)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeResetState<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| unsafe { reset_state_handle(handle) }))
         .unwrap_or(STATUS_INTERNAL_PANIC)
 }
 
@@ -220,6 +408,8 @@ pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeDestroy<'local
 mod tests {
     use super::*;
     use crate::engine::{STATUS_INVALID_GAIN, STATUS_UNALIGNED_FRAME_COUNT};
+    use crate::meter::METER_VERSION;
+    use crate::params::DspParams;
 
     #[test]
     fn destroy_zero_handle_is_safe_noop() {
@@ -230,7 +420,8 @@ mod tests {
 
     #[test]
     fn zero_handle_operations_return_invalid_handle() {
-        let mut buf = [0u8; 16];
+        let mut buf = [0u8; 64];
+        let snap = DspParams::default().to_le_bytes();
         unsafe {
             assert_eq!(set_enabled_handle(0, true), STATUS_INVALID_HANDLE);
             assert_eq!(set_gain_handle(0, 0.5), STATUS_INVALID_HANDLE);
@@ -238,6 +429,16 @@ mod tests {
                 process_handle_raw_bytes(0, buf.as_mut_ptr(), buf.len(), 4),
                 STATUS_INVALID_HANDLE
             );
+            assert_eq!(
+                apply_snapshot_handle_raw_bytes(0, snap.as_ptr(), snap.len(), snap.len() as i32),
+                STATUS_INVALID_HANDLE
+            );
+            assert_eq!(
+                read_meter_handle_raw_bytes(0, buf.as_mut_ptr(), buf.len(), METER_V1_BYTE_SIZE as i32),
+                STATUS_INVALID_HANDLE
+            );
+            assert_eq!(reset_meter_handle(0), STATUS_INVALID_HANDLE);
+            assert_eq!(reset_state_handle(0), STATUS_INVALID_HANDLE);
         }
     }
 
@@ -321,6 +522,111 @@ mod tests {
                 u32::from_ne_bytes([buf[4], buf[5], buf[6], buf[7]]),
                 (-0.0_f32).to_bits()
             );
+
+            destroy_handle(handle);
+        }
+    }
+
+    #[test]
+    fn handle_snapshot_meter_and_reset_round_trip() {
+        let handle = create_handle(48_000, 2);
+        assert_ne!(handle, 0);
+
+        let mut params = DspParams::default();
+        params.preamp_db = 6.0;
+        let snap = params.to_le_bytes();
+
+        unsafe {
+            // Wrong length / small capacity / null pointer rejected.
+            assert_eq!(
+                apply_snapshot_handle_raw_bytes(handle, snap.as_ptr(), snap.len(), 10),
+                STATUS_INVALID_SNAPSHOT
+            );
+            assert_eq!(
+                apply_snapshot_handle_raw_bytes(
+                    handle,
+                    snap.as_ptr(),
+                    16,
+                    SNAPSHOT_V1_BYTE_SIZE as i32
+                ),
+                STATUS_BUFFER_TOO_SMALL
+            );
+            assert_eq!(
+                apply_snapshot_handle_raw_bytes(
+                    handle,
+                    std::ptr::null(),
+                    SNAPSHOT_V1_BYTE_SIZE,
+                    SNAPSHOT_V1_BYTE_SIZE as i32
+                ),
+                STATUS_NULL_BUFFER
+            );
+
+            // Valid apply + reset_state snaps preamp to +6 dB.
+            assert_eq!(
+                apply_snapshot_handle_raw_bytes(
+                    handle,
+                    snap.as_ptr(),
+                    snap.len(),
+                    snap.len() as i32
+                ),
+                STATUS_OK
+            );
+            assert_eq!(reset_state_handle(handle), STATUS_OK);
+
+            // Process one frame [0.25, -0.25] -> ~[0.4988, -0.4988].
+            let mut pcm = [0u8; 8];
+            pcm[0..4].copy_from_slice(&0.25_f32.to_ne_bytes());
+            pcm[4..8].copy_from_slice(&(-0.25_f32).to_ne_bytes());
+            assert_eq!(
+                process_handle_raw_bytes(handle, pcm.as_mut_ptr(), pcm.len(), 2),
+                STATUS_OK
+            );
+
+            // Meter readout validation & contents.
+            let mut meter_buf = [0u8; METER_V1_BYTE_SIZE];
+            assert_eq!(
+                read_meter_handle_raw_bytes(handle, meter_buf.as_mut_ptr(), 8, 8),
+                STATUS_BUFFER_TOO_SMALL
+            );
+            assert_eq!(
+                read_meter_handle_raw_bytes(
+                    handle,
+                    meter_buf.as_mut_ptr(),
+                    meter_buf.len(),
+                    meter_buf.len() as i32
+                ),
+                STATUS_OK
+            );
+            let ver = u32::from_le_bytes([meter_buf[0], meter_buf[1], meter_buf[2], meter_buf[3]]);
+            let peak = f32::from_le_bytes([meter_buf[4], meter_buf[5], meter_buf[6], meter_buf[7]]);
+            let samples = u64::from_le_bytes([
+                meter_buf[32],
+                meter_buf[33],
+                meter_buf[34],
+                meter_buf[35],
+                meter_buf[36],
+                meter_buf[37],
+                meter_buf[38],
+                meter_buf[39],
+            ]);
+            assert_eq!(ver, METER_VERSION);
+            assert!((peak - 0.25_f32 * 10.0_f32.powf(6.0 / 20.0)).abs() < 1e-3);
+            assert_eq!(samples, 2);
+
+            // Reset meter clears count & peak.
+            assert_eq!(reset_meter_handle(handle), STATUS_OK);
+            assert_eq!(
+                read_meter_handle_raw_bytes(
+                    handle,
+                    meter_buf.as_mut_ptr(),
+                    meter_buf.len(),
+                    meter_buf.len() as i32
+                ),
+                STATUS_OK
+            );
+            let cleared_peak =
+                f32::from_le_bytes([meter_buf[4], meter_buf[5], meter_buf[6], meter_buf[7]]);
+            assert_eq!(cleared_peak, 0.0);
 
             destroy_handle(handle);
         }

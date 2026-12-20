@@ -98,6 +98,10 @@ REQUIRED_JNI_SYMBOLS=(
   "Java_com_shyntax_audio_RustDspBridge_nativeCreate"
   "Java_com_shyntax_audio_RustDspBridge_nativeSetEnabled"
   "Java_com_shyntax_audio_RustDspBridge_nativeSetGain"
+  "Java_com_shyntax_audio_RustDspBridge_nativeApplySnapshot"
+  "Java_com_shyntax_audio_RustDspBridge_nativeReadMeter"
+  "Java_com_shyntax_audio_RustDspBridge_nativeResetMeter"
+  "Java_com_shyntax_audio_RustDspBridge_nativeResetState"
   "Java_com_shyntax_audio_RustDspBridge_nativeProcess"
   "Java_com_shyntax_audio_RustDspBridge_nativeDestroy"
 )

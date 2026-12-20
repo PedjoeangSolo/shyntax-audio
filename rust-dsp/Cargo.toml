@@ -3,7 +3,7 @@ name = "shyntax_rust_dsp"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Stage 2 Rust/JNI toolchain prototype for Shyntax Audio 2.0"
+description = "Core Rust DSP engine and JNI bridge for Shyntax Audio 2.0 (Stage 3)"
 
 [lib]
 name = "shyntax_rust_dsp"
