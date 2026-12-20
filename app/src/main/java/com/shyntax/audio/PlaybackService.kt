@@ -20,6 +20,7 @@ class PlaybackService : MediaSessionService() {
     private var mediaSession: MediaSession? = null
     private var audioEffectsController: AudioEffectsController? = null
     private var dspCoordinator: DspEngineCoordinator? = null
+    private var resamplerProcessor: ShyntaxResamplerProcessor? = null
     private var rustDspProcessor: RustDspAudioProcessor? = null
 
     override fun onCreate() {
@@ -27,18 +28,22 @@ class PlaybackService : MediaSessionService() {
         val initialSettings = AudioEffectSettingsStore.load(this)
         val initialLimiter = AudioEffectSettingsStore.loadLimiterEnabled(this)
         val initialMode = AudioEffectSettingsStore.loadDspMode(this)
+        val initialResampler = ResamplerSettingsStore.load(this)
 
         val effects = AudioEffectsController(initialSettings)
         val coordinator = DspEngineCoordinator(
             effectsController = effects,
             initialMode = initialMode,
             initialSettings = initialSettings,
-            initialLimiterEnabled = initialLimiter
+            initialLimiterEnabled = initialLimiter,
+            initialResamplerSettings = initialResampler
         )
+        val resampler = ShyntaxResamplerProcessor(this, coordinator)
         val rustProcessor = RustDspAudioProcessor(coordinator)
 
         audioEffectsController = effects
         dspCoordinator = coordinator
+        resamplerProcessor = resampler
         rustDspProcessor = rustProcessor
         AudioEffectsBridge.attachController(effects)
         AudioEffectsBridge.attachCoordinator(coordinator)
@@ -60,7 +65,7 @@ class PlaybackService : MediaSessionService() {
                     .setEnableFloatOutput(enableFloatOutput)
                     .setAudioProcessors(
                         arrayOf(
-                            ShyntaxResamplerProcessor(context),
+                            resampler,
                             rustProcessor,
                             ShyntaxLimiterProcessor(context) { coordinator.shouldRunLegacyLimiter() },
                             ShyntaxAnalyzerProcessor()
@@ -117,6 +122,8 @@ class PlaybackService : MediaSessionService() {
             release()
         }
         mediaSession = null
+        resamplerProcessor?.release()
+        resamplerProcessor = null
         rustDspProcessor?.release()
         rustDspProcessor = null
         super.onDestroy()

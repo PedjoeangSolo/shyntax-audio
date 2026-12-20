@@ -522,6 +522,15 @@ object AudioEffectsBridge {
         }
     }
 
+    fun dispatchResamplerSettings(settings: ResamplerSettings) {
+        val coordinator = synchronized(lock) { activeCoordinator }
+        if (coordinator != null) {
+            coordinator.updateResamplerSettings(settings)
+        } else {
+            DspRuntimeState.publishIdleResamplerSettings(settings)
+        }
+    }
+
     fun probeNativeStatus() {
         val coordinator = synchronized(lock) { activeCoordinator }
         if (coordinator != null) {

@@ -29,6 +29,7 @@ pub mod engine;
 pub mod limiter;
 pub mod meter;
 pub mod params;
+pub mod resampler;
 pub mod stereo;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -39,12 +40,13 @@ use jni::sys::{jboolean, jfloat, jint, jlong, JNI_FALSE};
 use jni::JNIEnv;
 
 use crate::engine::{
-    DspEngine, STATUS_BUFFER_TOO_SMALL, STATUS_INTERNAL_PANIC, STATUS_INVALID_HANDLE,
-    STATUS_INVALID_SAMPLE_COUNT, STATUS_INVALID_SNAPSHOT, STATUS_NOT_DIRECT_BUFFER,
-    STATUS_NULL_BUFFER, STATUS_OK,
+    DspEngine, STATUS_BUFFER_TOO_SMALL, STATUS_INTERNAL_PANIC, STATUS_INVALID_CONFIG,
+    STATUS_INVALID_HANDLE, STATUS_INVALID_SAMPLE_COUNT, STATUS_INVALID_SNAPSHOT,
+    STATUS_NOT_DIRECT_BUFFER, STATUS_NULL_BUFFER, STATUS_OK,
 };
 use crate::meter::METER_V1_BYTE_SIZE;
 use crate::params::SNAPSHOT_V1_BYTE_SIZE;
+use crate::resampler::{Resampler, ResamplerQuality};
 
 #[inline]
 fn handle_to_ptr(handle: i64) -> Option<*mut DspEngine> {
@@ -404,6 +406,359 @@ pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeDestroy<'local
     }));
 }
 
+// =============================================================================
+// Stateful Polyphase Resampler JNI & Pure-Rust Handle Helpers
+// =============================================================================
+
+#[inline]
+fn resampler_handle_to_ptr(handle: i64) -> Option<*mut Resampler> {
+    if handle == 0 {
+        return None;
+    }
+    let ptr = handle as usize as *mut Resampler;
+    if ptr.is_null() {
+        None
+    } else {
+        Some(ptr)
+    }
+}
+
+pub(crate) fn create_resampler_handle(
+    input_rate: i32,
+    output_rate: i32,
+    channels: i32,
+    quality_code: i32,
+) -> i64 {
+    let Some(quality) = ResamplerQuality::from_i32(quality_code) else {
+        return 0;
+    };
+    match Resampler::create(input_rate, output_rate, channels, quality) {
+        Ok(resampler) => Box::into_raw(Box::new(resampler)) as usize as i64,
+        Err(_) => 0,
+    }
+}
+
+pub(crate) unsafe fn resampler_latency_handle(handle: i64) -> i32 {
+    let Some(ptr) = resampler_handle_to_ptr(handle) else {
+        return STATUS_INVALID_HANDLE;
+    };
+    let resampler = &*ptr;
+    i32::try_from(resampler.latency_input_frames()).unwrap_or(STATUS_INVALID_CONFIG)
+}
+
+pub(crate) unsafe fn resampler_max_output_frames_handle(handle: i64, input_frames: i32) -> i32 {
+    let Some(ptr) = resampler_handle_to_ptr(handle) else {
+        return STATUS_INVALID_HANDLE;
+    };
+    if input_frames < 0 {
+        return STATUS_INVALID_SAMPLE_COUNT;
+    }
+    let resampler = &*ptr;
+    let count = resampler.expected_output_frames(input_frames as usize);
+    i32::try_from(count).unwrap_or(STATUS_INVALID_SAMPLE_COUNT)
+}
+
+pub(crate) unsafe fn resampler_drain_output_frames_handle(handle: i64) -> i32 {
+    let Some(ptr) = resampler_handle_to_ptr(handle) else {
+        return STATUS_INVALID_HANDLE;
+    };
+    let resampler = &*ptr;
+    let count = resampler.drain_output_frames();
+    i32::try_from(count).unwrap_or(STATUS_INVALID_SAMPLE_COUNT)
+}
+
+pub(crate) unsafe fn resampler_reset_handle(handle: i64) -> i32 {
+    let Some(ptr) = resampler_handle_to_ptr(handle) else {
+        return STATUS_INVALID_HANDLE;
+    };
+    let resampler = &mut *ptr;
+    resampler.reset()
+}
+
+pub(crate) unsafe fn resampler_process_handle_raw_bytes(
+    handle: i64,
+    in_ptr: *const u8,
+    in_capacity_bytes: usize,
+    input_frames: i32,
+    out_ptr: *mut u8,
+    out_capacity_bytes: usize,
+    max_output_frames: i32,
+) -> i32 {
+    let Some(ptr) = resampler_handle_to_ptr(handle) else {
+        return STATUS_INVALID_HANDLE;
+    };
+    if input_frames < 0 || max_output_frames < 0 {
+        return STATUS_INVALID_SAMPLE_COUNT;
+    }
+    if input_frames == 0 {
+        return 0;
+    }
+    let resampler = &mut *ptr;
+    let frame_bytes = resampler.channels() * 4;
+    let Some(in_bytes_needed) = (input_frames as usize).checked_mul(frame_bytes) else {
+        return STATUS_INVALID_SAMPLE_COUNT;
+    };
+    let Some(out_bytes_needed) = (max_output_frames as usize).checked_mul(frame_bytes) else {
+        return STATUS_INVALID_SAMPLE_COUNT;
+    };
+    if in_bytes_needed > in_capacity_bytes || out_bytes_needed > out_capacity_bytes {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    if in_ptr.is_null() {
+        return STATUS_NULL_BUFFER;
+    }
+    let expected = resampler.expected_output_frames(input_frames as usize);
+    if expected > max_output_frames as usize {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    if expected > 0 && out_ptr.is_null() {
+        return STATUS_NULL_BUFFER;
+    }
+
+    let in_slice = slice::from_raw_parts(in_ptr, in_bytes_needed);
+    let out_slice = if out_bytes_needed == 0 {
+        &mut []
+    } else {
+        slice::from_raw_parts_mut(out_ptr, out_bytes_needed)
+    };
+    match resampler.process_bytes_ne(
+        in_slice,
+        input_frames as usize,
+        out_slice,
+        max_output_frames as usize,
+    ) {
+        Ok(written) => i32::try_from(written).unwrap_or(STATUS_INVALID_SAMPLE_COUNT),
+        Err(code) => code,
+    }
+}
+
+pub(crate) unsafe fn resampler_drain_handle_raw_bytes(
+    handle: i64,
+    out_ptr: *mut u8,
+    out_capacity_bytes: usize,
+    max_output_frames: i32,
+) -> i32 {
+    let Some(ptr) = resampler_handle_to_ptr(handle) else {
+        return STATUS_INVALID_HANDLE;
+    };
+    if max_output_frames < 0 {
+        return STATUS_INVALID_SAMPLE_COUNT;
+    }
+    let resampler = &mut *ptr;
+    let needed = resampler.drain_output_frames();
+    if needed == 0 {
+        return match resampler.drain_bytes_ne(&mut [], 0) {
+            Ok(w) => w as i32,
+            Err(code) => code,
+        };
+    }
+    let frame_bytes = resampler.channels() * 4;
+    let Some(out_bytes_needed) = (max_output_frames as usize).checked_mul(frame_bytes) else {
+        return STATUS_INVALID_SAMPLE_COUNT;
+    };
+    if out_bytes_needed > out_capacity_bytes || needed > max_output_frames as usize {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    if out_ptr.is_null() {
+        return STATUS_NULL_BUFFER;
+    }
+    let out_slice = slice::from_raw_parts_mut(out_ptr, out_bytes_needed);
+    match resampler.drain_bytes_ne(out_slice, max_output_frames as usize) {
+        Ok(written) => i32::try_from(written).unwrap_or(STATUS_INVALID_SAMPLE_COUNT),
+        Err(code) => code,
+    }
+}
+
+pub(crate) unsafe fn destroy_resampler_handle(handle: i64) {
+    if let Some(ptr) = resampler_handle_to_ptr(handle) {
+        drop(Box::from_raw(ptr));
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeResamplerCreate<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    input_rate: jint,
+    output_rate: jint,
+    channels: jint,
+    quality: jint,
+) -> jlong {
+    catch_unwind(AssertUnwindSafe(|| {
+        create_resampler_handle(input_rate, output_rate, channels, quality)
+    }))
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeResamplerLatencyInputFrames<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        resampler_latency_handle(handle)
+    }))
+    .unwrap_or(STATUS_INTERNAL_PANIC)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeResamplerMaxOutputFrames<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    input_frames: jint,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        resampler_max_output_frames_handle(handle, input_frames)
+    }))
+    .unwrap_or(STATUS_INTERNAL_PANIC)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeResamplerDrainOutputFrames<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        resampler_drain_output_frames_handle(handle)
+    }))
+    .unwrap_or(STATUS_INTERNAL_PANIC)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeResamplerReset<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        resampler_reset_handle(handle)
+    }))
+    .unwrap_or(STATUS_INTERNAL_PANIC)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeResamplerProcess<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    input_buffer: JByteBuffer<'local>,
+    input_frames: jint,
+    output_buffer: JByteBuffer<'local>,
+    max_output_frames: jint,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| {
+        if resampler_handle_to_ptr(handle).is_none() {
+            return STATUS_INVALID_HANDLE;
+        }
+        if input_frames < 0 || max_output_frames < 0 {
+            return STATUS_INVALID_SAMPLE_COUNT;
+        }
+        if input_frames == 0 {
+            return 0;
+        }
+        if input_buffer.is_null() {
+            return STATUS_NULL_BUFFER;
+        }
+        let in_cap = match env.get_direct_buffer_capacity(&input_buffer) {
+            Ok(cap) => cap,
+            Err(_) => return STATUS_NOT_DIRECT_BUFFER,
+        };
+        let in_ptr = match env.get_direct_buffer_address(&input_buffer) {
+            Ok(addr) if !addr.is_null() => addr as *const u8,
+            _ => return STATUS_NOT_DIRECT_BUFFER,
+        };
+
+        let (out_ptr, out_cap) = if max_output_frames == 0 {
+            (std::ptr::null_mut(), 0usize)
+        } else {
+            if output_buffer.is_null() {
+                return STATUS_NULL_BUFFER;
+            }
+            let cap = match env.get_direct_buffer_capacity(&output_buffer) {
+                Ok(cap) => cap,
+                Err(_) => return STATUS_NOT_DIRECT_BUFFER,
+            };
+            let ptr = match env.get_direct_buffer_address(&output_buffer) {
+                Ok(addr) if !addr.is_null() => addr,
+                _ => return STATUS_NOT_DIRECT_BUFFER,
+            };
+            (ptr, cap)
+        };
+
+        unsafe {
+            resampler_process_handle_raw_bytes(
+                handle,
+                in_ptr,
+                in_cap,
+                input_frames,
+                out_ptr,
+                out_cap,
+                max_output_frames,
+            )
+        }
+    }))
+    .unwrap_or(STATUS_INTERNAL_PANIC)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeResamplerDrain<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    output_buffer: JByteBuffer<'local>,
+    max_output_frames: jint,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| {
+        if resampler_handle_to_ptr(handle).is_none() {
+            return STATUS_INVALID_HANDLE;
+        }
+        if max_output_frames < 0 {
+            return STATUS_INVALID_SAMPLE_COUNT;
+        }
+        let (out_ptr, out_cap) = if max_output_frames == 0 {
+            (std::ptr::null_mut(), 0usize)
+        } else {
+            if output_buffer.is_null() {
+                return STATUS_NULL_BUFFER;
+            }
+            let cap = match env.get_direct_buffer_capacity(&output_buffer) {
+                Ok(cap) => cap,
+                Err(_) => return STATUS_NOT_DIRECT_BUFFER,
+            };
+            let ptr = match env.get_direct_buffer_address(&output_buffer) {
+                Ok(addr) if !addr.is_null() => addr,
+                _ => return STATUS_NOT_DIRECT_BUFFER,
+            };
+            (ptr, cap)
+        };
+
+        unsafe {
+            resampler_drain_handle_raw_bytes(handle, out_ptr, out_cap, max_output_frames)
+        }
+    }))
+    .unwrap_or(STATUS_INTERNAL_PANIC)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeResamplerDestroy<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+        destroy_resampler_handle(handle);
+    }));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -629,6 +984,109 @@ mod tests {
             assert_eq!(cleared_peak, 0.0);
 
             destroy_handle(handle);
+        }
+    }
+
+    #[test]
+    fn resampler_handle_lifecycle_validation_and_raw_bytes_passthrough() {
+        assert_eq!(create_resampler_handle(0, 48_000, 2, 1), 0);
+        assert_eq!(create_resampler_handle(48_000, 500_000, 2, 1), 0);
+        assert_eq!(create_resampler_handle(48_000, 96_000, 0, 1), 0);
+        assert_eq!(create_resampler_handle(48_000, 96_000, 2, 99), 0);
+
+        unsafe {
+            destroy_resampler_handle(0);
+            assert_eq!(resampler_latency_handle(0), STATUS_INVALID_HANDLE);
+            assert_eq!(
+                resampler_max_output_frames_handle(0, 10),
+                STATUS_INVALID_HANDLE
+            );
+            assert_eq!(
+                resampler_drain_output_frames_handle(0),
+                STATUS_INVALID_HANDLE
+            );
+            assert_eq!(resampler_reset_handle(0), STATUS_INVALID_HANDLE);
+
+            // Active 44.1 -> 48 kHz stereo handle.
+            let handle = create_resampler_handle(44_100, 48_000, 2, 1);
+            assert_ne!(handle, 0);
+            assert_eq!(resampler_latency_handle(handle), 32);
+
+            let in_frames = 147usize;
+            let mut in_bytes = vec![0u8; in_frames * 2 * 4];
+            for f in 0..in_frames {
+                let l = 0.5_f32.to_ne_bytes();
+                let r = (-0.5_f32).to_ne_bytes();
+                in_bytes[f * 8..f * 8 + 4].copy_from_slice(&l);
+                in_bytes[f * 8 + 4..f * 8 + 8].copy_from_slice(&r);
+            }
+
+            let expected_out = resampler_max_output_frames_handle(handle, in_frames as i32);
+            assert!(expected_out > 0);
+            // Too small output buffer rejected atomically without mutating state.
+            let mut tiny = [0u8; 8];
+            assert_eq!(
+                resampler_process_handle_raw_bytes(
+                    handle,
+                    in_bytes.as_ptr(),
+                    in_bytes.len(),
+                    in_frames as i32,
+                    tiny.as_mut_ptr(),
+                    tiny.len(),
+                    1,
+                ),
+                STATUS_BUFFER_TOO_SMALL
+            );
+
+            // Process + drain produces exact 160 output frames for 147 input frames.
+            let mut out_bytes = vec![0u8; 256 * 8];
+            let w = resampler_process_handle_raw_bytes(
+                handle,
+                in_bytes.as_ptr(),
+                in_bytes.len(),
+                in_frames as i32,
+                out_bytes.as_mut_ptr(),
+                out_bytes.len(),
+                256,
+            );
+            assert_eq!(w, expected_out);
+            let drain_exp = resampler_drain_output_frames_handle(handle);
+            let d = resampler_drain_handle_raw_bytes(
+                handle,
+                out_bytes.as_mut_ptr(),
+                out_bytes.len(),
+                256,
+            );
+            assert_eq!(d, drain_exp);
+            assert_eq!(w + d, 160);
+
+            assert_eq!(resampler_reset_handle(handle), STATUS_OK);
+            destroy_resampler_handle(handle);
+
+            // Same-rate raw-byte passthrough preserves custom NaN payload and -0.0 bit-exact.
+            let same = create_resampler_handle(48_000, 48_000, 2, 2);
+            assert_ne!(same, 0);
+            assert_eq!(resampler_latency_handle(same), 0);
+            let nan_bits = 0x7FC1_3579_u32;
+            let neg_zero_bits = (-0.0_f32).to_bits();
+            let mut raw_in = [0u8; 8];
+            raw_in[0..4].copy_from_slice(&nan_bits.to_ne_bytes());
+            raw_in[4..8].copy_from_slice(&neg_zero_bits.to_ne_bytes());
+            let mut raw_out = [0u8; 8];
+            assert_eq!(
+                resampler_process_handle_raw_bytes(
+                    same,
+                    raw_in.as_ptr(),
+                    raw_in.len(),
+                    1,
+                    raw_out.as_mut_ptr(),
+                    raw_out.len(),
+                    1,
+                ),
+                1
+            );
+            assert_eq!(raw_in, raw_out);
+            destroy_resampler_handle(same);
         }
     }
 }

@@ -16,12 +16,13 @@ private val OutputMuted = Color(0xFF93A8BC)
 
 private val sampleRates = listOf("Otomatis", "44.1 kHz", "48 kHz", "88.2 kHz", "96 kHz", "176.4 kHz", "192 kHz", "352.8 kHz", "384 kHz")
 private val sampleFormats = listOf("Otomatis", "16 bit", "24 bit", "32 bit", "Float32")
-private val resamplerRates = listOf(44100, 48000, 88200, 96000, 176400, 192000)
+private val resamplerRates = ResamplerSettings.SUPPORTED_MANUAL_RATES
 
 @Composable
 fun AudioOutputSettingsDialog(onDismiss: () -> Unit) {
     val context = androidx.compose.ui.platform.LocalContext.current
-    val prefs = remember { context.getSharedPreferences("shyntax_output", android.content.Context.MODE_PRIVATE) }
+    val prefs = remember { context.getSharedPreferences(ResamplerSettingsStore.OUTPUT_PREFS, android.content.Context.MODE_PRIVATE) }
+    val initialResampler = remember { ResamplerSettingsStore.load(context) }
     var sampleRate by remember { mutableStateOf(prefs.getString("sample_rate", "Otomatis") ?: "Otomatis") }
     var sampleFormat by remember { mutableStateOf(prefs.getString("sample_format", "Otomatis") ?: "Otomatis") }
     var buffer by remember { mutableFloatStateOf(prefs.getInt("buffer", 500).toFloat()) }
@@ -31,11 +32,16 @@ fun AudioOutputSettingsDialog(onDismiss: () -> Unit) {
     var headroom by remember { mutableStateOf(prefs.getBoolean("headroom", false)) }
     var noEq by remember { mutableStateOf(prefs.getBoolean("no_eq", false)) }
     var gapless by remember { mutableStateOf(prefs.getBoolean("gapless", false)) }
-    var resamplerMode by remember { mutableStateOf(prefs.getString("resampler_mode", "Otomatis") ?: "Otomatis") }
-    var resamplerRate by remember { mutableIntStateOf(prefs.getInt("resampler_rate", 48000)) }
-    var resamplerQuality by remember { mutableStateOf(prefs.getString("resampler_quality", "Seimbang") ?: "Seimbang") }
+    var resamplerMode by remember { mutableStateOf(initialResampler.mode.storageKey) }
+    var resamplerRate by remember { mutableIntStateOf(initialResampler.targetRate) }
+    var resamplerQuality by remember { mutableStateOf(initialResampler.quality.storageKey) }
 
     fun save() {
+        val currentResampler = ResamplerSettings(
+            mode = ResamplerMode.fromStorageKey(resamplerMode),
+            targetRate = resamplerRate,
+            quality = RustResamplerQuality.fromStorageKey(resamplerQuality)
+        ).normalized()
         prefs.edit()
             .putString("sample_rate", sampleRate)
             .putString("sample_format", sampleFormat)
@@ -46,10 +52,11 @@ fun AudioOutputSettingsDialog(onDismiss: () -> Unit) {
             .putBoolean("headroom", headroom)
             .putBoolean("no_eq", noEq)
             .putBoolean("gapless", gapless)
-            .putString("resampler_mode", resamplerMode)
-            .putInt("resampler_rate", resamplerRate)
-            .putString("resampler_quality", resamplerQuality)
+            .putString(ResamplerSettingsStore.KEY_RESAMPLER_MODE, currentResampler.mode.storageKey)
+            .putInt(ResamplerSettingsStore.KEY_RESAMPLER_RATE, currentResampler.targetRate)
+            .putString(ResamplerSettingsStore.KEY_RESAMPLER_QUALITY, currentResampler.quality.storageKey)
             .apply()
+        AudioEffectsBridge.dispatchResamplerSettings(currentResampler)
     }
 
     AlertDialog(
@@ -73,7 +80,7 @@ fun AudioOutputSettingsDialog(onDismiss: () -> Unit) {
 
                 HorizontalDivider()
                 OutputSectionHeader("Resampler PCM")
-                Text("Mode Otomatis mempertahankan laju sampel sumber. Mode Manual mengubah laju sampel PCM 16-bit sebelum dikirim ke AudioTrack.", style = MaterialTheme.typography.bodySmall)
+                Text("Mode Nonaktif (default) dan Otomatis mempertahankan laju sampel sumber tanpa resampling. Mode Manual mengubah laju sampel sebelum EQ/DSP dan AudioTrack.", style = MaterialTheme.typography.bodySmall)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf("Nonaktif", "Otomatis", "Manual").forEach { option ->
                         FilterChip(selected = resamplerMode == option, onClick = { resamplerMode = option; save() }, label = { Text(option) })
@@ -99,7 +106,7 @@ fun AudioOutputSettingsDialog(onDismiss: () -> Unit) {
                         }
                     }
                 }
-                Text("Resampler hanya memproses PCM 16-bit. Format PCM lain dan audio encoded/passthrough dilewatkan tanpa perubahan. Pengaturan diterapkan saat layanan pemutar dibuat ulang; tutup paksa aplikasi lalu buka kembali setelah mengubah mode.", style = MaterialTheme.typography.bodySmall)
+                Text("Pada mode Native (Rust), resampler polyphase windowed-sinc stateful memproses PCM 16-bit dan Float32 (jalur 24/32-bit); bila library native tidak tersedia, PCM 16-bit jatuh aman ke resampler Kotlin dan Float32 dilewatkan utuh di laju sumber. Pada mode Legacy, resampler Kotlin lama khusus PCM 16-bit tetap dipakai. Format PCM 24/32-bit packed, 8-bit, serta audio encoded/passthrough dilewatkan utuh. Perubahan berlaku otomatis pada track atau konfigurasi audio berikutnya tanpa tutup paksa aplikasi (cek status aktif/menunggu di Advanced Audio Analyzer).", style = MaterialTheme.typography.bodySmall)
 
                 HorizontalDivider()
                 OutputSectionHeader("Nilai Sampel")
@@ -149,7 +156,7 @@ fun AudioOutputSettingsDialog(onDismiss: () -> Unit) {
 
                 HorizontalDivider()
                 OutputSectionHeader("Catatan kompatibilitas")
-                Text("Driver aktif adalah Android AudioTrack. Resampler manual bekerja pada PCM 16-bit melalui AudioProcessor Media3. Pemilihan format sampel, ukuran buffer, DVC, dan gapless di bagian lain masih berupa preferensi dan belum mengubah jalur output. Hi-Res aktual tetap bergantung pada format sumber, Android, perangkat, dan DAC.", style = MaterialTheme.typography.bodySmall)
+                Text("Driver aktif adalah Android AudioTrack. Resampler manual berjalan melalui AudioProcessor Media3 (PCM 16-bit & Float32 pada mode Native Rust; PCM 16-bit pada mode Legacy Kotlin). Pemilihan format sampel, ukuran buffer, DVC, dan gapless di bagian lain masih berupa preferensi dan belum mengubah jalur output. Hi-Res aktual tetap bergantung pada format sumber, Android, perangkat, dan DAC.", style = MaterialTheme.typography.bodySmall)
             }
         },
         confirmButton = {

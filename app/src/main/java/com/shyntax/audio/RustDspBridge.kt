@@ -39,6 +39,30 @@ enum class RustFilterType(val code: Int) {
 }
 
 /**
+ * Resampler quality tier wire codes — must stay in sync with `ResamplerQuality`
+ * in `rust-dsp/src/resampler.rs` and the UI labels in `AudioOutputSettingsDialog.kt`.
+ */
+enum class RustResamplerQuality(
+    val code: Int,
+    val storageKey: String,
+    val label: String
+) {
+    FAST(0, "Cepat", "Cepat"),
+    BALANCED(1, "Seimbang", "Seimbang"),
+    HIGH(2, "Tinggi", "Tinggi");
+
+    companion object {
+        val DEFAULT: RustResamplerQuality = BALANCED
+
+        fun fromStorageKey(raw: String?): RustResamplerQuality {
+            if (raw.isNullOrBlank()) return DEFAULT
+            return entries.firstOrNull { it.storageKey.equals(raw.trim(), ignoreCase = true) }
+                ?: DEFAULT
+        }
+    }
+}
+
+/**
  * Configuration of a single parametric EQ band in [RustDspParams].
  */
 data class RustParametricBand(
@@ -305,6 +329,32 @@ internal interface RustDspBackend {
     fun resetMeter(handle: Long): Int
     fun resetState(handle: Long): Int
     fun process(handle: Long, buffer: ByteBuffer, sampleCount: Int): Int
+    fun destroy(handle: Long)
+}
+
+/**
+ * Internal abstraction over the resampler JNI entry points so [RustResamplerEngine]
+ * and [ShyntaxResamplerProcessor] fallback/lifecycle contracts can be tested
+ * deterministically on a pure JVM without `.so` binaries.
+ */
+internal interface RustResamplerBackend {
+    fun create(inputRate: Int, outputRate: Int, channels: Int, qualityCode: Int): Long
+    fun latencyInputFrames(handle: Long): Int
+    fun maxOutputFrames(handle: Long, inputFrames: Int): Int
+    fun drainOutputFrames(handle: Long): Int
+    fun reset(handle: Long): Int
+    fun process(
+        handle: Long,
+        inputBuffer: ByteBuffer,
+        inputFrames: Int,
+        outputBuffer: ByteBuffer,
+        maxOutputFrames: Int
+    ): Int
+    fun drain(
+        handle: Long,
+        outputBuffer: ByteBuffer,
+        maxOutputFrames: Int
+    ): Int
     fun destroy(handle: Long)
 }
 
@@ -579,6 +629,212 @@ class RustDspEngine internal constructor(
 }
 
 /**
+ * Safe, lock-free Kotlin wrapper around a native stateful Rust polyphase resampler handle.
+ *
+ * Uses the same atomic handle-pinning contract as [RustDspEngine]:
+ * - Zero locks on the Media3 audio thread.
+ * - Zero heap allocations in [process], [drain], [reset], [maxOutputFrames], or [drainOutputFrames].
+ * - Idempotent thread-safe [close] that defers `nativeResamplerDestroy` until any
+ *   in-flight native call completes.
+ */
+class RustResamplerEngine internal constructor(
+    handle: Long,
+    val inputRate: Int,
+    val outputRate: Int,
+    val channels: Int,
+    val quality: RustResamplerQuality,
+    private val backend: RustResamplerBackend
+) : AutoCloseable {
+
+    private val nativeHandle = AtomicLong(handle)
+    private val callState = AtomicInteger(if (handle == 0L) CLOSED_BIT else 0)
+
+    val isClosed: Boolean
+        get() = (callState.get() and CLOSED_BIT) != 0 || nativeHandle.get() == 0L
+
+    /** Algorithmic lookahead latency in input frames (`>= 0`), or negative status code. */
+    fun latencyInputFrames(): Int {
+        return withPinnedHandle(RustDspBridge.STATUS_INVALID_HANDLE) { handle ->
+            try {
+                backend.latencyInputFrames(handle)
+            } catch (_: LinkageError) {
+                RustDspBridge.STATUS_NATIVE_UNAVAILABLE
+            }
+        }
+    }
+
+    /** Exact number of output frames [process] will write for [inputFrames], or `< 0` on error. */
+    fun maxOutputFrames(inputFrames: Int): Int {
+        if (isClosed) return RustDspBridge.STATUS_INVALID_HANDLE
+        if (inputFrames < 0) return RustDspBridge.STATUS_INVALID_SAMPLE_COUNT
+        if (inputFrames == 0) return 0
+        return withPinnedHandle(RustDspBridge.STATUS_INVALID_HANDLE) { handle ->
+            try {
+                backend.maxOutputFrames(handle, inputFrames)
+            } catch (_: LinkageError) {
+                RustDspBridge.STATUS_NATIVE_UNAVAILABLE
+            }
+        }
+    }
+
+    /** Exact number of remaining output frames [drain] will write at EOS, or `< 0` on error. */
+    fun drainOutputFrames(): Int {
+        return withPinnedHandle(RustDspBridge.STATUS_INVALID_HANDLE) { handle ->
+            try {
+                backend.drainOutputFrames(handle)
+            } catch (_: LinkageError) {
+                RustDspBridge.STATUS_NATIVE_UNAVAILABLE
+            }
+        }
+    }
+
+    /** Clears FIR history and resets rational phase accumulator cleanly for flush/seek. */
+    fun reset(): Int {
+        return withPinnedHandle(RustDspBridge.STATUS_INVALID_HANDLE) { handle ->
+            try {
+                backend.reset(handle)
+            } catch (_: LinkageError) {
+                RustDspBridge.STATUS_NATIVE_UNAVAILABLE
+            }
+        }
+    }
+
+    /**
+     * Resamples [inputFrames] interleaved native-order Float32 frames from offset 0 of
+     * [inputBuffer] into offset 0 of [outputBuffer].
+     *
+     * Returns `>= 0` (number of output frames written) or `< 0` (status error code).
+     */
+    fun process(
+        inputBuffer: ByteBuffer?,
+        inputFrames: Int,
+        outputBuffer: ByteBuffer?,
+        maxOutputFrames: Int
+    ): Int {
+        if (isClosed) return RustDspBridge.STATUS_INVALID_HANDLE
+        if (inputFrames < 0 || maxOutputFrames < 0) return RustDspBridge.STATUS_INVALID_SAMPLE_COUNT
+        if (inputFrames == 0) return 0
+        if (inputBuffer == null) return RustDspBridge.STATUS_NULL_BUFFER
+        if (!inputBuffer.isDirect) return RustDspBridge.STATUS_NOT_DIRECT_BUFFER
+
+        val frameBytes = channels.toLong() * RustDspBridge.FLOAT_BYTE_SIZE
+        val requiredInBytes = inputFrames.toLong() * frameBytes
+        if (requiredInBytes > inputBuffer.capacity().toLong()) {
+            return RustDspBridge.STATUS_BUFFER_TOO_SMALL
+        }
+        val effectiveOutBuf = if (maxOutputFrames == 0) {
+            outputBuffer ?: EMPTY_DIRECT_BUFFER
+        } else {
+            if (outputBuffer == null) return RustDspBridge.STATUS_NULL_BUFFER
+            if (!outputBuffer.isDirect) return RustDspBridge.STATUS_NOT_DIRECT_BUFFER
+            val requiredOutBytes = maxOutputFrames.toLong() * frameBytes
+            if (requiredOutBytes > outputBuffer.capacity().toLong()) {
+                return RustDspBridge.STATUS_BUFFER_TOO_SMALL
+            }
+            outputBuffer
+        }
+
+        return withPinnedHandle(RustDspBridge.STATUS_INVALID_HANDLE) { handle ->
+            try {
+                backend.process(handle, inputBuffer, inputFrames, effectiveOutBuf, maxOutputFrames)
+            } catch (_: LinkageError) {
+                RustDspBridge.STATUS_NATIVE_UNAVAILABLE
+            }
+        }
+    }
+
+    /**
+     * Flushes the EOS lookahead tail into offset 0 of [outputBuffer].
+     * Returns `>= 0` (output frames written) or `< 0` (status error code).
+     */
+    fun drain(outputBuffer: ByteBuffer?, maxOutputFrames: Int): Int {
+        if (isClosed) return RustDspBridge.STATUS_INVALID_HANDLE
+        if (maxOutputFrames < 0) return RustDspBridge.STATUS_INVALID_SAMPLE_COUNT
+        val frameBytes = channels.toLong() * RustDspBridge.FLOAT_BYTE_SIZE
+        val effectiveOutBuf = if (maxOutputFrames == 0) {
+            outputBuffer ?: EMPTY_DIRECT_BUFFER
+        } else {
+            if (outputBuffer == null) return RustDspBridge.STATUS_NULL_BUFFER
+            if (!outputBuffer.isDirect) return RustDspBridge.STATUS_NOT_DIRECT_BUFFER
+            val requiredOutBytes = maxOutputFrames.toLong() * frameBytes
+            if (requiredOutBytes > outputBuffer.capacity().toLong()) {
+                return RustDspBridge.STATUS_BUFFER_TOO_SMALL
+            }
+            outputBuffer
+        }
+
+        return withPinnedHandle(RustDspBridge.STATUS_INVALID_HANDLE) { handle ->
+            try {
+                backend.drain(handle, effectiveOutBuf, maxOutputFrames)
+            } catch (_: LinkageError) {
+                RustDspBridge.STATUS_NATIVE_UNAVAILABLE
+            }
+        }
+    }
+
+    override fun close() {
+        while (true) {
+            val state = callState.get()
+            if ((state and CLOSED_BIT) != 0) {
+                if (state == CLOSED_BIT) {
+                    destroyHandleOnce()
+                }
+                return
+            }
+            val next = state or CLOSED_BIT
+            if (callState.compareAndSet(state, next)) {
+                if (next == CLOSED_BIT) {
+                    destroyHandleOnce()
+                }
+                return
+            }
+        }
+    }
+
+    private inline fun <T> withPinnedHandle(closedResult: T, block: (Long) -> T): T {
+        while (true) {
+            val state = callState.get()
+            if ((state and CLOSED_BIT) != 0) {
+                return closedResult
+            }
+            val next = state + 1
+            if ((next and CLOSED_BIT) != 0) {
+                return closedResult
+            }
+            if (callState.compareAndSet(state, next)) {
+                break
+            }
+        }
+        try {
+            val handle = nativeHandle.get()
+            if (handle == 0L) return closedResult
+            return block(handle)
+        } finally {
+            val after = callState.decrementAndGet()
+            if (after == CLOSED_BIT) {
+                destroyHandleOnce()
+            }
+        }
+    }
+
+    private fun destroyHandleOnce() {
+        val handle = nativeHandle.getAndSet(0L)
+        if (handle != 0L) {
+            try {
+                backend.destroy(handle)
+            } catch (_: LinkageError) {
+                // Defensively avoid throwing during close if native linkage is missing.
+            }
+        }
+    }
+
+    private companion object {
+        const val CLOSED_BIT = Int.MIN_VALUE
+        val EMPTY_DIRECT_BUFFER: ByteBuffer = ByteBuffer.allocateDirect(0)
+    }
+}
+
+/**
  * JNI bridge for the Shyntax Audio 2.0 Rust DSP engine (`libshyntax_rust_dsp.so`).
  *
  * Wired into active Media3 playback via [RustDspAudioProcessor] and [DspEngineCoordinator]
@@ -677,6 +933,44 @@ object RustDspBridge {
             nativeDestroy(handle)
     }
 
+    private val resamplerJniBackend: RustResamplerBackend = object : RustResamplerBackend {
+        override fun create(
+            inputRate: Int,
+            outputRate: Int,
+            channels: Int,
+            qualityCode: Int
+        ): Long = nativeResamplerCreate(inputRate, outputRate, channels, qualityCode)
+
+        override fun latencyInputFrames(handle: Long): Int =
+            nativeResamplerLatencyInputFrames(handle)
+
+        override fun maxOutputFrames(handle: Long, inputFrames: Int): Int =
+            nativeResamplerMaxOutputFrames(handle, inputFrames)
+
+        override fun drainOutputFrames(handle: Long): Int =
+            nativeResamplerDrainOutputFrames(handle)
+
+        override fun reset(handle: Long): Int =
+            nativeResamplerReset(handle)
+
+        override fun process(
+            handle: Long,
+            inputBuffer: ByteBuffer,
+            inputFrames: Int,
+            outputBuffer: ByteBuffer,
+            maxOutputFrames: Int
+        ): Int = nativeResamplerProcess(handle, inputBuffer, inputFrames, outputBuffer, maxOutputFrames)
+
+        override fun drain(
+            handle: Long,
+            outputBuffer: ByteBuffer,
+            maxOutputFrames: Int
+        ): Int = nativeResamplerDrain(handle, outputBuffer, maxOutputFrames)
+
+        override fun destroy(handle: Long) =
+            nativeResamplerDestroy(handle)
+    }
+
     /**
      * Lazily loads `libshyntax_rust_dsp.so` once and returns its honest availability status.
      * Never throws; repeated calls return the cached result.
@@ -726,6 +1020,56 @@ object RustDspBridge {
         )
     }
 
+    /**
+     * Creates a native [RustResamplerEngine], or returns `null` if the native library
+     * is unavailable or parameters are out of range. Never throws.
+     */
+    fun createResampler(
+        inputRate: Int,
+        outputRate: Int,
+        channels: Int,
+        quality: RustResamplerQuality
+    ): RustResamplerEngine? {
+        return createResamplerWith(loader, resamplerJniBackend, inputRate, outputRate, channels, quality)
+    }
+
+    internal fun createResamplerWith(
+        nativeLoader: NativeLibraryLoader,
+        backend: RustResamplerBackend,
+        inputRate: Int,
+        outputRate: Int,
+        channels: Int,
+        quality: RustResamplerQuality
+    ): RustResamplerEngine? {
+        if (!nativeLoader.isAvailable()) {
+            return null
+        }
+        if (inputRate !in MIN_SAMPLE_RATE..MAX_SAMPLE_RATE ||
+            outputRate !in MIN_SAMPLE_RATE..MAX_SAMPLE_RATE ||
+            channels !in MIN_CHANNELS..MAX_CHANNELS
+        ) {
+            return null
+        }
+        val handle = try {
+            backend.create(inputRate, outputRate, channels, quality.code)
+        } catch (_: LinkageError) {
+            0L
+        } catch (_: RuntimeException) {
+            0L
+        }
+        if (handle == 0L) {
+            return null
+        }
+        return RustResamplerEngine(
+            handle = handle,
+            inputRate = inputRate,
+            outputRate = outputRate,
+            channels = channels,
+            quality = quality,
+            backend = backend
+        )
+    }
+
     private external fun nativeCreate(sampleRate: Int, channels: Int): Long
     private external fun nativeSetEnabled(handle: Long, enabled: Boolean): Int
     private external fun nativeSetGain(handle: Long, gain: Float): Int
@@ -735,4 +1079,28 @@ object RustDspBridge {
     private external fun nativeResetState(handle: Long): Int
     private external fun nativeProcess(handle: Long, buffer: ByteBuffer, sampleCount: Int): Int
     private external fun nativeDestroy(handle: Long)
+
+    private external fun nativeResamplerCreate(
+        inputRate: Int,
+        outputRate: Int,
+        channels: Int,
+        quality: Int
+    ): Long
+    private external fun nativeResamplerLatencyInputFrames(handle: Long): Int
+    private external fun nativeResamplerMaxOutputFrames(handle: Long, inputFrames: Int): Int
+    private external fun nativeResamplerDrainOutputFrames(handle: Long): Int
+    private external fun nativeResamplerReset(handle: Long): Int
+    private external fun nativeResamplerProcess(
+        handle: Long,
+        inputBuffer: ByteBuffer,
+        inputFrames: Int,
+        outputBuffer: ByteBuffer,
+        maxOutputFrames: Int
+    ): Int
+    private external fun nativeResamplerDrain(
+        handle: Long,
+        outputBuffer: ByteBuffer,
+        maxOutputFrames: Int
+    ): Int
+    private external fun nativeResamplerDestroy(handle: Long)
 }

@@ -247,7 +247,10 @@ class MainActivity : ComponentActivity() {
         restoreLibrary()
         restorePlayHistory()
         limiterEnabled = AudioEffectSettingsStore.loadLimiterEnabled(this)
-        DspRuntimeState.syncInitialModeIfIdle(AudioEffectSettingsStore.loadDspMode(this))
+        DspRuntimeState.syncInitialModeIfIdle(
+            AudioEffectSettingsStore.loadDspMode(this),
+            ResamplerSettingsStore.load(this)
+        )
         loadAudioEffectSettings()
         val outputManager = getSystemService(AUDIO_SERVICE) as AudioManager
         outputDeviceCallback = object : AudioDeviceCallback() {

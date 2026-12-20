@@ -111,6 +111,32 @@ fun HiResAudioDialog(
                     )
                 }
                 HorizontalDivider()
+                val resamplerStatus = dspStatus.resampler
+                Text("STATUS RESAMPLER", color = Color(0xFF62D9FF), style = MaterialTheme.typography.labelMedium)
+                InfoRow("Resampler aktif", resamplerStatus.activeEngine.label)
+                InfoRow("Rate masuk -> keluar", resamplerStatus.rateTransitionLabel)
+                InfoRow("Kualitas aktif", resamplerStatus.qualityLabel)
+                InfoRow("Pengaturan resampler", resamplerStatus.requestedSettings.summaryLabel())
+                if (resamplerStatus.activeEngine == ActiveResamplerEngine.RUST &&
+                    resamplerStatus.activeLatencyInputFrames > 0
+                ) {
+                    InfoRow("Latensi filter", "${resamplerStatus.activeLatencyInputFrames} frame input")
+                }
+                if (resamplerStatus.pendingReconfigure) {
+                    InfoRow("Menunggu konfigurasi ulang", "Ya (track berikutnya)")
+                    Text(
+                        resamplerStatus.pendingReason
+                            ?: "Perubahan pengaturan resampler berlaku pada track atau konfigurasi audio berikutnya.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFFFFC168)
+                    )
+                }
+                Text(
+                    resamplerStatus.statusReason,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (resamplerStatus.fallbackActive) Color(0xFFFFC168) else Color.LightGray
+                )
+                HorizontalDivider()
                 Text("INFORMASI FILE", color = Color(0xFF62D9FF), style = MaterialTheme.typography.labelMedium)
                 InfoRow("Codec / MIME", fileInfo.mimeType)
                 InfoRow("Profil sumber", when (fileInfo.mimeType.lowercase()) {

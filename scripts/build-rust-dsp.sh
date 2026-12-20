@@ -104,6 +104,14 @@ REQUIRED_JNI_SYMBOLS=(
   "Java_com_shyntax_audio_RustDspBridge_nativeResetState"
   "Java_com_shyntax_audio_RustDspBridge_nativeProcess"
   "Java_com_shyntax_audio_RustDspBridge_nativeDestroy"
+  "Java_com_shyntax_audio_RustDspBridge_nativeResamplerCreate"
+  "Java_com_shyntax_audio_RustDspBridge_nativeResamplerLatencyInputFrames"
+  "Java_com_shyntax_audio_RustDspBridge_nativeResamplerMaxOutputFrames"
+  "Java_com_shyntax_audio_RustDspBridge_nativeResamplerDrainOutputFrames"
+  "Java_com_shyntax_audio_RustDspBridge_nativeResamplerReset"
+  "Java_com_shyntax_audio_RustDspBridge_nativeResamplerProcess"
+  "Java_com_shyntax_audio_RustDspBridge_nativeResamplerDrain"
+  "Java_com_shyntax_audio_RustDspBridge_nativeResamplerDestroy"
 )
 
 echo "==> Exported JNI symbols in ${LIB_FILENAME}"

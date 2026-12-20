@@ -1,5 +1,6 @@
 package com.shyntax.audio
 
+import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import androidx.compose.runtime.getValue
@@ -34,6 +35,243 @@ enum class DspProcessingMode(
             return entries.firstOrNull { it.storageKey.equals(raw.trim(), ignoreCase = true) }
                 ?: DEFAULT
         }
+    }
+}
+
+/**
+ * User-selected resampler mode stored in `shyntax_output/resampler_mode`.
+ *
+ * Single source of truth resolving AUD-10: both [AudioOutputSettingsDialog] and
+ * [ShyntaxResamplerProcessor] read [DEFAULT] (`"Nonaktif"`) so fresh installs
+ * show an unambiguous off/bypass state instead of conflicting `"Otomatis"` vs `"Nonaktif"`.
+ * `"Otomatis"` remains a valid selectable option that also keeps the source rate (bypass)
+ * until automatic DAC-rate matching is added in a later stage.
+ */
+enum class ResamplerMode(
+    val storageKey: String,
+    val label: String
+) {
+    OFF("Nonaktif", "Nonaktif"),
+    AUTO("Otomatis", "Otomatis"),
+    MANUAL("Manual", "Manual");
+
+    companion object {
+        val DEFAULT: ResamplerMode = OFF
+
+        fun fromStorageKey(raw: String?): ResamplerMode {
+            if (raw.isNullOrBlank()) return DEFAULT
+            return entries.firstOrNull { it.storageKey.equals(raw.trim(), ignoreCase = true) }
+                ?: DEFAULT
+        }
+    }
+}
+
+/**
+ * Immutable resampler configuration shared by UI, [DspEngineCoordinator], and
+ * [ShyntaxResamplerProcessor].
+ */
+data class ResamplerSettings(
+    val mode: ResamplerMode = ResamplerMode.DEFAULT,
+    val targetRate: Int = DEFAULT_TARGET_RATE,
+    val quality: RustResamplerQuality = RustResamplerQuality.DEFAULT
+) {
+    fun normalized(): ResamplerSettings {
+        val safeRate = if (targetRate in RustDspBridge.MIN_SAMPLE_RATE..RustDspBridge.MAX_SAMPLE_RATE) {
+            targetRate
+        } else {
+            DEFAULT_TARGET_RATE
+        }
+        return copy(targetRate = safeRate)
+    }
+
+    fun summaryLabel(): String = when (mode) {
+        ResamplerMode.OFF -> "Nonaktif"
+        ResamplerMode.AUTO -> "Otomatis (ikuti sumber)"
+        ResamplerMode.MANUAL -> "Manual • $targetRate Hz • ${quality.label}"
+    }
+
+    companion object {
+        const val DEFAULT_TARGET_RATE: Int = 48_000
+        val SUPPORTED_MANUAL_RATES: List<Int> = listOf(44_100, 48_000, 88_200, 96_000, 176_400, 192_000)
+        val DEFAULT: ResamplerSettings = ResamplerSettings()
+    }
+}
+
+/**
+ * Single source of truth for reading/writing resampler preferences in `shyntax_output`.
+ * Resolves AUD-10 by eliminating duplicate hardcoded defaults between UI and processor.
+ */
+object ResamplerSettingsStore {
+    const val OUTPUT_PREFS = "shyntax_output"
+    const val KEY_RESAMPLER_MODE = "resampler_mode"
+    const val KEY_RESAMPLER_RATE = "resampler_rate"
+    const val KEY_RESAMPLER_QUALITY = "resampler_quality"
+
+    fun load(context: Context): ResamplerSettings {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(OUTPUT_PREFS, Context.MODE_PRIVATE)
+        val mode = ResamplerMode.fromStorageKey(
+            prefs.getString(KEY_RESAMPLER_MODE, ResamplerMode.DEFAULT.storageKey)
+        )
+        val rate = prefs.getInt(KEY_RESAMPLER_RATE, ResamplerSettings.DEFAULT_TARGET_RATE)
+        val quality = RustResamplerQuality.fromStorageKey(
+            prefs.getString(KEY_RESAMPLER_QUALITY, RustResamplerQuality.DEFAULT.storageKey)
+        )
+        return ResamplerSettings(mode = mode, targetRate = rate, quality = quality).normalized()
+    }
+
+    fun save(context: Context, settings: ResamplerSettings) {
+        val safe = settings.normalized()
+        (context.applicationContext ?: context)
+            .getSharedPreferences(OUTPUT_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_RESAMPLER_MODE, safe.mode.storageKey)
+            .putInt(KEY_RESAMPLER_RATE, safe.targetRate)
+            .putString(KEY_RESAMPLER_QUALITY, safe.quality.storageKey)
+            .apply()
+    }
+}
+
+/**
+ * Actual resampler implementation currently handling the configured Media3 audio stream.
+ */
+enum class ActiveResamplerEngine(val label: String) {
+    NONE("Tidak ada (bypass)"),
+    RUST("Rust (Polyphase Sinc)"),
+    KOTLIN_LEGACY("Kotlin (Legacy PCM16)"),
+    KOTLIN_FALLBACK("Kotlin (Fallback PCM16)"),
+    KOTLIN_EMERGENCY("Kotlin (Darurat)")
+}
+
+/**
+ * Honest runtime status of the front-of-chain resampler, including whether newly
+ * chosen mode/rate/quality settings are waiting for the next Media3 reconfigure.
+ */
+data class ResamplerRuntimeStatus(
+    val configured: Boolean = false,
+    val activeEngine: ActiveResamplerEngine = ActiveResamplerEngine.NONE,
+    val inputSampleRate: Int = 0,
+    val outputSampleRate: Int = 0,
+    val activeQuality: RustResamplerQuality? = null,
+    val activePcmEncoding: Int = DspRuntimeStatus.ENCODING_NONE,
+    val activeLatencyInputFrames: Int = 0,
+    val configuredDspMode: DspProcessingMode = DspProcessingMode.DEFAULT,
+    val configuredSettings: ResamplerSettings = ResamplerSettings.DEFAULT,
+    val requestedSettings: ResamplerSettings = ResamplerSettings.DEFAULT,
+    val fallbackActive: Boolean = false,
+    val pendingReconfigure: Boolean = false,
+    val pendingReason: String? = null,
+    val statusReason: String = "Resampler nonaktif (laju sampel sumber dipertahankan)"
+) {
+    val rateTransitionLabel: String
+        get() = when {
+            !configured || inputSampleRate <= 0 -> "Belum ada aliran PCM aktif"
+            activeEngine == ActiveResamplerEngine.NONE || inputSampleRate == outputSampleRate ->
+                "$inputSampleRate Hz -> $inputSampleRate Hz (bypass)"
+            else -> "$inputSampleRate Hz -> $outputSampleRate Hz"
+        }
+
+    val qualityLabel: String
+        get() = if (activeEngine == ActiveResamplerEngine.NONE) {
+            "—"
+        } else {
+            activeQuality?.label ?: "—"
+        }
+
+    companion object {
+        val INITIAL = ResamplerRuntimeStatus()
+    }
+}
+
+/**
+ * Pure evaluator determining whether a mid-track change to DSP mode or resampler
+ * settings requires Media3 to reconfigure on the next track/format boundary.
+ */
+object ResamplerPendingEvaluator {
+    private const val ENCODING_PCM_16BIT = 2
+    private const val ENCODING_PCM_FLOAT = 4
+
+    data class PendingResult(
+        val pending: Boolean,
+        val reason: String?
+    )
+
+    fun evaluate(
+        configured: Boolean,
+        activeEngine: ActiveResamplerEngine,
+        inputSampleRate: Int,
+        outputSampleRate: Int,
+        activeQuality: RustResamplerQuality?,
+        activePcmEncoding: Int,
+        requestedDspMode: DspProcessingMode,
+        requestedSettings: ResamplerSettings,
+        nativeLibraryAvailable: Boolean
+    ): PendingResult {
+        if (!configured || inputSampleRate <= 0) {
+            return PendingResult(false, null)
+        }
+        val safeSettings = requestedSettings.normalized()
+        val wantsResampling = requestedDspMode != DspProcessingMode.BYPASS &&
+            safeSettings.mode == ResamplerMode.MANUAL &&
+            safeSettings.targetRate != inputSampleRate &&
+            safeSettings.targetRate in RustDspBridge.MIN_SAMPLE_RATE..RustDspBridge.MAX_SAMPLE_RATE
+
+        val expectedEngine = when {
+            !wantsResampling -> ActiveResamplerEngine.NONE
+            requestedDspMode == DspProcessingMode.LEGACY -> {
+                if (activePcmEncoding == ENCODING_PCM_16BIT) {
+                    ActiveResamplerEngine.KOTLIN_LEGACY
+                } else {
+                    ActiveResamplerEngine.NONE
+                }
+            }
+            requestedDspMode == DspProcessingMode.NATIVE -> {
+                when {
+                    nativeLibraryAvailable &&
+                        (activePcmEncoding == ENCODING_PCM_16BIT || activePcmEncoding == ENCODING_PCM_FLOAT) ->
+                        ActiveResamplerEngine.RUST
+                    !nativeLibraryAvailable && activePcmEncoding == ENCODING_PCM_16BIT ->
+                        ActiveResamplerEngine.KOTLIN_FALLBACK
+                    else -> ActiveResamplerEngine.NONE
+                }
+            }
+            else -> ActiveResamplerEngine.NONE
+        }
+
+        val expectedOutputRate = if (expectedEngine == ActiveResamplerEngine.NONE) {
+            inputSampleRate
+        } else {
+            safeSettings.targetRate
+        }
+        val expectedQuality = if (expectedEngine == ActiveResamplerEngine.NONE) {
+            null
+        } else {
+            safeSettings.quality
+        }
+
+        // Emergency fallback is already locked to the promised rate for this stream;
+        // only flag pending if the user's desired rate/mode/quality itself differs.
+        val engineDiffers = when {
+            activeEngine == ActiveResamplerEngine.KOTLIN_EMERGENCY &&
+                expectedEngine == ActiveResamplerEngine.RUST -> false
+            else -> activeEngine != expectedEngine
+        }
+
+        if (!engineDiffers && outputSampleRate == expectedOutputRate && activeQuality == expectedQuality) {
+            return PendingResult(false, null)
+        }
+
+        val detail = when {
+            expectedEngine == ActiveResamplerEngine.NONE && activeEngine != ActiveResamplerEngine.NONE ->
+                "Menonaktifkan resampler (${requestedDspMode.label} / ${safeSettings.summaryLabel()}) berlaku pada track atau konfigurasi audio berikutnya"
+            expectedOutputRate != outputSampleRate ->
+                "Perubahan target rate ke $expectedOutputRate Hz (${safeSettings.quality.label}) berlaku pada track atau konfigurasi audio berikutnya"
+            engineDiffers ->
+                "Perpindahan resampler ke ${expectedEngine.label} berlaku pada track atau konfigurasi audio berikutnya"
+            else ->
+                "Perubahan kualitas resampler ke ${safeSettings.quality.label} berlaku pada track atau konfigurasi audio berikutnya"
+        }
+        return PendingResult(true, detail)
     }
 }
 
@@ -307,7 +545,8 @@ data class DspRuntimeStatus(
     val legacyDspAllowed: Boolean = true,
     val legacyLimiterAllowed: Boolean = true,
     val sessionNativeFailed: Boolean = false,
-    val sessionFailureReason: String? = null
+    val sessionFailureReason: String? = null,
+    val resampler: ResamplerRuntimeStatus = ResamplerRuntimeStatus.INITIAL
 ) {
     val nativeLibraryLabel: String
         get() = when (val lib = nativeLibraryStatus) {
@@ -365,9 +604,13 @@ object DspRuntimeState {
         uiStatus = statusRef.get()
     }
 
-    internal fun syncInitialModeIfIdle(mode: DspProcessingMode) {
+    internal fun syncInitialModeIfIdle(
+        mode: DspProcessingMode,
+        resamplerSettings: ResamplerSettings = ResamplerSettings.DEFAULT
+    ) {
         val current = statusRef.get()
-        if (current.streamConfigured || current.nativeEngineActive) return
+        if (current.streamConfigured || current.nativeEngineActive || current.resampler.configured) return
+        val safeResampler = resamplerSettings.normalized()
         val libStatus = if (mode == DspProcessingMode.NATIVE) {
             RustDspBridge.status()
         } else {
@@ -390,10 +633,55 @@ object DspRuntimeState {
             statusReason = policy.reason,
             legacyEqAllowed = policy.attachLegacyEq,
             legacyDspAllowed = policy.attachLegacyDsp,
-            legacyLimiterAllowed = policy.runLegacyLimiter
+            legacyLimiterAllowed = policy.runLegacyLimiter,
+            resampler = current.resampler.copy(
+                configuredDspMode = mode,
+                requestedSettings = safeResampler,
+                statusReason = idleResamplerReason(mode, safeResampler)
+            )
         )
         statusRef.set(next)
         uiStatus = next
+    }
+
+    internal fun publishIdleResamplerSettings(settings: ResamplerSettings) {
+        val current = statusRef.get()
+        val safe = settings.normalized()
+        val pending = ResamplerPendingEvaluator.evaluate(
+            configured = current.resampler.configured,
+            activeEngine = current.resampler.activeEngine,
+            inputSampleRate = current.resampler.inputSampleRate,
+            outputSampleRate = current.resampler.outputSampleRate,
+            activeQuality = current.resampler.activeQuality,
+            activePcmEncoding = current.resampler.activePcmEncoding,
+            requestedDspMode = current.requestedMode,
+            requestedSettings = safe,
+            nativeLibraryAvailable = current.nativeLibraryStatus is NativeLoadStatus.Available
+        )
+        val nextResampler = current.resampler.copy(
+            requestedSettings = safe,
+            pendingReconfigure = pending.pending,
+            pendingReason = pending.reason,
+            statusReason = if (current.resampler.configured) {
+                current.resampler.statusReason
+            } else {
+                idleResamplerReason(current.requestedMode, safe)
+            }
+        )
+        val next = current.copy(resampler = nextResampler)
+        statusRef.set(next)
+        uiStatus = next
+    }
+
+    internal fun idleResamplerReason(
+        mode: DspProcessingMode,
+        settings: ResamplerSettings
+    ): String = when {
+        mode == DspProcessingMode.BYPASS -> "Mode Bypass aktif (resampler dilewati)"
+        settings.mode == ResamplerMode.OFF -> "Resampler nonaktif (laju sampel sumber dipertahankan)"
+        settings.mode == ResamplerMode.AUTO -> "Mode Otomatis mempertahankan laju sampel sumber (bypass)"
+        mode == DspProcessingMode.NATIVE -> "Siap resampling Native (Rust): ${settings.summaryLabel()} (menunggu aliran PCM)"
+        else -> "Siap resampling Legacy (Kotlin PCM16): ${settings.summaryLabel()} (menunggu aliran PCM)"
     }
 
     internal fun publishIdleModeSelection(
@@ -426,7 +714,11 @@ object DspRuntimeState {
             legacyDspAllowed = policy.attachLegacyDsp,
             legacyLimiterAllowed = policy.runLegacyLimiter,
             sessionNativeFailed = false,
-            sessionFailureReason = null
+            sessionFailureReason = null,
+            resampler = current.resampler.copy(
+                configuredDspMode = mode,
+                statusReason = idleResamplerReason(mode, current.resampler.requestedSettings)
+            )
         )
         statusRef.set(next)
         uiStatus = next
@@ -483,6 +775,7 @@ class DspEngineCoordinator internal constructor(
     initialMode: DspProcessingMode = DspProcessingMode.DEFAULT,
     initialSettings: AudioEffectSettings = AudioEffectSettings(),
     initialLimiterEnabled: Boolean = false,
+    initialResamplerSettings: ResamplerSettings = ResamplerSettings.DEFAULT,
     private val nativeStatusProvider: () -> NativeLoadStatus = RustDspBridge::status,
     private val publishGlobalState: Boolean = true,
     private val postToMain: (() -> Unit) -> Unit = defaultMainPoster()
@@ -506,12 +799,15 @@ class DspEngineCoordinator internal constructor(
         val sessionNativeFailed: Boolean,
         val permanentLinkageFailed: Boolean,
         val sessionFailureReason: String?,
-        val policy: DspRoutingPolicy
+        val policy: DspRoutingPolicy,
+        val requestedResamplerSettings: ResamplerSettings,
+        val resampler: ResamplerRuntimeStatus
     )
 
     private val stateRef: AtomicReference<CoordinatorState>
 
     init {
+        val safeResampler = initialResamplerSettings.normalized()
         // Probe native library immediately only when user already persisted NATIVE mode
         // so fallback to Legacy takes effect before the first buffer arrives.
         val initialLibStatus = if (initialMode == DspProcessingMode.NATIVE) {
@@ -529,6 +825,11 @@ class DspEngineCoordinator internal constructor(
             sessionNativeFailed = false,
             sessionFailureReason = null
         )
+        val initialResamplerStatus = ResamplerRuntimeStatus(
+            configuredDspMode = initialMode,
+            requestedSettings = safeResampler,
+            statusReason = DspRuntimeState.idleResamplerReason(initialMode, safeResampler)
+        )
         val initialState = CoordinatorState(
             requestedMode = initialMode,
             nativeLibraryStatus = initialLibStatus,
@@ -542,7 +843,9 @@ class DspEngineCoordinator internal constructor(
             sessionNativeFailed = false,
             permanentLinkageFailed = false,
             sessionFailureReason = null,
-            policy = initialPolicy
+            policy = initialPolicy,
+            requestedResamplerSettings = safeResampler,
+            resampler = initialResamplerStatus
         )
         stateRef = AtomicReference(initialState)
         effectsController.setLegacyEffectsAllowed(
@@ -556,11 +859,195 @@ class DspEngineCoordinator internal constructor(
 
     fun currentStatus(): DspRuntimeStatus = toRuntimeStatus(stateRef.get())
 
+    /** Lock-free O(1) read of the latest requested DSP mode. */
+    fun requestedMode(): DspProcessingMode = stateRef.get().requestedMode
+
+    /** Lock-free O(1) read of the latest requested resampler settings. */
+    fun requestedResamplerSettings(): ResamplerSettings = stateRef.get().requestedResamplerSettings
+
     /** Lock-free O(1) check called on audio thread by [ShyntaxLimiterProcessor]. */
     fun shouldRunLegacyLimiter(): Boolean = stateRef.get().policy.runLegacyLimiter
 
     /** Lock-free O(1) check called on audio thread by [RustDspAudioProcessor]. */
     fun canRunNative(): Boolean = stateRef.get().policy.runRustDsp
+
+    fun updateResamplerSettings(settings: ResamplerSettings) {
+        val safe = settings.normalized()
+        val next = updateState { prev ->
+            val updatedResampler = evaluatePending(
+                resampler = prev.resampler.copy(
+                    requestedSettings = safe,
+                    statusReason = if (prev.resampler.configured) {
+                        prev.resampler.statusReason
+                    } else {
+                        DspRuntimeState.idleResamplerReason(prev.requestedMode, safe)
+                    }
+                ),
+                requestedMode = prev.requestedMode,
+                requestedSettings = safe,
+                nativeLibStatus = prev.nativeLibraryStatus,
+                permanentLinkageFailed = prev.permanentLinkageFailed
+            )
+            prev.copy(
+                requestedResamplerSettings = safe,
+                resampler = updatedResampler
+            )
+        }
+        publishStatus(next, fromAudioThread = false)
+    }
+
+    /**
+     * Probes native library availability before [ShyntaxResamplerProcessor.onConfigure]
+     * commits an output sample rate to Media3. Respects permanent linkage failure latch.
+     */
+    internal fun probeNativeStatusForResampler(): NativeLoadStatus {
+        val prev = stateRef.get()
+        if (prev.permanentLinkageFailed && prev.nativeLibraryStatus is NativeLoadStatus.Unavailable) {
+            return prev.nativeLibraryStatus
+        }
+        val probed = nativeStatusProvider()
+        if (prev.nativeLibraryStatus != probed) {
+            val next = updateState { current ->
+                if (current.permanentLinkageFailed && current.nativeLibraryStatus is NativeLoadStatus.Unavailable) {
+                    current
+                } else {
+                    val policy = DspRoutingDecision.resolve(
+                        requestedMode = current.requestedMode,
+                        nativeLibraryStatus = probed,
+                        streamConfigured = current.streamConfigured,
+                        formatSupported = current.formatSupported,
+                        formatDescription = current.formatLabel,
+                        sessionNativeFailed = current.sessionNativeFailed,
+                        sessionFailureReason = current.sessionFailureReason
+                    )
+                    current.copy(
+                        nativeLibraryStatus = probed,
+                        policy = policy
+                    )
+                }
+            }
+            publishStatus(next, fromAudioThread = true)
+        }
+        return probed
+    }
+
+    /**
+     * Lock-free audio-thread notification from [ShyntaxResamplerProcessor.onConfigure].
+     */
+    internal fun onResamplerConfigured(
+        activeEngine: ActiveResamplerEngine,
+        inputSampleRate: Int,
+        outputSampleRate: Int,
+        activeQuality: RustResamplerQuality?,
+        pcmEncoding: Int,
+        latencyInputFrames: Int,
+        configuredDspMode: DspProcessingMode,
+        configuredSettings: ResamplerSettings,
+        fallbackActive: Boolean,
+        statusReason: String
+    ) {
+        val next = updateState { prev ->
+            val raw = ResamplerRuntimeStatus(
+                configured = true,
+                activeEngine = activeEngine,
+                inputSampleRate = inputSampleRate,
+                outputSampleRate = outputSampleRate,
+                activeQuality = activeQuality,
+                activePcmEncoding = pcmEncoding,
+                activeLatencyInputFrames = latencyInputFrames,
+                configuredDspMode = configuredDspMode,
+                configuredSettings = configuredSettings.normalized(),
+                requestedSettings = prev.requestedResamplerSettings,
+                fallbackActive = fallbackActive,
+                pendingReconfigure = false,
+                pendingReason = null,
+                statusReason = statusReason
+            )
+            val evaluated = evaluatePending(
+                resampler = raw,
+                requestedMode = prev.requestedMode,
+                requestedSettings = prev.requestedResamplerSettings,
+                nativeLibStatus = prev.nativeLibraryStatus,
+                permanentLinkageFailed = prev.permanentLinkageFailed
+            )
+            prev.copy(resampler = evaluated)
+        }
+        publishStatus(next, fromAudioThread = true)
+    }
+
+    /**
+     * Lock-free audio-thread notification when the Rust resampler fails mid-stream
+     * after Media3 already locked [outputSampleRate], switching to Kotlin emergency
+     * rate conversion so playback speed remains accurate.
+     */
+    internal fun onResamplerMidStreamFallback(
+        reason: String,
+        permanentLinkage: Boolean
+    ) {
+        val cleanReason = reason.ifBlank { "kegagalan resampler native di tengah aliran" }
+        val next = updateState { prev ->
+            val nextLibStatus = if (permanentLinkage && prev.nativeLibraryStatus !is NativeLoadStatus.Unavailable) {
+                NativeLoadStatus.Unavailable(cleanReason)
+            } else {
+                prev.nativeLibraryStatus
+            }
+            val nextPermanent = prev.permanentLinkageFailed || permanentLinkage
+            val policy = if (permanentLinkage) {
+                DspRoutingDecision.resolve(
+                    requestedMode = prev.requestedMode,
+                    nativeLibraryStatus = nextLibStatus,
+                    streamConfigured = prev.streamConfigured,
+                    formatSupported = prev.formatSupported,
+                    formatDescription = prev.formatLabel,
+                    sessionNativeFailed = true,
+                    sessionFailureReason = cleanReason
+                )
+            } else {
+                prev.policy
+            }
+            val updatedResampler = evaluatePending(
+                resampler = prev.resampler.copy(
+                    activeEngine = ActiveResamplerEngine.KOTLIN_EMERGENCY,
+                    activeLatencyInputFrames = 0,
+                    fallbackActive = true,
+                    statusReason = "Fallback darurat ke Kotlin (rate tetap ${prev.resampler.outputSampleRate} Hz): $cleanReason"
+                ),
+                requestedMode = prev.requestedMode,
+                requestedSettings = prev.requestedResamplerSettings,
+                nativeLibStatus = nextLibStatus,
+                permanentLinkageFailed = nextPermanent
+            )
+            prev.copy(
+                nativeLibraryStatus = nextLibStatus,
+                permanentLinkageFailed = nextPermanent,
+                sessionNativeFailed = if (permanentLinkage) true else prev.sessionNativeFailed,
+                sessionFailureReason = if (permanentLinkage) cleanReason else prev.sessionFailureReason,
+                policy = policy,
+                resampler = updatedResampler
+            )
+        }
+        publishStatus(next, fromAudioThread = true)
+    }
+
+    /**
+     * Lock-free notification from [ShyntaxResamplerProcessor.onReset].
+     */
+    internal fun onResamplerReset() {
+        val next = updateState { prev ->
+            prev.copy(
+                resampler = ResamplerRuntimeStatus(
+                    configured = false,
+                    configuredDspMode = prev.requestedMode,
+                    requestedSettings = prev.requestedResamplerSettings,
+                    statusReason = DspRuntimeState.idleResamplerReason(
+                        prev.requestedMode,
+                        prev.requestedResamplerSettings
+                    )
+                )
+            )
+        }
+        publishStatus(next, fromAudioThread = true)
+    }
 
     fun updateSettings(settings: AudioEffectSettings) {
         val safe = settings.normalized()
@@ -604,7 +1091,20 @@ class DspEngineCoordinator internal constructor(
                 nativeEngineActive = if (policy.runRustDsp) prev.nativeEngineActive else false,
                 sessionNativeFailed = nextFailed,
                 sessionFailureReason = nextFailureReason,
-                policy = policy
+                policy = policy,
+                resampler = evaluatePending(
+                    resampler = prev.resampler.copy(
+                        statusReason = if (prev.resampler.configured) {
+                            prev.resampler.statusReason
+                        } else {
+                            DspRuntimeState.idleResamplerReason(mode, prev.requestedResamplerSettings)
+                        }
+                    ),
+                    requestedMode = mode,
+                    requestedSettings = prev.requestedResamplerSettings,
+                    nativeLibStatus = libStatus,
+                    permanentLinkageFailed = prev.permanentLinkageFailed
+                )
             )
         }
         mailbox.updateMode(mode)
@@ -635,7 +1135,14 @@ class DspEngineCoordinator internal constructor(
             prev.copy(
                 nativeLibraryStatus = effectiveLibStatus,
                 nativeEngineActive = if (policy.runRustDsp) prev.nativeEngineActive else false,
-                policy = policy
+                policy = policy,
+                resampler = evaluatePending(
+                    resampler = prev.resampler,
+                    requestedMode = prev.requestedMode,
+                    requestedSettings = prev.requestedResamplerSettings,
+                    nativeLibStatus = effectiveLibStatus,
+                    permanentLinkageFailed = prev.permanentLinkageFailed
+                )
             )
         }
         effectsController.setLegacyEffectsAllowed(
@@ -803,6 +1310,32 @@ class DspEngineCoordinator internal constructor(
         }
     }
 
+    private fun evaluatePending(
+        resampler: ResamplerRuntimeStatus,
+        requestedMode: DspProcessingMode,
+        requestedSettings: ResamplerSettings,
+        nativeLibStatus: NativeLoadStatus?,
+        permanentLinkageFailed: Boolean
+    ): ResamplerRuntimeStatus {
+        val nativeAvailable = !permanentLinkageFailed && nativeLibStatus is NativeLoadStatus.Available
+        val eval = ResamplerPendingEvaluator.evaluate(
+            configured = resampler.configured,
+            activeEngine = resampler.activeEngine,
+            inputSampleRate = resampler.inputSampleRate,
+            outputSampleRate = resampler.outputSampleRate,
+            activeQuality = resampler.activeQuality,
+            activePcmEncoding = resampler.activePcmEncoding,
+            requestedDspMode = requestedMode,
+            requestedSettings = requestedSettings,
+            nativeLibraryAvailable = nativeAvailable
+        )
+        return resampler.copy(
+            requestedSettings = requestedSettings,
+            pendingReconfigure = eval.pending,
+            pendingReason = eval.reason
+        )
+    }
+
     private fun toRuntimeStatus(state: CoordinatorState): DspRuntimeStatus {
         return DspRuntimeStatus(
             requestedMode = state.requestedMode,
@@ -821,7 +1354,8 @@ class DspEngineCoordinator internal constructor(
             legacyDspAllowed = state.policy.attachLegacyDsp,
             legacyLimiterAllowed = state.policy.runLegacyLimiter,
             sessionNativeFailed = state.sessionNativeFailed,
-            sessionFailureReason = state.sessionFailureReason
+            sessionFailureReason = state.sessionFailureReason,
+            resampler = state.resampler
         )
     }
 
