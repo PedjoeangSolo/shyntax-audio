@@ -41,6 +41,16 @@ class SoundEngineNavigationTest {
 
     @Before
     fun setUp() {
+        // Zero animator duration before any window attaches, so Compose
+        // animations finish instantly instead of racing Robolectric's
+        // idling strategy. This replaces the frozen test clock of runs
+        // #233-#236; see the launch helper for why that clock was the bug.
+        android.provider.Settings.Global.putFloat(
+            androidx.test.core.app.ApplicationProvider
+                .getApplicationContext<android.content.Context>().contentResolver,
+            android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
+            0f
+        )
         DspRuntimeState.resetForTests()
         AudioAnalysisState.reset()
     }
@@ -62,15 +72,23 @@ class SoundEngineNavigationTest {
                 .fetchSemanticsNodes().isNotEmpty()
         }
         composeRule.waitForIdle()
-        // Freeze the animation clock only after launch has settled.
-        // Material3 selection animations on the Sound Engine screen
-        // intermittently never reach idle under Robolectric's
-        // auto-advancing clock (60 s AppNotIdleException on several CI
-        // runs, identical navigation passing on others), while a manual
-        // clock from the very start starves launch and restore instead.
-        // These tests assert navigation and capture previews, not
-        // animation timing; waitUntil() still advances where needed.
-        composeRule.mainClock.autoAdvance = false
+        // The clock stays auto-advancing on purpose. Runs #233-#236 froze
+        // it after launch and stepped advanceTimeBy() after most clicks,
+        // and that harness, not the screen, produced every failure: the
+        // one click with no manual step after it (Pustaka) left its
+        // recomposition pending forever, so waitUntil("Semua Lagu") timed
+        // out in three tests, and performScrollTo() toward a diagnostics
+        // layer below the fold started a scroll animation a frozen clock
+        // cannot move, so the idling loop spun until OutOfMemoryError
+        // after ~17 minutes. LibraryTestSeed.settleAfterExternalChange
+        // already documented the same mechanism in runs #211-#213.
+        // Animator duration scale is zeroed in setUp() instead, the
+        // standard Espresso approach: ripples, selection and scroll
+        // animations snap to their end state, while recomposition,
+        // navigation and every assertion run for real. The screen itself
+        // has no infinite animation or polling delay, and the TabRow
+        // indicator and in-composition refresh behind the original
+        // AppNotIdle runs are already gone (3a86af6, 27ed730).
         return launched!!
     }
 
@@ -88,7 +106,6 @@ class SoundEngineNavigationTest {
         launchSeededNowPlaying()
 
         composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_AUDIO).performClick()
-        composeRule.mainClock.advanceTimeBy(2_000)
 
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_SCREEN).assertIsDisplayed()
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_PANEL_ENGINE).assertIsDisplayed()
@@ -102,9 +119,7 @@ class SoundEngineNavigationTest {
         launchSeededNowPlaying()
 
         composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_AUDIO).performClick()
-        composeRule.mainClock.advanceTimeBy(2_000)
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_TAB_DIAGNOSTICS).performClick()
-        composeRule.mainClock.advanceTimeBy(2_000)
 
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_PANEL_DIAGNOSTICS).assertIsDisplayed()
         composeRule.onNodeWithTag(ShyntaxTestTags.DIAGNOSTICS_LAYER_SOURCE).performScrollTo().assertIsDisplayed()
@@ -117,7 +132,6 @@ class SoundEngineNavigationTest {
         val activity = launchSeededNowPlaying()
 
         composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_AUDIO).performClick()
-        composeRule.mainClock.advanceTimeBy(2_000)
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_SCREEN).assertIsDisplayed()
 
         pressBack(activity)
@@ -137,7 +151,6 @@ class SoundEngineNavigationTest {
         }
         composeRule.onNodeWithTag(ShyntaxTestTags.LIBRARY_SCREEN).assertIsDisplayed()
         composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_AUDIO).performClick()
-        composeRule.mainClock.advanceTimeBy(2_000)
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_SCREEN).assertIsDisplayed()
 
         pressBack(activity)
@@ -154,7 +167,6 @@ class SoundEngineNavigationTest {
         composeRule.onNodeWithTag(ShyntaxTestTags.NOW_PLAYING_STATUS_CARD)
             .performScrollTo()
             .performClick()
-        composeRule.mainClock.advanceTimeBy(2_000)
 
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_SCREEN).assertIsDisplayed()
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_PANEL_DIAGNOSTICS).assertIsDisplayed()
@@ -171,12 +183,10 @@ class SoundEngineNavigationTest {
         val activity = launchSeededNowPlaying()
 
         composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_AUDIO).performClick()
-        composeRule.mainClock.advanceTimeBy(2_000)
 
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_MODE_BYPASS)
             .performScrollTo()
             .performClick()
-        composeRule.mainClock.advanceTimeBy(2_000)
 
         assertEquals(DspProcessingMode.BYPASS, AudioEffectSettingsStore.loadDspMode(activity))
         assertEquals(DspProcessingMode.BYPASS, DspRuntimeState.uiStatus.requestedMode)
