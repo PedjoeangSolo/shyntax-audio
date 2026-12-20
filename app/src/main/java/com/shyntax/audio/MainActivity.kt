@@ -1541,9 +1541,13 @@ private fun AudioHome(
     var showSoundEngine by remember { mutableStateOf(false) }
     var soundEngineTab by remember { mutableIntStateOf(0) }
     fun openSoundEngine(initialTab: Int = 0) {
+        // Refresh before the screen composes, not from a LaunchedEffect
+        // inside it: these all write state the screen reads.
+        AudioEffectsBridge.probeNativeStatus()
+        AudioOutputMonitor.refreshOutputNow()
+        onRefreshSourceMetadata()
         soundEngineTab = initialTab.coerceIn(0, 1)
         showSoundEngine = true
-        onRefreshSourceMetadata()
     }
     // Back moves up one library level at a time instead of leaving the app:
     // picking songs -> playlist -> playlist list -> category -> library home

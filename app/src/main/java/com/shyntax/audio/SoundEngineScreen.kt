@@ -36,7 +36,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -85,11 +84,12 @@ fun SoundEngineScreen(
     onOpenAudioOutputSettings: () -> Unit,
     bottomBar: @Composable () -> Unit
 ) {
-    LaunchedEffect(Unit) {
-        AudioEffectsBridge.probeNativeStatus()
-        AudioOutputMonitor.refreshOutputNow()
-        onRefreshDiagnostics()
-    }
+    // No LaunchedEffect refresh here on purpose: probing the native
+    // library, refreshing the output route, and re-probing source metadata
+    // all write Compose state, and doing that from inside the composition
+    // that reads it left Robolectric intermittently unable to reach idle
+    // (CI 50643221706 and friends). AudioHome.openSoundEngine() runs the
+    // same refresh in the click handler, before this screen composes.
 
     val safeTab = selectedTab.coerceIn(0, 1)
 

@@ -41,17 +41,6 @@ class SoundEngineNavigationTest {
 
     @Before
     fun setUp() {
-        // Material3 selection/ripple animations on the Sound Engine screen
-        // (chips, switch, bottom bar) intermittently never reach idle under
-        // Robolectric's auto-advancing clock: 60 s AppNotIdleException on
-        // CI 50643221706 / 50643983715 / 50644789545, while the identical
-        // navigation passed on other runs and in the compact preview.
-        // These tests assert navigation and capture previews, not animation
-        // timing, so the clock stays manual and waitForIdle() waits for
-        // recomposition instead of for animations that Robolectric will
-        // not finish. waitUntil() still advances time where a condition
-        // genuinely needs it.
-        composeRule.mainClock.autoAdvance = false
         DspRuntimeState.resetForTests()
         AudioAnalysisState.reset()
     }
@@ -83,8 +72,6 @@ class SoundEngineNavigationTest {
             activity.isFinishing
         )
         LibraryTestSeed.settleAfterExternalChange(composeRule, "sound-engine-back", activity)
-        // settleAfterExternalChange re-enables autoAdvance; see setUp().
-        composeRule.mainClock.autoAdvance = false
     }
 
     @Test
