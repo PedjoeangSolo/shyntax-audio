@@ -11,36 +11,10 @@ import java.nio.ShortBuffer
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.log10
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.setValue
-
-object AudioAnalysisState {
-    var peakDb by mutableFloatStateOf(-120f)
-        private set
-    var rmsDb by mutableFloatStateOf(-120f)
-        private set
-    var clippingSamples by mutableLongStateOf(0L)
-        private set
-
-    fun update(peak: Float, rms: Float, clipped: Long) {
-        peakDb = if (peak > 0f) (20f * log10(peak)).coerceAtLeast(-120f) else -120f
-        rmsDb = if (rms > 0f) (20f * log10(rms)).coerceAtLeast(-120f) else -120f
-        clippingSamples += clipped
-    }
-
-    fun reset() {
-        peakDb = -120f
-        rmsDb = -120f
-        clippingSamples = 0L
-    }
-}
 
 /**
  * PCM16 sample-rate converter for Media3's AudioProcessor chain.
@@ -75,20 +49,6 @@ class ShyntaxResamplerProcessor(context: Context) : BaseAudioProcessor() {
             inputBuffer.position(inputBuffer.limit())
             return
         }
-
-        val analysisSamples = inputBuffer.duplicate().order(ByteOrder.nativeOrder()).asShortBuffer()
-        var peak = 0f
-        var sumSquares = 0.0
-        var clipped = 0L
-        val sampleCount = analysisSamples.remaining()
-        for (index in 0 until sampleCount) {
-            val normalized = analysisSamples.get(index).toFloat() / 32768f
-            val magnitude = kotlin.math.abs(normalized)
-            if (magnitude > peak) peak = magnitude
-            sumSquares += normalized * normalized
-            if (magnitude >= 0.999f) clipped++
-        }
-        AudioAnalysisState.update(peak, kotlin.math.sqrt(sumSquares / sampleCount).toFloat(), clipped)
 
         if (outputRate == inputRate || frameCount < 2) {
             val copy = replaceOutputBuffer(inputBuffer.remaining())

@@ -81,7 +81,7 @@ fun HiResAudioDialog(
                     color = Color.LightGray
                 )
                 Text(
-                    "Peak dan clipping dihitung dari PCM 16-bit yang melewati mesin pemutar. Format PCM lain tidak masuk pengukuran ini. Sample rate keluaran aktual dan bit-perfect DAC tetap belum diverifikasi.",
+                    "Peak, RMS, dan clipping dihitung dari PCM (8/16/24/32-bit & Float32) setelah processor internal sebelum AudioTrack dan efek sesi Android. Sample rate keluaran aktual dan bit-perfect DAC tetap belum diverifikasi.",
                     style = MaterialTheme.typography.bodySmall,
                     color = Color.LightGray
                 )
