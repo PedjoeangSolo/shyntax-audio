@@ -71,6 +71,16 @@ class SoundEngineNavigationTest {
             composeRule.onAllNodesWithTag(ShyntaxTestTags.NOW_PLAYING_SCREEN)
                 .fetchSemanticsNodes().isNotEmpty()
         }
+        // Restore is async, and this helper used to return while it was
+        // still running. Opening Sound Engine in that window races the
+        // restore's state writes against the screen's own refresh, which
+        // is exactly where run #237 lost idle for 60 s in four tests --
+        // while UiPreviewScreenshotTest, whose helper already waits for
+        // the seeded track, drove the identical navigation and passed.
+        // Same proven wait here, so every test starts from a settled app.
+        composeRule.waitUntil(timeoutMillis = 10_000) {
+            composeRule.onAllNodesWithText("Belum ada lagu").fetchSemanticsNodes().isEmpty()
+        }
         composeRule.waitForIdle()
         // The clock stays auto-advancing on purpose. Runs #233-#236 froze
         // it after launch and stepped advanceTimeBy() after most clicks,
