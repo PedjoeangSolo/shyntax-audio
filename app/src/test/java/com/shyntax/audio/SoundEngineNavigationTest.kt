@@ -114,33 +114,49 @@ class SoundEngineNavigationTest {
             "Back fell through and finished the activity unexpectedly",
             activity.isFinishing
         )
+        PendingFrame.settle(composeRule, activity)
         LibraryTestSeed.settleAfterExternalChange(composeRule, "sound-engine-back", activity)
     }
 
     @Test
     fun openFromNowPlaying_bottomAudioTab_showsMesinTabAndThreeModeOptions() {
-        launchSeededNowPlaying()
+        val activity = launchSeededNowPlaying()
 
         composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_AUDIO).performClick()
+        PendingFrame.settle(composeRule, activity)
 
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_SCREEN).assertIsDisplayed()
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_PANEL_ENGINE).assertIsDisplayed()
-        composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_MODE_LEGACY).performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_MODE_NATIVE).performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_MODE_BYPASS).performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_MODE_LEGACY).performScrollTo()
+        PendingFrame.settle(composeRule, activity)
+        composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_MODE_LEGACY).assertIsDisplayed()
+        composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_MODE_NATIVE).performScrollTo()
+        PendingFrame.settle(composeRule, activity)
+        composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_MODE_NATIVE).assertIsDisplayed()
+        composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_MODE_BYPASS).performScrollTo()
+        PendingFrame.settle(composeRule, activity)
+        composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_MODE_BYPASS).assertIsDisplayed()
     }
 
     @Test
     fun switchToDiagnostikTab_showsAllThreeDiagnosticLayers() {
-        launchSeededNowPlaying()
+        val activity = launchSeededNowPlaying()
 
         composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_AUDIO).performClick()
+        PendingFrame.settle(composeRule, activity)
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_TAB_DIAGNOSTICS).performClick()
+        PendingFrame.settle(composeRule, activity)
 
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_PANEL_DIAGNOSTICS).assertIsDisplayed()
-        composeRule.onNodeWithTag(ShyntaxTestTags.DIAGNOSTICS_LAYER_SOURCE).performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithTag(ShyntaxTestTags.DIAGNOSTICS_LAYER_PROCESS).performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithTag(ShyntaxTestTags.DIAGNOSTICS_LAYER_OUTPUT).performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag(ShyntaxTestTags.DIAGNOSTICS_LAYER_SOURCE).performScrollTo()
+        PendingFrame.settle(composeRule, activity)
+        composeRule.onNodeWithTag(ShyntaxTestTags.DIAGNOSTICS_LAYER_SOURCE).assertIsDisplayed()
+        composeRule.onNodeWithTag(ShyntaxTestTags.DIAGNOSTICS_LAYER_PROCESS).performScrollTo()
+        PendingFrame.settle(composeRule, activity)
+        composeRule.onNodeWithTag(ShyntaxTestTags.DIAGNOSTICS_LAYER_PROCESS).assertIsDisplayed()
+        composeRule.onNodeWithTag(ShyntaxTestTags.DIAGNOSTICS_LAYER_OUTPUT).performScrollTo()
+        PendingFrame.settle(composeRule, activity)
+        composeRule.onNodeWithTag(ShyntaxTestTags.DIAGNOSTICS_LAYER_OUTPUT).assertIsDisplayed()
     }
 
     @Test
@@ -148,6 +164,7 @@ class SoundEngineNavigationTest {
         val activity = launchSeededNowPlaying()
 
         composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_AUDIO).performClick()
+        PendingFrame.settle(composeRule, activity)
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_SCREEN).assertIsDisplayed()
 
         pressBack(activity)
@@ -161,12 +178,14 @@ class SoundEngineNavigationTest {
         val activity = launchSeededNowPlaying()
 
         composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_LIBRARY).performClick()
+        PendingFrame.settle(composeRule, activity)
         composeRule.waitUntil(timeoutMillis = 10_000) {
             composeRule.onAllNodesWithText("Semua Lagu")
                 .fetchSemanticsNodes().isNotEmpty()
         }
         composeRule.onNodeWithTag(ShyntaxTestTags.LIBRARY_SCREEN).assertIsDisplayed()
         composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_AUDIO).performClick()
+        PendingFrame.settle(composeRule, activity)
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_SCREEN).assertIsDisplayed()
 
         pressBack(activity)
@@ -183,10 +202,13 @@ class SoundEngineNavigationTest {
         composeRule.onNodeWithTag(ShyntaxTestTags.NOW_PLAYING_STATUS_CARD)
             .performScrollTo()
             .performClick()
+        PendingFrame.settle(composeRule, activity)
 
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_SCREEN).assertIsDisplayed()
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_PANEL_DIAGNOSTICS).assertIsDisplayed()
-        composeRule.onNodeWithTag(ShyntaxTestTags.DIAGNOSTICS_LAYER_SOURCE).performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag(ShyntaxTestTags.DIAGNOSTICS_LAYER_SOURCE).performScrollTo()
+        PendingFrame.settle(composeRule, activity)
+        composeRule.onNodeWithTag(ShyntaxTestTags.DIAGNOSTICS_LAYER_SOURCE).assertIsDisplayed()
 
         pressBack(activity)
 
@@ -199,10 +221,12 @@ class SoundEngineNavigationTest {
         val activity = launchSeededNowPlaying()
 
         composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_AUDIO).performClick()
+        PendingFrame.settle(composeRule, activity)
 
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_MODE_BYPASS)
             .performScrollTo()
             .performClick()
+        PendingFrame.settle(composeRule, activity)
 
         assertEquals(DspProcessingMode.BYPASS, AudioEffectSettingsStore.loadDspMode(activity))
         assertEquals(DspProcessingMode.BYPASS, DspRuntimeState.uiStatus.requestedMode)

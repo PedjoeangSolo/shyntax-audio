@@ -341,3 +341,70 @@ object FrameDiagnostics {
         runCatching { obj.javaClass.getMethod(getter).invoke(obj) }
             .getOrElse { "<$getter tidak ada>" }
 }
+
+/**
+ * Gambar frame yang tertunda, karena Choreographer Robolectric kadang tidak
+ * pernah menjadwalkannya.
+ *
+ * Buktinya dari run #240, bukan tebakan. Dua tes yang macet 60 detik hanya
+ * menulis 12 dan 13 state global sepanjang tesnya, jadi tidak ada loop
+ * rekomposisi, animasi tak berujung, atau polling yang meminta frame.
+ * Komposisi dan layout-nya sudah selesai (`layoutRequested=false`), tapi
+ * `AndroidComposeView` masih `dirty=true` dengan 100 dan 105 `dirtyLayers`,
+ * sementara kelima antrean Choreographer kosong dan `mFrameScheduled=false`
+ * di ketiga dump. Thread utama berputar di
+ * `ComposeIdlingResource.isIdleNow -> advanceTimeByFrame`: jam tes bisa
+ * memajukan rekomposisi, tapi draw di Android digerakkan Choreographer, dan
+ * frame yang tidak pernah dijadwalkan tidak akan pernah digambar. Itulah
+ * kenapa navigasi yang sama lulus-gagal bergantian — tergantung apakah
+ * traversal-nya sempat terdaftar sebelum Looper dikuras.
+ *
+ * Perbaikannya melakukan draw itu sendiri, persis seperti tangkapan
+ * screenshot yang sudah terbukti, lalu mengulang selama masih ada layer
+ * kotor. Tidak ada asersi, tes, atau timeout yang diubah; layarnya tetap
+ * harus benar-benar terkomposisi, ter-layout, dan tergambar.
+ */
+object PendingFrame {
+
+    fun settle(rule: androidx.compose.ui.test.junit4.ComposeTestRule, activity: Activity) {
+        repeat(10) {
+            // Majukan jam tes dulu supaya rekomposisi dan layout hasil klik
+            // benar-benar jalan; menggambar sebelum itu cuma menggambar
+            // frame lama, lalu asersinya mengotori layer lagi.
+            runCatching { rule.mainClock.advanceTimeByFrame() }
+            runCatching { org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle() }
+            drawDecor(activity)
+            if (dirtyLayerCount(activity) == 0) return
+        }
+    }
+
+    private fun drawDecor(activity: Activity) {
+        val decor = activity.window?.decorView ?: return
+        if (decor.width <= 0 || decor.height <= 0) return
+        val bitmap = android.graphics.Bitmap.createBitmap(
+            decor.width, decor.height, android.graphics.Bitmap.Config.ARGB_8888
+        )
+        try {
+            decor.draw(android.graphics.Canvas(bitmap))
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    private fun dirtyLayerCount(activity: Activity): Int {
+        val root = activity.window?.decorView ?: return 0
+        var total = 0
+        fun walk(view: View) {
+            if (view.javaClass.name.contains("AndroidComposeView")) {
+                runCatching {
+                    val f = view.javaClass.getDeclaredField("dirtyLayers")
+                    f.isAccessible = true
+                    total += (f.get(view) as? Collection<*>)?.size ?: 0
+                }
+            }
+            if (view is ViewGroup) for (i in 0 until view.childCount) walk(view.getChildAt(i))
+        }
+        walk(root)
+        return total
+    }
+}
