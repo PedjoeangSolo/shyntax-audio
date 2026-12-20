@@ -1,8 +1,8 @@
 # Status Pengembangan SHYNTAX AUDIO 2.0
 
-**Terakhir diperbarui:** Tahap 3 (DSP Rust Inti: Biquad EQ, Smoothing Per-Frame, Stereo Width/Balance, Limiter, Meter Post-DSP, Snapshot Berversi & Bridge Kotlin)  
+**Terakhir diperbarui:** Tahap 4 (Integrasi Media3: `RustDspAudioProcessor`, `DspEngineCoordinator`, Mailbox Lock-Free, Guard Anti-Efek-Ganda, Fallback Otomatis & Status/Pemilih Mode Live)  
 **Branch kerja:** `feature/2.0-rust-dsp`  
-**Baseline sebelum sesi ini:** commit `d5330e5` (`docs(2.0): catat bukti CI #219 untuk prototipe Rust/JNI`), CI run `#219` hijau (13 tes Rust, 51 tes Kotlin, `.so` arm64 di kedua APK).
+**Baseline sebelum sesi ini:** commit `5698db6`, CI hijau 69 tes Kotlin + 38 tes Rust.
 
 ---
 
@@ -14,144 +14,156 @@
 | **Tahap 1 (Bagian 1)** | Pemisahan analyzer/meter PCM (`AUD-01`, `AUD-02`) + unit test | **Selesai & terverifikasi CI (#217)** | Commit `8c78486` (26 tes PASSED). |
 | **Tahap 1 (Bagian 2)** | Kepemilikan EQ/DSP di `PlaybackService` (`AUD-03`, bagian `AUD-08`/`AUD-11`) + Limiter `PCM_FLOAT` & toggle live (`AUD-04`) | **Selesai & terverifikasi CI (#218)** | Commit `52cf0e8` (44 tes Kotlin PASSED). |
 | **Tahap 2** | Prototipe crate `rust-dsp` + JNI bridge + build `.so` (`arm64-v8a`) di CI + safe fallback | **Selesai & terverifikasi CI (#219)** | Commit `68ec1b0`: 13 tes Rust + 51 tes Kotlin PASSED, `.so` arm64 337.920 byte ada di APK debug & release. |
-| **Tahap 3 (Inti, tanpa Resampler)** | Mesin DSP Rust nyata (biquad RBJ, Graphic 31/10 & Parametric 5, smoothing per-frame, stereo width/balance, limiter, meter post-DSP, snapshot V1, bridge Kotlin) | **Implementasi selesai, menunggu verifikasi CI** | Belum dijalankan lokal (mesin tanpa JDK/Android SDK/Rust). Belum di-wire ke playback (`PlaybackService`/Media3/UI). Resampler dijadwalkan sesi berikutnya. |
+| **Tahap 3 (Inti, tanpa Resampler)** | Mesin DSP Rust nyata (biquad RBJ, Graphic 31/10 & Parametric 5, smoothing per-frame, stereo width/balance, limiter, meter post-DSP, snapshot V1, bridge Kotlin) | **Selesai & terverifikasi CI** | Commit `6187fd4`: 38 tes Rust + 69 tes Kotlin (termasuk cache pustaka `5698db6`). |
+| **Tahap 4 (Integrasi Media3)** | `RustDspAudioProcessor` di `PlaybackService`, mode Legacy/Native/Bypass live, fallback otomatis, penghapusan `synchronized(lock)` di jalur audio, guard anti-efek-ganda, status & pemilih mode di `HiResAudioDialog` | **Implementasi selesai, menunggu verifikasi CI & perangkat asli** | Belum dijalankan lokal (mesin tanpa JDK/Android SDK/Rust). Resampler & USB DAC tidak disentuh. |
 
 ---
 
-## 2. Arsitektur Rantai DSP Tahap 3
+## 2. Arsitektur Rantai Media3 Tahap 4
 
-### 2.1 Struktur Modul `rust-dsp/src/`
-- `biquad.rs`: Biquad RBJ Audio EQ Cookbook (`Peaking`, `LowShelf`, `HighShelf`, `LowPass`, `HighPass`, `Bypass`), koefisien `f64`, verifikasi stabilitas Schur-Cohn (`|a2| < 1` dan `|a1| < 1 + a2`), dan state per kanal Transposed Direct Form II (`TDF-II`) dengan flush denormal (`< 1e-30`) serta pemulihan non-finite.
-- `params.rs`: Konstanta UI (`GRAPHIC_31_FREQS_HZ`, `GRAPHIC_10_FREQS_HZ`, `DEFAULT_PARAMETRIC_FREQS_HZ`, rentang gain/frekuensi/Q/limiter), struct `DspParams`, validasi ketat, dan codec biner V1 (`236 byte`, little-endian).
-- `stereo.rs`: Pemrosesan stereo width + balance khusus 2 kanal (`frame.len() == 2`), per-frame smoothed.
-- `limiter.rs`: Peak limiter linked-channel (`-1 dBFS` = `0.8912509`, attack seketika, release eksponensial `50 ms`), konsisten dengan `ShyntaxLimiterProcessor.kt`.
-- `meter.rs`: Akumulator post-DSP tanpa alokasi heap (`peak_linear`, `rms_linear`, `peak_dbfs`, `rms_dbfs`, `limiter_min_gain`, `clipping_samples` pada `|x| >= 0.999` atau `±Inf`, `sample_count`) + encoder V1 (`40 byte`, little-endian).
-- `engine.rs`: `DspEngine` yang menyatukan seluruh rantai pemrosesan dan mempertahankan kompatibilitas API Tahap 2 (`set_enabled`, `set_gain`).
-- `lib.rs`: Lapisan JNI dengan `catch_unwind` di semua 9 fungsi ekspor dan helper pure-Rust yang diuji di host.
-
-### 2.2 Urutan Pemrosesan per Frame (`Float32` Interleaved)
+### 2.1 Urutan `AudioProcessor` di `PlaybackService`
 ```text
-Input PCM (Float32 interleaved)
-  ├── if !enabled -> BYPASS TOTAL bit-exact (buffer tidak dibaca/ditulis, meter diam)
-  ├── if enabled && is_settled_neutral() -> pass-through bit-exact (buffer tidak ditulis, meter observasi read-only)
-  └── jalur aktif (per frame, 0 alokasi heap, 0 I/O, 0 logging):
-        1. Sanitasi non-finite (NaN -> 0.0, +Inf -> 1.0, -Inf -> -1.0)
-        2. Preamp smoothed (-12..+12 dB) [+ legacy_gain Tahap 2 jika != 1.0]
-        3. EQ: Graphic 31 band ATAU Graphic 10 band ATAU Parametric 5 band (band flat dilewati)
-        4. Stereo Width (Mid/Side) -> Balance (attenuation-only) [khusus 2 kanal]
-        5. Peak Limiter linked-channel (-1 dBFS, instant attack, 50 ms release)
-        6. Meter post-DSP (peak, RMS, clipping, limiter min gain)
+Media3 Decoder (termasuk FFmpeg extension)
+  -> 1. ShyntaxResamplerProcessor   (tidak disentuh; hanya aktif untuk PCM16 Manual, selain itu NOT_SET)
+  -> 2. RustDspAudioProcessor       (aktif untuk PCM16 & Float32 8..384 kHz 1..8 ch; format lain NOT_SET)
+  -> 3. ShyntaxLimiterProcessor     (aktif untuk PCM16 & Float32; otomatis bypass bit-exact saat Native aktif atau Bypass)
+  -> 4. ShyntaxAnalyzerProcessor    (selalu terakhir; mengukur hasil PCM akhir yang benar-benar keluar ke AudioSink)
+  -> Media3 DefaultAudioSink / Android AudioTrack
+  -> Efek sesi Android (AudioEffectsController: NativeEqEngine & NativeDspEngine)
+       [diizinkan HANYA pada mode Legacy atau saat Native jatuh ke Legacy]
 ```
 
-### 2.3 Kompatibilitas API Tahap 2 & Perubahan Signature
-- Seluruh 5 fungsi JNI Tahap 2 (`nativeCreate`, `nativeSetEnabled`, `nativeSetGain`, `nativeProcess`, `nativeDestroy`) dan kode status `0..-10` dipertahankan persis.
-- Perilaku `set_gain(linear)` dipertahankan sebagai trim linear segera (`legacy_gain`, terpisah dari `preamp_db` yang di-smooth) agar seluruh 13 tes Tahap 2 — termasuk bypass bit-exact, sanitasi `NaN/±Inf`, normalisasi `-0.0`, dan validasi rentang gain — tetap lulus tanpa melemahkan satu pun asersi.
-- **Satu perubahan signature Rust internal:** `DspEngine::process(&mut self, ...)` dan `DspEngine::process_bytes_ne(&mut self, ...)` berubah dari `&self` menjadi `&mut self` karena Tahap 3 stateful (delay line biquad, smoother, envelope limiter, dan meter). Di tes Tahap 2 `bypass_when_gain_is_exactly_one_is_bit_exact`, hanya deklarasi lokal berubah menjadi `let mut engine`.
+**Alasan urutan ini:**
+1. **`ShyntaxResamplerProcessor` pertama:** bila pengguna menyalakan resampler manual (PCM16), laju sampel berubah di sini. Menaruh `RustDspAudioProcessor` sesudahnya memastikan koefisien biquad RBJ dan kurva release limiter 50 ms di Rust selalu dihitung untuk sample rate aktual pasca-resampling, serta mencegah overshoot/ringing resampler melewati limiter Rust.
+2. **`RustDspAudioProcessor` kedua:** selalu berada di rantai untuk `ENCODING_PCM_16BIT` dan `ENCODING_PCM_FLOAT` (mengikuti pola limiter Tahap 1) agar pergantian mode `Legacy` / `Native` / `Bypass` berlaku langsung pada buffer berikutnya tanpa restart aplikasi dan tanpa memutus pemutaran. Untuk format lain (`24-bit`/`32-bit` packed PCM, `8-bit` PCM, passthrough terenkode seperti AC-3/DTS, atau sample rate/kanal di luar batas `8..384 kHz` / `1..8 ch`), `onConfigure` mengembalikan `AudioFormat.NOT_SET` sehingga audio lewat utuh tanpa downconversion diam-diam, dan status mencatat fallback ke Legacy secara jujur.
+3. **`ShyntaxLimiterProcessor` ketiga:** mempertahankan posisi persisnya dari Tahap 1 untuk mode Legacy & Fallback. Saat Native aktif atau mode Bypass aktif, `ShyntaxLimiterProcessor` menerima sinyal lock-free `coordinator.shouldRunLegacyLimiter() == false`, mereset `limiterGain = 1f`, dan melakukan pass-through bit-exact — sehingga limiter Kotlin tidak pernah menumpuk limiter Rust. Bila Native gagal di tengah buffer pada `RustDspAudioProcessor`, coordinator langsung membalik `shouldRunLegacyLimiter()` ke `true` sebelum buffer diserahkan ke hilir, sehingga `ShyntaxLimiterProcessor` langsung melindungi puncak pada buffer yang sama.
+4. **`ShyntaxAnalyzerProcessor` terakhir:** menjamin Peak dBFS, RMS dBFS, dan penghitung clipping di `AudioAnalysisState` selalu mengukur PCM akhir yang benar-benar dikirim ke `AudioSink` di semua mode (Legacy, Native, Fallback, Bypass).
+
+### 2.2 Konversi PCM16 <-> Float32 (`PcmFormatConverter`)
+- **Skala:** **`32768.0` (`2^15`)** — konsisten dengan `ShyntaxLimiterProcessor.kt`, `ShyntaxAnalyzerProcessor.kt`, FFmpeg, dan konvensi full-scale PCM16 asimetris Android:
+  - `-32768` (`Short.MIN_VALUE`) `<->` `-1.0f` (eksak)
+  - `0` `<->` `0.0f` (eksak)
+  - `+32767` (`Short.MAX_VALUE`) `<->` `+32767 / 32768 = +0.999969482421875f` (eksak di IEEE 754 Float32 karena pembagi pangkat dua `2^15`).
+- **Pembulatan (`Float32 -> PCM16`):** dihitung dalam `Double` (`sample.toDouble() * 32768.0`) dengan **round-half-away-from-zero simetris** (`+0.5` / `-0.5` lalu truncasi ke nol). Penggunaan `Double` menghindari tebing presisi Float32 di `0.5 - 1 ULP` (di mana `0.49999997f + 0.5f` di Float32 membulat ke `1.0f`) dan menghilangkan bias DC pada nilai tepat setengah LSB.
+- **Clipping & Non-finite:** `NaN -> 0`, `>= +1.0f` (termasuk `+Inf`) `-> +32767`, `<= -1.0f` (termasuk `-Inf`) `-> -32768`.
+- **Jaminan bolak-balik:** seluruh 65.536 nilai `Short` (`-32768..32767`) lulus round-trip **bit-exact** (`float32ToPcm16(pcm16ToFloat32(s)) == s`).
+
+### 2.3 Mode Default & Persistensi
+- **Mode tersedia:** `Legacy` (`"legacy"`), `Native (Rust)` (`"native"`), `Bypass` (`"bypass"`), disimpan persisten di `SharedPreferences("shyntax_dsp")` dengan kunci `dsp_mode` (otomatis ikut dicadangkan oleh `BackupDialog`, tidak menimpa `limiter_enabled` atau slider DSP lain).
+- **Default mode:** **`Legacy` (`DspProcessingMode.LEGACY`)**.
+- **Alasan pemilihan `Legacy` sebagai default:** `libshyntax_rust_dsp.so` belum pernah terverifikasi ke-load maupun memproses audio di perangkat Android `arm64-v8a` asli. Fallback otomatis di Kotlin/JNI sudah terbukti menyeluruh untuk `UnsatisfiedLinkError`, `LinkageError`, handle `0`, status error JNI, dan `RuntimeException` (serta panic Rust lewat `catch_unwind`), **tetapi JVM tidak dapat menangkap sinyal OS native (`SIGSEGV`/`SIGILL`/`SIGBUS`)** bila terjadi ketidakcocokan ABI/page-size/bionic di HP asli. Menjadikan `Legacy` sebagai default menjamin pemutaran awal 100% aman bagi pengguna, sementara pemilik dapat menguji `Native (Rust)` secara live dengan satu ketukan di dialog `Advanced Audio Analyzer` (`HiResAudioDialog`) sambil musik berjalan, dan pilihannya langsung tersimpan persisten.
 
 ---
 
-## 3. Keputusan Numerik & Alasan Desain
+## 3. Perilaku Fallback Otomatis (Persisnya)
 
-| Aspek | Keputusan | Alasan |
-|---|---|---|
-| **Biquad & Form** | Rumus RBJ Audio EQ Cookbook dalam `f64`, bentuk **Transposed Direct Form II (TDF-II)**, shelf terparameterisasi `Q` (`β = 2√A·α`). | TDF-II stabil untuk frekuensi rendah di sample rate tinggi (20 Hz @ 384 kHz) dalam `f64`, dan untuk filter peaking/shelf `0 dB` (`b0=1, b1=a1, b2=a2`), steady-state delay line TDF-II adalah **tepat `z1=0, z2=0`** untuk sinyal apa pun. Parameterisasi `Q` menghindari akar negatif rumus `S` untuk seluruh rentang `Q ∈ [0.3, 4.0]`. |
-| **Aturan Nyquist (`0.48 * fs`)** | Batas atas frekuensi filter: `f_max = 0.48 * sample_rate` (`0.96 * Nyquist`), `f_min = 10 Hz`. **Graphic EQ:** band dengan `freq_hz > 0.48 * fs` **dilewati** (dipaksa flat `0 dB`). **Parametric EQ & API `BiquadCoeffs::design`:** frekuensi **di-clamp** ke `[10 Hz, 0.48 * fs]`. | Pada `44.1 kHz`, `0.48 * 44100 = 21.168 Hz` sehingga band graphic ke-31 (`20 kHz`) tetap terrepresentasikan dan stabil. Pada `8 kHz` (`f_max = 3.840 Hz`), 8 band graphic `4..20 kHz` dilewati alih-alih di-clamp ke frekuensi yang sama — mencegah penumpukan gain hingga `+96 dB` di Nyquist. Parametric di-clamp agar filter pilihan pengguna (termasuk LPF/HPF) tidak meledak saat berpindah ke sample rate rendah. |
-| **Q Graphic EQ** | **31-band (1/3 oktaf):** `Q = 2^(1/6) / (2^(1/3) - 1) ≈ 4.3185`. **10-band (1 oktaf):** `Q = √2 ≈ 1.4142`. | Rumus bandwidth oktaf standar `Q = √(2^BW) / (2^BW - 1)` membuat band bersebelahan berpotongan tepat di titik tengah geometris (-3 dB bandwidth = jarak antar-band). |
-| **Flat Skip & Higienitas Delay Line** | Band peaking/shelf dilewati (`bypassed = true`, nol CPU, nol pembulatan) saat `gain_db` sudah menetap di `0.0 dB`, dan `z1 = z2 = 0.0` direset. Saat dinyalakan lagi di tengah lagu, gain merambat mulus dari `0 dB` dengan `z1=z2=0`. | Karena steady-state TDF-II pada `0 dB` identik `0`, menyalakan band di tengah sinus dari `z1=z2=0` tidak menghasilkan klik sedikit pun. Saat dimatikan ke `0 dB`, `gain_db` merambat sampai `< 1e-4 dB` (state sudah meluruh ke `< ~3e-6` / `-110 dB`) sebelum masuk flat-skip. Filter `LowPass`/`HighPass` tidak flat pada `0 dB`, jadi bypass-nya memakai smoother `wet` `0..1`. |
-| **Smoothing Parameter** | One-pole eksponensial **per-frame** (`τ = 10 ms`, `α = 1 - exp(-1 / (fs * 0.010))`) untuk `preamp_linear`, `gain_db`/`freq_hz`/`q`/`wet` tiap band aktif, `width`, dan `balance`. Koefisien biquad hanya dihitung ulang pada band yang sedang berubah. | **Invarian ukuran buffer secara matematis (bit-exact):** setiap frame menjalankan urutan operasi identik terlepas dari ukuran potongan buffer (termasuk 1 frame saat transisi aktif). Mencapai 99% dalam ~46 ms; lonjakan `0 -> +12 dB` di puncak sinus 1 kHz menghasilkan delta per sampel lebih kecil dari kemiringan alami sinus steady-state. |
-| **Hukum Stereo Width & Balance** | Khusus 2 kanal (1 & 3..8 kanal lewat apa adanya). Urutan: **Width dulu, lalu Balance**. **Width (`w ∈ [0,1]`):** Mid/Side **constant-power** dengan rasio `r = 1 + 0.5w`, `g_M = √(2/(1+r²))`, `g_S = r·g_M` (`g_M² + g_S² = 2`). **Balance (`b ∈ [-1,1]`):** linear **attenuation-only** (`b >= 0 => g_L = 1 - b, g_R = 1`; `b < 0 => g_L = 1, g_R = 1 + b`). | Pada `w = 1.0` (100%): rasio Side/Mid naik `1.5×` (+3.52 dB), daya stereo tak berkorelasi tepat `0 dB`, sinyal mono tetap utuh (`g_M ≈ 0.7845`, -2.11 dB — tidak pernah hilang), dan gain puncak terburuk anti-fase terikat `<= 1.1767` (+1.41 dB — tidak meledak). Balance attenuation-only tidak pernah menambah clipping, dan posisinya sesudah width menjamin `balance = ±1.0` membisukan kanal lawan ke tepat `0.0`. |
-| **Limiter** | Ceiling default `-1 dBFS` (`0.8912509`), linked-channel max-peak, attack seketika, release eksponensial `50 ms` (`exp(-1 / (fs * 0.050))`), disable mereset gain ke `1.0`. | Konsisten persis dengan `ShyntaxLimiterProcessor.kt` agar perilaku Tahap 4 dapat dibandingkan langsung. |
-| **Pemetaan 10-Band** | Di `RustDspParams.fromAudioEffectSettings`, saat `eqBandCount == 10`, slot `0..9` diambil dari `eqLevels[(i * 30 / 9).coerceIn(0, 30)]` (indeks `0, 3, 6, 10, 13, 16, 20, 23, 26, 30`), slot `10..30` dinolkan. | Meniru persis `NativeEqEngine.applyGraphic` dan `AudioEffectSettings.hasNonFlatEq`. |
+Seluruh jalur kegagalan native ditangani sebagai kasus normal melalui `DspRoutingDecision.resolve(...)` dan `DspEngineCoordinator`:
 
----
-
-## 4. Kontrak JNI, Snapshot V1 & Kode Status
-
-Simbol C ekspor `libshyntax_rust_dsp.so` (9 simbol diverifikasi oleh `scripts/build-rust-dsp.sh`):
-- Tahap 2: `nativeCreate`, `nativeSetEnabled`, `nativeSetGain`, `nativeProcess`, `nativeDestroy`
-- Tahap 3:
-  - `nativeApplySnapshot(handle: Long, snapshot: ByteBuffer, byteLength: Int): Int` — menerima direct `ByteBuffer` V1 (`236 byte`, little-endian) utuh per update parameter.
-  - `nativeReadMeter(handle: Long, outBuffer: ByteBuffer, byteLength: Int): Int` — menulis payload meter V1 (`40 byte`, little-endian) ke direct `ByteBuffer`.
-  - `nativeResetMeter(handle: Long): Int` — mereset akumulator peak/RMS/clipping/limiter min gain.
-  - `nativeResetState(handle: Long): Int` — mengosongkan delay line biquad, mereset limiter/meter, dan snap smoother ke target aktif (untuk seek/ganti lagu).
-
-Kode status baru:
-- `-11` (`STATUS_INVALID_SNAPSHOT`): panjang salah, versi bukan `1`, bit flag tak dikenal, kode `eq_mode`/`filter_type` tidak valid, atau float `NaN`/`±Inf`/di luar rentang. Penolakan bersifat atomik (state mesin tidak berubah sama sekali).
-
-### Sinkronisasi & Prasyarat Wajib Sebelum Tahap 4 (Kejujuran Arsitektur)
-- Jalur `process` di Rust sudah bebas alokasi heap, bebas I/O/logging, bebas `unsafe` di seluruh DSP, dan dilindungi `catch_unwind` di batas JNI.
-- **Namun `RustDspEngine` di Kotlin masih memakai `synchronized(lock)` dari Tahap 2** untuk melindungi `applyParams`, `readMeter`, `process`, dan `close`.
-- **Kenapa belum cukup untuk Tahap 4:** begitu `RustDspEngine` di-wire ke audio callback Media3, panggilan `applyParams()` / `readMeter()` dari UI thread akan memperebutkan lock yang sama dengan audio thread, sehingga berisiko priority inversion dan audio underrun/glitch saat slider digeser.
-- **Yang wajib diganti di awal Tahap 4:** pindahkan handoff parameter ke slot lock-free SPSC/triple-buffer (atau seqlock buffer tetap `[u8; 236]` atomik) dan publish meter lewat slot atomik di dalam handle Rust, serta ganti mutual exclusion `process` dengan read-side handle pinning (refcount / `ReentrantReadWriteLock.readLock` hanya terhadap `close()`) agar `applyParams`/`readMeter` tidak pernah memblokir `process()`.
+| Kondisi Kegagalan saat Mode Diminta = `Native` | Perilaku Persisnya |
+|---|---|
+| **`.so` gagal dimuat** (`UnsatisfiedLinkError`, `LinkageError`, `SecurityException`) | `NativeLibraryLoader` mengunci status `NativeLoadStatus.Unavailable(reason)` sekali saja (one-shot lazy). `DspRoutingDecision` langsung menetapkan `effectiveMode = LEGACY`, `fallbackActive = true`, `runRustDsp = false`, `runLegacyLimiter = true`, `attachLegacyEq = true`, `attachLegacyDsp = true`. `RustDspAudioProcessor` melakukan pass-through bit-exact tanpa menyentuh JNI; `ShyntaxLimiterProcessor` & `AudioEffectsController` tetap aktif melayani pengguna. |
+| **Simbol JNI hilang di tengah jalan** (`UnsatisfiedLinkError` / `STATUS_NATIVE_UNAVAILABLE`) | `RustDspAudioProcessor` menangkap `LinkageError`, menutup handle yang rusak, mengunci `permanentLinkageFailed = true` + `nativeLibraryStatus = Unavailable(reason)` (tidak akan dicoba ulang lagi meski mode diganti bolak-balik), membalik policy ke `LEGACY` secara lock-free, meneruskan buffer input asli yang bersih secara bit-exact ke hilir (`ShyntaxLimiterProcessor` langsung aktif pada buffer yang sama), dan menjadwalkan `AudioEffectsController` di main thread untuk menghidupkan kembali `NativeEqEngine` & `NativeDspEngine`. |
+| **`nativeCreate` mengembalikan `0` / melempar exception** | `RustDspAudioProcessor` mengunci `sessionNativeFailed = true` untuk sesi ini, membalik policy ke `LEGACY` secara lock-free, meneruskan buffer input asli bit-exact, dan mengembalikan efek sesi Android di main thread. **Tidak pernah dicoba ulang per buffer.** Percobaan ulang hanya diizinkan bila pengguna secara eksplisit memilih ulang mode `Native` atau layanan di-restart. |
+| **`nativeApplySnapshot`, `nativeResetState`, atau `nativeProcess` mengembalikan status `!= 0` / melempar exception** | Karena pemrosesan Rust berjalan pada `workBuffer` terpisah dan `inputBuffer` asli belum dimodifikasi, `workBuffer` yang mungkin rusak/separuh diproses dibuang seluruhnya; byte asli `inputBuffer` diteruskan bit-exact ke hilir. `sessionNativeFailed = true` dikunci (nol retry per buffer), handle native ditutup sekali, limiter Kotlin langsung mengambil alih pada buffer yang sama, dan efek sesi Android langsung dihidupkan kembali di main thread dengan pengaturan EQ/DSP terakhir pengguna (tidak ada EQ hilang, tidak ada efek ganda). |
+| **Format PCM tidak didukung** (24-bit/32-bit packed PCM, 8-bit PCM, encoded passthrough AC-3/DTS, sample rate/kanal di luar batas) | `RustDspAudioProcessor.onConfigure` menutup handle native lama (bila ada), mencatat format & `formatSupported = false`, membalik policy ke `LEGACY` (`fallbackActive = true`), mengaktifkan kembali efek sesi Android, dan mengembalikan `AudioFormat.NOT_SET` agar Media3 melewatkan stream secara utuh tanpa downconversion. |
 
 ---
 
-## 5. Daftar Tes & Toleransi Numerik
+## 4. Keputusan per Efek Legacy (Anti-Efek-Ganda & Urutan Sinyal)
 
-### Rust (`rust-dsp/src/`: 38 unit test total = 13 Tahap 2 + 25 Tahap 3)
-- `biquad.rs` (5 tes baru):
-  - Peaking +6/-6 dB (`±0.05 dB` di pusat, `< 0.1 dB` jauh dari pusat — mengizinkan leakage jendela sinus hingga).
-  - LowShelf +6 dB @50 Hz & HighShelf -6 dB @12 kHz (`±0.25 dB` untuk slope shelf terbatas 2 oktaf dari corner, `< 0.1 dB` sisi lawan).
-  - LowPass & HighPass Butterworth (`< 0.1 dB` passband, `-3.01 ± 0.1 dB` di cutoff, `< -30 dB` stopband).
-  - Sapuan stabilitas Schur-Cohn di `8, 44.1, 48, 96, 384 kHz` termasuk frekuensi melampaui Nyquist, plus aturan representabilitas `0.48 * fs`.
-  - Pemulihan `BiquadState` dari `NaN`/`±Inf`.
-- `params.rs` (2 tes baru): round-trip snapshot V1 (`236 byte`) dan penolakan panjang salah, versi salah, flag tak dikenal, enum salah, `NaN`, serta nilai di luar rentang.
-- `stereo.rs` (2 tes baru): preservasi mono & batas puncak width 100% (`<= 1.18`, rasio S/M `1.5 ± 1e-5`), serta balance hard-right (`L == 0.0` meski width 100%) dan pass-through 1-ch & 4-ch.
-- `limiter.rs` (3 tes baru): di bawah ambang identik, di atas ambang tidak pernah melewati ceiling (`+1e-6`), linked attenuation, verifikasi kurva release 50 ms (`±1e-3`) dan pemulihan penuh (`> 0.9999`), serta pemulihan input `NaN`/`±Inf`.
-- `meter.rs` (1 tes baru): cocok dengan nilai analitik sinus 0.5 peak (`±1e-5`), RMS (`±1e-4`), dBFS (`±0.01 dB`), dan reset.
-- `engine.rs` (9 tes Tahap 2 dipertahankan + 11 tes baru):
-  - Respons frekuensi Graphic 31-band & 10-band (`±0.1 dB` pusat, `< 0.1–0.2 dB` jauh).
-  - Parametric Q rendah (`0.5`) vs tinggi (`4.0`) + shelf & pass filter lewat `DspEngine`.
-  - Aturan Nyquist 8 kHz (band 4..20 kHz dilewati -> `< 1e-4 dB` di 3 kHz; band 1 kHz tetap `+6 ± 0.15 dB`).
-  - Flat = bit-exact netral, bypass = bit-exact termasuk payload `NaN`/`-0.0` & meter tidak bergerak, silence tetap exact `0.0`, DC tetap terbatas & ditolak HPF (`< 1e-3`).
-  - Limiter lewat engine (below threshold identik, above threshold `<= ceiling + 1e-6`, pemulihan `< 1e-3`).
-  - Smoothing lonjakan besar `0 -> +12 dB` dan `+12 -> 0 dB` di puncak sinus 1 kHz (`max_delta < 0.14` vs klik tanpa smoothing `~0.598`, gain akhir `+12 ± 0.15 dB`).
-  - Stabilitas sapuan ekstrem (semua +12, semua -12, zigzag, parametric Q ekstrem) di `8, 44.1, 48, 384 kHz`.
-  - Invariansi ukuran buffer **bit-exact** (1 frame, potongan ganjil `[1,3,7,13,29,64,17,5]`, dan sekali jalan) baik saat transisi smoothing aktif maupun statis, termasuk meter identik.
-  - Independensi kanal stereo (`R == 0.0` eksak saat sinyal hanya di L dengan EQ aktif).
-  - Pemulihan buffer rusak (`NaN`/`±Inf`) di jalur penuh EQ+stereo+limiter dan konvergensi ulang ke respons referensi (`±0.15 dB`).
-  - Akurasi meter post-DSP (`±1e-3`) dan penolakan atomik snapshot rusak.
-- `lib.rs` (4 tes Tahap 2 dipertahankan + 1 tes baru): validasi handle & round-trip snapshot/meter/reset.
+Urutan sinyal aktual di Android:
+```text
+[Media3: Rust EQ/Preamp/Width -> Rust Limiter (-1 dBFS) -> Analyzer]
+    -> AudioTrack
+    -> AudioFlinger Session Effects (Equalizer / BassBoost / Virtualizer / LoudnessEnhancer / Reverb)
+```
+Karena seluruh efek sesi Android bekerja **sesudah AudioTrack** (yaitu sesudah limiter Rust dan sesudah `ShyntaxAnalyzerProcessor`), membiarkan efek penguat gain atau reverb sesi Android tetap menyala saat mode Native aktif akan (1) menaikkan puncak lagi melampaui ceiling `-1 dBFS` limiter Rust tanpa terdeteksi analyzer, (2) memaksa mixer efek 16-bit AudioFlinger pada sebagian perangkat meski output Media3 sudah Float32, dan (3) menciptakan efek ganda untuk EQ/Stereo Width.
 
-### Kotlin (`RustDspBridgeTest.kt`: 13 unit test total = 7 Tahap 2 + 6 Tahap 3)
-- Pemetaan `AudioEffectSettings -> RustDspParams` untuk Graphic 31-band, Parametric 5-band, Graphic 10-band (`i * 30 / 9`), dan sanitasi input rusak (`NaN`/`Inf`/list pendek).
-- Layout biner codec snapshot V1 (`236 byte`, little-endian) + penolakan parameter rusak.
-- Decoder meter V1 (`40 byte`) + penolakan versi/panjang salah + `limiterGainReductionDb`.
-- Validasi & jalur safe fallback `LinkageError` pada seluruh method Tahap 3 di `RustDspEngine`.
+| Efek | Jalur di Mode **Legacy** (atau **Fallback**) | Jalur di Mode **Native (Rust Aktif)** | Jalur di Mode **Bypass** | Alasan Teknis |
+|---|---|---|---|---|
+| **Graphic EQ (31/10) & Parametric EQ (5)** | Android `NativeEqEngine` (`Equalizer`) | **Rust `DspEngine`** (Android `Equalizer` dilepas) | Nonaktif (bit-exact) | Digantikan penuh oleh biquad RBJ Rust; pelepasan struktural menjamin nol EQ ganda. |
+| **Preamp (`-12..+12 dB`)** | Android `NativeEqEngine` | **Rust `DspEngine`** (smoothed, 0 dB saat EQ mati) | Nonaktif | Terintegrasi di rantai Rust dengan smoothing per-frame; disinkronkan dengan `eqEnabled` agar setara dengan Legacy. |
+| **Stereo Width (`0..100%`)** | Android `NativeDspEngine` (`Virtualizer`) | **Rust `DspEngine`** (Mid/Side constant-power; Android `Virtualizer` dilepas) | Nonaktif | Sudah diimplementasikan di `stereo.rs`; membiarkan `Virtualizer` hidup akan menggandakan pelebaran stereo. |
+| **Peak Limiter (`-1 dBFS`)** | Kotlin `ShyntaxLimiterProcessor` | **Rust `PeakLimiter`** (`ShyntaxLimiterProcessor` bypass bit-exact) | Nonaktif (bit-exact) | Guard lock-free `shouldRunLegacyLimiter()` menjamin tidak ada dua limiter bertumpuk. |
+| **Treble (`-12..+12 dB`)** | Android `NativeEqEngine` (offset `>= 2 kHz` di `Equalizer`) | **Dinonaktifkan sementara** (kembali otomatis saat Legacy/Fallback) | Nonaktif | Di kode lama Treble hidup di dalam `android.media.audiofx.Equalizer`; menyalakannya berarti menghidupkan `Equalizer` Android yang berkonflik dengan EQ Rust dan bekerja sesudah limiter. Dijadwalkan menjadi high-shelf Rust di tahap lanjutan. |
+| **Bass Boost (`0..100%`)** | Android `NativeDspEngine` (`BassBoost`) | **Dinonaktifkan sementara** (kembali otomatis saat Legacy/Fallback) | Nonaktif | Berjalan pasca-AudioTrack (sesudah limiter Rust) sehingga boost bas mendorong puncak melewati `-1 dBFS` tanpa terdeteksi analyzer dan memicu jalur mixer efek Android. |
+| **Loudness Enhancer (`0..1000 mB`)** | Android `NativeDspEngine` (`LoudnessEnhancer`) | **Dinonaktifkan sementara** (kembali otomatis saat Legacy/Fallback) | Nonaktif | Menambahkan gain hingga `+10 dB` sesudah limiter Rust -> langsung mematahkan proteksi clipping `-1 dBFS`. |
+| **Reverb (`EnvironmentalReverb` / `PresetReverb`)** | Android `NativeDspEngine` | **Dinonaktifkan sementara** (kembali otomatis saat Legacy/Fallback) | Nonaktif | Energi wet reverb yang ditambahkan sesudah AudioTrack dapat menaikkan puncak melampaui ceiling limiter Rust dan memaksa attachment `AudioEffect` pada sesi AudioTrack. |
+
+Semua nilai slider pengguna (EQ, Preamp, Bass, Treble, Width, Loudness, Reverb, Limiter) tetap tersimpan pada satu sumber kebenaran (`AudioEffectSettings` + `AudioEffectSettingsStore`), tidak pernah dihapus saat berpindah ke Native atau Bypass, dan **langsung aktif kembali secara otomatis** ketika pengguna kembali ke Legacy atau ketika Native jatuh ke Legacy.
 
 ---
 
-## 6. Yang Sengaja Belum Dikerjakan & Batas Tahap 3
+## 5. Jalur Audio Bebas Lock & Bebas Alokasi
 
-- **Tidak di-wire ke playback:** `PlaybackService.kt`, rantai Media3, `ShyntaxLimiterProcessor.kt`, `ShyntaxAnalyzerProcessor.kt`, `ShyntaxResamplerProcessor.kt`, `NativeEqEngine.kt`, `NativeDspEngine.kt`, `AudioEffectsController.kt`, dan seluruh UI tidak disentuh. Bunyi aplikasi tidak berubah sama sekali; integrasi masuk **Tahap 4**.
-- **Resampler:** belum masuk sesi ini; dijadwalkan sebagai modul terpisah pada sesi berikutnya (masih bagian persiapan sebelum/berdampingan dengan Tahap 4).
-- **Bass boost, treble, loudness enhancer, dan reverb:** masih tetap efek Android legacy (`NativeDspEngine`/`NativeEqEngine`) dan belum tercakup di mesin Rust Tahap 3.
-- **Sisa hutang lama:** drift `release.yml` (`AUD-06`), deteksi rute audio heuristik (`AUD-07`), dan auto re-attach `AudioVisualizerEngine` (`AUD-11`) tetap terbuka sesuai tahap masing-masing.
+- **Penghapusan `synchronized(lock)` pada `RustDspEngine` (`RustDspBridge.kt`):** digantikan dengan state machine atomik bebas lock (`callState: AtomicInteger`, bit 31 = `CLOSED_BIT`, bit 0..30 = jumlah panggilan aktif) + `nativeHandle: AtomicLong`. `close()` dapat dipanggil serentak/berulang dari thread mana pun dan menunda `nativeDestroy` sampai panggilan `process()` yang sedang berjalan selesai — tepat sekali destroy, bebas use-after-free, bebas blokir audio thread.
+- **Mailbox Parameter Lock-Free (`DspParameterMailbox`):** menggunakan `AtomicReference<DspParameterSnapshot>` dengan nomor versi monotonik ketat (`prev.version + 1L` via CAS) yang diturunkan langsung dari `AudioEffectSettings` (sumber kebenaran tunggal). Audio thread memanggil `mailbox.current()` dalam O(1) tanpa lock dan hanya memanggil `nativeApplySnapshot` (1 panggilan 236 byte utuh, bukan per band) ketika `version != lastAppliedVersion`.
+- **Nol Alokasi per Buffer:** `RustDspAudioProcessor` memakai ulang satu direct `ByteBuffer` kerja (`workBuffer`) yang hanya tumbuh bila kapasitas kurang besar; `RustDspSnapshotCodec.encodeInto` / `decodeMeter` menghindari alokasi `ByteBuffer.duplicate()` saat byte order sudah `LITTLE_ENDIAN`.
+- **Pemisahan Thread Audio vs Main/UI:** pada jalur audio (`onConfigure`, `queueInput`, `onReset`, kegagalan native), `DspEngineCoordinator` hanya melakukan update `AtomicReference` lock-free lalu mem-post sinkronisasi `AudioEffectsController` dan snapshot Compose `DspRuntimeState.uiStatus` ke main looper (`Handler(Looper.getMainLooper()).post`) — audio thread tidak pernah menunggu lock `AudioEffectsController` maupun snapshot lock Compose.
+- **Reset State saat Flush/Seek:** `RustDspAudioProcessor.onFlush()` memanggil `nativeResetState` yang sudah tersedia di Rust Tahap 3 (mengosongkan delay line biquad TDF-II, mereset gain limiter ke `1.0`, dan me-snap smoother ke target aktif). Tidak ada fungsi FFI baru yang perlu ditambahkan.
 
 ---
 
-## 7. Verifikasi & Perintah yang Belum Bisa Dijalankan Lokal
+## 6. Status Native & Pemilih Mode Live di UI
 
-Mesin ini **tidak memiliki JDK, Android SDK, maupun toolchain Rust**, sehingga **tidak ada tes Rust maupun Kotlin yang diklaim lulus secara lokal**. Hanya verifikasi numerik rumus RBJ, stabilitas, dan smoothing yang disimulasikan via `python3`, diikuti audit manual seluruh berkas Rust dan Kotlin serta validasi sintaks `bash -n scripts/build-rust-dsp.sh`.
+Ditambahkan di dialog yang sudah ada **`HiResAudioDialog` ("Advanced Audio Analyzer")** tanpa mengubah layar lain, navigasi, warna, atau layout di luar kebutuhan fungsional:
+- Kontrol 3 `FilterChip` (`Legacy`, `Native (Rust)`, `Bypass`) untuk A/B live saat lagu berjalan (langsung persisten & aktif pada buffer berikutnya).
+- Status jujur tanpa logcat: **Mode diminta**, **Mode aktif aktual**, **Library native** (`Belum diperiksa` / `Ter-load (Tersedia)` / `Gagal load` + baris alasan lengkap `Unavailable.reason`), **Format PCM**, **Fallback aktif** (`Ya (ke Legacy)` / `Tidak`), **Efek sesi Android**, alasan status, dan catatan jujur mengenai efek sesi Android legacy saat mode Native aktif.
+- Konten dialog dibuat `verticalScroll` agar tetap terbaca utuh di layar kecil, dan probing `AudioEffectsBridge.probeNativeStatus()` dipicu saat dialog dibuka / tombol **Perbarui** ditekan sehingga cold start pada mode `Legacy` tidak menyentuh `System.loadLibrary`.
 
-Perintah yang harus dibuktikan di CI / mesin ber-toolchain:
+---
+
+## 7. Daftar Tes (Tahap 2 + 3 + 4)
+
+### Rust (`rust-dsp/src/`: 38 unit test — tidak diubah di Tahap 4)
+- 13 tes Tahap 2 + 25 tes Tahap 3 (biquad, params, stereo, limiter, meter, engine, lib).
+
+### Kotlin (`app/src/test/`: 69 lama dipertahankan utuh + 15 tes baru Tahap 4 = 84 tes total)
+- **`DspEngineControllerTest.kt` (6 tes pure JVM baru):**
+  1. Round-trip PCM16 <-> Float32 bit-exact untuk seluruh 65.536 nilai `Short` + jalur `ByteBuffer` LE/native.
+  2. Nilai ekstrem, clipping, pembulatan simetris half-away-from-zero (`Double` ULP guard), `-0.0f`, `NaN`, `±Inf`.
+  3. Matriks lengkap `DspRoutingDecision.resolve` (semua kombinasi mode × library × format × failure) membuktikan invarian struktural nol efek ganda.
+  4. Handoff `DspEngineCoordinator` <-> `AudioEffectsController` saat Legacy/Native/Bypass, fallback mid-stream, pemulihan efek legacy tanpa double-attach, dan permanent linkage latch.
+  5. Stres konkurensi `DspParameterMailbox` (2 writer + 2 reader, 4.000 update): versi monotonik ketat & nol snapshot setengah-tulis.
+  6. Lock-free handle pinning `RustDspEngine`: `close()` konkuren saat `process()` sedang berjalan menunda `destroy` hingga `process()` selesai dan memanggil `destroy` tepat sekali.
+- **`RustDspAudioProcessorTest.kt` (9 tes Robolectric/Media3 baru):**
+  1. Default mode `Legacy` & persistensi `dsp_mode` tanpa menimpa `limiter_enabled` atau slider DSP lain.
+  2. **Kasus CI nyata (`.so` absen):** meminta `Native` dengan `RustDspBridge` asli -> otomatis jatuh ke `Legacy` yang bekerja (EQ legacy terpasang, limiter Kotlin membatasi `1.5f` ke `-1.0 dBFS`, analyzer membaca `-1.0 dBFS`, nol clipping, audio tidak diam).
+  3. Bypass bit-exact lewat `RustDspAudioProcessor -> ShyntaxLimiterProcessor` untuk PCM16 dan Float32 termasuk payload `NaN` khusus (`0x7FC13579`) dan `-0.0f`.
+  4. Pemrosesan Native Float32 & PCM16, bukti reuse `workBuffer` (nol alokasi per buffer, tumbuh hanya saat ukuran naik), dan bukti `applySnapshot` dipanggil hanya saat versi mailbox berubah.
+  5. Bukti nol double-limiting (fake native mengeluarkan `0.95f` > `-1 dBFS` tetap utuh melewati `ShyntaxLimiterProcessor` di mode Native) + A/B live Legacy <-> Native <-> Bypass tanpa `configure()` ulang.
+  6. Kegagalan native di tengah lagu (`STATUS_INTERNAL_PANIC` + korupsi `workBuffer`): membuang `workBuffer` rusak, meneruskan audio asli bersih, limiter Kotlin langsung aktif pada buffer yang sama, efek Android pulih, dan **nol percobaan ulang per buffer**.
+  7. `nativeCreate` mengembalikan `0` dan simbol hilang (`UnsatisfiedLinkError` pada `process`) keduanya jatuh ke Legacy tanpa retry spam.
+  8. Format tak didukung (`PCM_24BIT`, `PCM_32BIT`, `PCM_8BIT`, `AC3`, sample rate/kanal di luar batas) mengembalikan `NOT_SET`, menutup handle lama, menandai fallback jujur, dan mengizinkan EQ legacy.
+  9. Lifecycle penuh: buffer kosong, slice posisi non-nol dengan byte sampah depan/belakang dan trailing frame tak lengkap, `flush()` memanggil `nativeResetState`, reconfigure `44.1 kHz / 2 ch -> 96 kHz / 1 ch` menutup handle lama sekali, serta `reset()`/`release()` berulang memanggil `destroy` tepat sekali.
+- **Tes lama:** seluruh 69 tes Kotlin lama dan 38 tes Rust lama dipertahankan utuh tanpa satu pun penghapusan, pelemahan, atau modifikasi asersi.
+
+---
+
+## 8. Verifikasi & Yang Masih Menunggu CI / Perangkat Asli
+
+Mesin ini **tidak memiliki JDK, Android SDK, maupun toolchain Rust (`cargo`)**, sehingga tidak ada tes Gradle maupun `cargo test` yang dijalankan secara lokal (hanya simulasi numerik konversi PCM16<->Float32 lewat `python3` yang dijalankan lokal, ditambah audit manual kode dan impor).
+
+### Perintah Verifikasi di CI
 ```bash
-# 1. Unit test Rust murni (38 tes = 13 Tahap 2 + 25 Tahap 3):
+# 1. Unit test Rust (38 tes):
 cd rust-dsp && cargo +1.85.0 test --locked
 
-# 2. Build .so arm64-v8a + verifikasi 9 simbol JNI & 16KB page alignment:
+# 2. Build .so arm64-v8a + cek 9 simbol JNI & 16KB page alignment:
 NDK_PATH="/path/to/android-sdk/ndk/26.1.10909125" bash scripts/build-rust-dsp.sh
 
-# 3. Unit test Kotlin (57 tes = 51 lama + 6 baru):
+# 3. Unit test Kotlin (84 tes = 69 lama + 15 baru Tahap 4):
 ./gradlew :app:testDebugUnitTest
 
-# 4. Build APK debug/release & verifikasi .so arm64 di dalam APK:
+# 4. Build APK debug/release & cek .so di dalam APK:
 ./gradlew :app:assembleDebug :app:assembleRelease
 bash scripts/verify-native-in-apk.sh app/build/outputs/apk/debug/app-debug.apk
 bash scripts/verify-native-in-apk.sh app/build/outputs/apk/release/app-release.apk
 ```
 
-### Menunggu Perangkat Android Asli (`arm64-v8a` & non-`arm64-v8a`)
-- Load `libshyntax_rust_dsp.so` dan eksekusi panggilan JNI (termasuk 4 fungsi Tahap 3) di perangkat Android `arm64-v8a` nyata.
-- Verifikasi safe fallback (`NativeLoadStatus.Unavailable`) di perangkat non-`arm64-v8a`.
-- Pengukuran CPU/latency/dropout aktual saat Tahap 4 menghubungkan mesin Rust ke playback Media3.
+### Masih Menunggu Perangkat Android Asli
+1. **Bukti load `.so` nyata pada HP `arm64-v8a`:** membuka `Advanced Audio Analyzer` (`HiResAudioDialog`) untuk melihat `Library native: Ter-load (Tersedia)` (atau alasan kegagalan `dlopen` tanpa logcat).
+2. **Uji A/B live `Legacy` vs `Native (Rust)` vs `Bypass` saat lagu jalan:** memverifikasi tidak ada glitch/dropout/crash (termasuk tidak ada `SIGSEGV`/`SIGILL`), EQ 31/10/Parametric + Preamp + Stereo Width + Limiter Rust terdengar bekerja, serta `flush`/seek, ganti lagu beda sample rate (mis. 44.1 kHz -> 96 kHz FLAC), pause/resume, perpindahan rute audio (speaker/headphone/Bluetooth), audio focus, dan restart service.
+3. **Uji fallback perangkat non-`arm64-v8a` (mis. `armeabi-v7a` / emulator `x86_64`):** memastikan mode `Native` jatuh otomatis ke `Legacy` dengan pesan status jujur dan musik tetap berbunyi normal.
+4. **Pengukuran performa nyata:** konsumsi CPU, latency, memori, dan stabilitas buffer pada perangkat asli.
+5. **Tahap selanjutnya (belum dikerjakan di Tahap 4):** resampler Rust (sesi terpisah), USB DAC / diagnostik output Tahap 5, migrasi Bass/Treble/Loudness/Reverb ke Rust bila diinginkan, dan UI refresh Tahap 6.

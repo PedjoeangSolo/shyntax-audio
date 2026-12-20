@@ -17,15 +17,19 @@ import kotlin.math.min
  * Accepts [C.ENCODING_PCM_16BIT] and [C.ENCODING_PCM_FLOAT] in [onConfigure]
  * regardless of the current `shyntax_dsp/limiter_enabled` flag so toggling the
  * limiter mid-track takes effect on the next buffer without waiting for Media3
- * to reconfigure the audio chain. When disabled, [queueInput] resets gain and
- * performs a bit-exact byte pass-through. Encoded passthrough and other PCM
- * encodings return [AudioProcessor.AudioFormat.NOT_SET].
+ * to reconfigure the audio chain. When disabled — or when [isLegacyLimiterAllowed]
+ * returns `false` (e.g. Native Rust DSP owns peak limiting or Bypass mode is active) —
+ * [queueInput] resets gain and performs a bit-exact byte pass-through. Encoded
+ * passthrough and other PCM encodings return [AudioProcessor.AudioFormat.NOT_SET].
  *
  * Uses explicit little-endian byte decoding/encoding to match Media3/Android
  * PCM buffers and [ShyntaxAnalyzerProcessor] without per-sample allocations.
  */
 @UnstableApi
-class ShyntaxLimiterProcessor(context: Context) : BaseAudioProcessor() {
+class ShyntaxLimiterProcessor(
+    context: Context,
+    private val isLegacyLimiterAllowed: () -> Boolean = { true }
+) : BaseAudioProcessor() {
     private val preferences = context.applicationContext.getSharedPreferences("shyntax_dsp", Context.MODE_PRIVATE)
     private var limiterGain = 1f
 
@@ -40,7 +44,7 @@ class ShyntaxLimiterProcessor(context: Context) : BaseAudioProcessor() {
     }
 
     override fun queueInput(inputBuffer: ByteBuffer) {
-        val enabled = preferences.getBoolean("limiter_enabled", false)
+        val enabled = isLegacyLimiterAllowed() && preferences.getBoolean("limiter_enabled", false)
         val remaining = inputBuffer.remaining()
         if (!enabled) {
             limiterGain = 1f

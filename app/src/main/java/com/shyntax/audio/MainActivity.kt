@@ -246,7 +246,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         restoreLibrary()
         restorePlayHistory()
-        limiterEnabled = getSharedPreferences("shyntax_dsp", MODE_PRIVATE).getBoolean("limiter_enabled", false)
+        limiterEnabled = AudioEffectSettingsStore.loadLimiterEnabled(this)
+        DspRuntimeState.syncInitialModeIfIdle(AudioEffectSettingsStore.loadDspMode(this))
         loadAudioEffectSettings()
         val outputManager = getSystemService(AUDIO_SERVICE) as AudioManager
         outputDeviceCallback = object : AudioDeviceCallback() {
@@ -375,7 +376,11 @@ class MainActivity : ComponentActivity() {
                     onVisualizerQuality = { visualizerQuality = it; getSharedPreferences("shyntax_visualizer", MODE_PRIVATE).edit().putInt("quality", it).apply() },
                     dspBass = dspBass, dspTreble = dspTreble, dspWidth = dspWidth, dspLoudness = dspLoudness, reverb = reverbSettings,
                     limiterEnabled = limiterEnabled,
-                    onLimiterChange = { enabled -> limiterEnabled = enabled; getSharedPreferences("shyntax_dsp", MODE_PRIVATE).edit().putBoolean("limiter_enabled", enabled).apply() },
+                    onLimiterChange = { enabled ->
+                        limiterEnabled = enabled
+                        AudioEffectSettingsStore.saveLimiterEnabled(this, enabled)
+                        AudioEffectsBridge.dispatchLimiterEnabled(enabled)
+                    },
                     onDspChange = { bass, treble, width, loudness ->
                         dspBass = bass; dspTreble = treble; dspWidth = width; dspLoudness = loudness
                         if (treble != 0) eqEnabled = true
@@ -1592,8 +1597,18 @@ private fun AudioHome(
         )
     }
     if (showHiResDialog) {
-        HiResAudioDialog(fileInfo = audioFileInfo, outputs = audioOutputs, onRefresh = onRefreshAudioInfo,
-            onDismiss = { onShowHiResDialog(false) })
+        val hiResContext = LocalContext.current
+        HiResAudioDialog(
+            fileInfo = audioFileInfo,
+            outputs = audioOutputs,
+            onRefresh = onRefreshAudioInfo,
+            onDismiss = { onShowHiResDialog(false) },
+            dspStatus = DspRuntimeState.uiStatus,
+            onSelectDspMode = { mode ->
+                AudioEffectSettingsStore.saveDspMode(hiResContext, mode)
+                AudioEffectsBridge.dispatchDspMode(mode)
+            }
+        )
     }
     if (showBackupDialog) {
         BackupDialog(status = backupStatus, onExport = onExportBackup, onImport = onImportBackup,

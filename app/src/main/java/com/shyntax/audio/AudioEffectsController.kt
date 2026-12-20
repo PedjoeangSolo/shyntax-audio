@@ -107,6 +107,8 @@ object AudioEffectSettingsStore {
     const val EQ_PREFS = "shyntax_eq"
     const val AUDIO_PREFS = "shyntax_audio"
     const val KEY_AUDIO_SESSION_ID = "audio_session_id"
+    const val KEY_LIMITER_ENABLED = "limiter_enabled"
+    const val KEY_DSP_MODE = "dsp_mode"
 
     private const val KEY_BASS = "bass"
     private const val KEY_TREBLE = "treble"
@@ -216,6 +218,35 @@ object AudioEffectSettingsStore {
         saveEq(context, settings)
     }
 
+    fun loadLimiterEnabled(context: Context): Boolean {
+        return (context.applicationContext ?: context)
+            .getSharedPreferences(DSP_PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_LIMITER_ENABLED, false)
+    }
+
+    fun saveLimiterEnabled(context: Context, enabled: Boolean) {
+        (context.applicationContext ?: context)
+            .getSharedPreferences(DSP_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_LIMITER_ENABLED, enabled)
+            .apply()
+    }
+
+    fun loadDspMode(context: Context): DspProcessingMode {
+        val raw = (context.applicationContext ?: context)
+            .getSharedPreferences(DSP_PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_DSP_MODE, null)
+        return DspProcessingMode.fromStorageKey(raw)
+    }
+
+    fun saveDspMode(context: Context, mode: DspProcessingMode) {
+        (context.applicationContext ?: context)
+            .getSharedPreferences(DSP_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_DSP_MODE, mode.storageKey)
+            .apply()
+    }
+
     fun writeAudioSessionId(context: Context, sessionId: Int) {
         val safeSessionId = if (sessionId > 0) sessionId else 0
         (context.applicationContext ?: context).getSharedPreferences(AUDIO_PREFS, Context.MODE_PRIVATE).edit()
@@ -298,6 +329,8 @@ class AudioEffectsController internal constructor(
     private var attachedEqSessionId: Int = 0
     private var dspHandle: DspEffectHandle? = null
     private var attachedDspSessionId: Int = 0
+    private var legacyEqAllowed: Boolean = true
+    private var legacyDspAllowed: Boolean = true
     private var released: Boolean = false
 
     val isEqAttached: Boolean
@@ -308,6 +341,21 @@ class AudioEffectsController internal constructor(
 
     val activeSessionId: Int
         @Synchronized get() = currentSessionId
+
+    val isLegacyEqAllowed: Boolean
+        @Synchronized get() = legacyEqAllowed
+
+    val isLegacyDspAllowed: Boolean
+        @Synchronized get() = legacyDspAllowed
+
+    @Synchronized
+    fun setLegacyEffectsAllowed(eqAllowed: Boolean, dspAllowed: Boolean) {
+        if (released) return
+        if (legacyEqAllowed == eqAllowed && legacyDspAllowed == dspAllowed) return
+        legacyEqAllowed = eqAllowed
+        legacyDspAllowed = dspAllowed
+        syncLocked()
+    }
 
     @Synchronized
     fun updateSession(sessionId: Int) {
@@ -339,10 +387,11 @@ class AudioEffectsController internal constructor(
         currentSessionId = 0
     }
 
-    private fun shouldAttachDspLocked(): Boolean = currentSessionId > 0 && settings.hasActiveDsp()
+    private fun shouldAttachDspLocked(): Boolean =
+        legacyDspAllowed && currentSessionId > 0 && settings.hasActiveDsp()
 
     private fun shouldAttachEqLocked(): Boolean =
-        currentSessionId > 0 && settings.eqEnabled && settings.hasNonFlatEq()
+        legacyEqAllowed && currentSessionId > 0 && settings.eqEnabled && settings.hasNonFlatEq()
 
     private fun syncLocked() {
         if (shouldAttachDspLocked()) {
@@ -415,11 +464,12 @@ class AudioEffectsController internal constructor(
 
 /**
  * In-process bridge connecting UI edits in [MainActivity] directly to the live
- * [AudioEffectsController] owned by [PlaybackService].
+ * [DspEngineCoordinator] and [AudioEffectsController] owned by [PlaybackService].
  */
 object AudioEffectsBridge {
     private val lock = Any()
     private var activeController: AudioEffectsController? = null
+    private var activeCoordinator: DspEngineCoordinator? = null
 
     fun attachController(controller: AudioEffectsController) {
         synchronized(lock) {
@@ -435,8 +485,49 @@ object AudioEffectsBridge {
         }
     }
 
+    fun attachCoordinator(coordinator: DspEngineCoordinator) {
+        synchronized(lock) {
+            activeCoordinator = coordinator
+        }
+    }
+
+    fun detachCoordinator(coordinator: DspEngineCoordinator) {
+        synchronized(lock) {
+            if (activeCoordinator === coordinator) {
+                activeCoordinator = null
+            }
+        }
+    }
+
     fun dispatchSettings(settings: AudioEffectSettings) {
-        val target = synchronized(lock) { activeController }
-        target?.updateSettings(settings)
+        val (coordinator, controller) = synchronized(lock) { activeCoordinator to activeController }
+        if (coordinator != null) {
+            coordinator.updateSettings(settings)
+        } else {
+            controller?.updateSettings(settings)
+        }
+    }
+
+    fun dispatchLimiterEnabled(enabled: Boolean) {
+        val coordinator = synchronized(lock) { activeCoordinator }
+        coordinator?.updateLimiterEnabled(enabled)
+    }
+
+    fun dispatchDspMode(mode: DspProcessingMode) {
+        val coordinator = synchronized(lock) { activeCoordinator }
+        if (coordinator != null) {
+            coordinator.setRequestedMode(mode)
+        } else {
+            DspRuntimeState.publishIdleModeSelection(mode)
+        }
+    }
+
+    fun probeNativeStatus() {
+        val coordinator = synchronized(lock) { activeCoordinator }
+        if (coordinator != null) {
+            coordinator.refreshNativeStatus()
+        } else {
+            DspRuntimeState.refreshIdleNativeStatus()
+        }
     }
 }

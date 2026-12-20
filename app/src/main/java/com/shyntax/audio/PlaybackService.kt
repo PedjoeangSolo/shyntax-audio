@@ -19,12 +19,29 @@ import androidx.media3.session.MediaSessionService
 class PlaybackService : MediaSessionService() {
     private var mediaSession: MediaSession? = null
     private var audioEffectsController: AudioEffectsController? = null
+    private var dspCoordinator: DspEngineCoordinator? = null
+    private var rustDspProcessor: RustDspAudioProcessor? = null
 
     override fun onCreate() {
         super.onCreate()
-        val effects = AudioEffectsController(AudioEffectSettingsStore.load(this))
+        val initialSettings = AudioEffectSettingsStore.load(this)
+        val initialLimiter = AudioEffectSettingsStore.loadLimiterEnabled(this)
+        val initialMode = AudioEffectSettingsStore.loadDspMode(this)
+
+        val effects = AudioEffectsController(initialSettings)
+        val coordinator = DspEngineCoordinator(
+            effectsController = effects,
+            initialMode = initialMode,
+            initialSettings = initialSettings,
+            initialLimiterEnabled = initialLimiter
+        )
+        val rustProcessor = RustDspAudioProcessor(coordinator)
+
         audioEffectsController = effects
+        dspCoordinator = coordinator
+        rustDspProcessor = rustProcessor
         AudioEffectsBridge.attachController(effects)
+        AudioEffectsBridge.attachCoordinator(coordinator)
 
         val renderersFactory = object : DefaultRenderersFactory(this) {
             init {
@@ -44,7 +61,8 @@ class PlaybackService : MediaSessionService() {
                     .setAudioProcessors(
                         arrayOf(
                             ShyntaxResamplerProcessor(context),
-                            ShyntaxLimiterProcessor(context),
+                            rustProcessor,
+                            ShyntaxLimiterProcessor(context) { coordinator.shouldRunLegacyLimiter() },
                             ShyntaxAnalyzerProcessor()
                         )
                     )
@@ -84,6 +102,10 @@ class PlaybackService : MediaSessionService() {
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = mediaSession
 
     override fun onDestroy() {
+        dspCoordinator?.let { coordinator ->
+            AudioEffectsBridge.detachCoordinator(coordinator)
+        }
+        dspCoordinator = null
         audioEffectsController?.let { effects ->
             AudioEffectsBridge.detachController(effects)
             effects.release()
@@ -95,6 +117,8 @@ class PlaybackService : MediaSessionService() {
             release()
         }
         mediaSession = null
+        rustDspProcessor?.release()
+        rustDspProcessor = null
         super.onDestroy()
     }
 }

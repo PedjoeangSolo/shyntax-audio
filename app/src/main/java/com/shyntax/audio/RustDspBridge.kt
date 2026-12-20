@@ -2,6 +2,7 @@ package com.shyntax.audio
 
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.log10
 
@@ -222,7 +223,11 @@ object RustDspSnapshotCodec {
         if (!isValid(params) || dest.capacity() < RustDspBridge.SNAPSHOT_V1_BYTE_SIZE) {
             return false
         }
-        val view = dest.duplicate().order(ByteOrder.LITTLE_ENDIAN)
+        val view = if (dest.order() == ByteOrder.LITTLE_ENDIAN) {
+            dest
+        } else {
+            dest.duplicate().order(ByteOrder.LITTLE_ENDIAN)
+        }
         var flags = 0
         if (params.enabled) flags = flags or RustDspBridge.FLAG_ENABLED
         if (params.eqEnabled) flags = flags or RustDspBridge.FLAG_EQ_ENABLED
@@ -257,7 +262,11 @@ object RustDspSnapshotCodec {
      */
     fun decodeMeter(buffer: ByteBuffer): RustDspMeterSnapshot? {
         if (buffer.capacity() < RustDspBridge.METER_V1_BYTE_SIZE) return null
-        val view = buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN)
+        val view = if (buffer.order() == ByteOrder.LITTLE_ENDIAN) {
+            buffer
+        } else {
+            buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN)
+        }
         val version = view.getInt(0)
         if (version != RustDspBridge.METER_VERSION) return null
         return RustDspMeterSnapshot(
@@ -333,17 +342,19 @@ internal class NativeLibraryLoader(
 /**
  * Safe Kotlin wrapper around a native Rust DSP engine handle.
  *
- * Lifetime & threading contract (Stage 3):
- * - Wraps the native pointer handle in an [AtomicLong] and serializes calls per
- *   instance so [close] calls `nativeDestroy` at most once even under repeated
- *   or concurrent calls, and never races with an in-flight [process] call.
+ * Lifetime & lock-free threading contract (Stage 4):
+ * - Replaces Stage 3's `synchronized(lock)` with a lock-free atomic handle-pinning
+ *   state ([callState]: bit 31 = closed flag, bits 0..30 = in-flight call count)
+ *   plus [AtomicLong] ownership of the raw pointer.
+ * - The Media3 audio thread owns all mutating DSP calls ([applyParams], [process],
+ *   [resetState], [readMeter], [resetMeter]) while UI/controller threads publish
+ *   updates solely through [DspParameterMailbox] (`AtomicReference` + version).
+ *   Therefore the audio thread never blocks on any mutex or waits on UI threads.
+ * - [close] may be called concurrently or repeatedly from any thread: it sets the
+ *   closed bit atomically and destroys the native handle exactly once, deferring
+ *   `nativeDestroy` until any in-flight call exits so use-after-free is impossible.
  * - Any operation called after [close] returns [RustDspBridge.STATUS_INVALID_HANDLE]
  *   (or `null` for [readMeter]) without touching the stale native handle.
- * - **Stage 4 concurrency prerequisite:** `synchronized(lock)` is safe for
- *   offline Stage 3 testing, but before Stage 4 wires this wrapper into Media3's
- *   audio callback thread, parameter/meter handoff must move to a lock-free
- *   slot inside Rust with read-side handle pinning so UI updates cannot block
- *   [process].
  * - [process] operates on interleaved Float32 samples in native byte order
  *   starting at byte offset 0 of a direct [ByteBuffer] (matching JNI
  *   `GetDirectBufferAddress`). Pass `buffer.slice()` if processing from a
@@ -357,61 +368,48 @@ class RustDspEngine internal constructor(
 ) : AutoCloseable {
 
     private val nativeHandle = AtomicLong(handle)
-    private val lock = Any()
+    private val callState = AtomicInteger(if (handle == 0L) CLOSED_BIT else 0)
     private val snapshotBuffer: ByteBuffer =
         ByteBuffer.allocateDirect(RustDspBridge.SNAPSHOT_V1_BYTE_SIZE).order(ByteOrder.LITTLE_ENDIAN)
     private val meterBuffer: ByteBuffer =
         ByteBuffer.allocateDirect(RustDspBridge.METER_V1_BYTE_SIZE).order(ByteOrder.LITTLE_ENDIAN)
 
     val isClosed: Boolean
-        get() = nativeHandle.get() == 0L
+        get() = (callState.get() and CLOSED_BIT) != 0 || nativeHandle.get() == 0L
 
     fun setEnabled(enabled: Boolean): Int {
-        if (nativeHandle.get() == 0L) return RustDspBridge.STATUS_INVALID_HANDLE
-        return synchronized(lock) {
-            val handle = nativeHandle.get()
-            if (handle == 0L) {
-                RustDspBridge.STATUS_INVALID_HANDLE
-            } else {
-                try {
-                    backend.setEnabled(handle, enabled)
-                } catch (_: LinkageError) {
-                    RustDspBridge.STATUS_NATIVE_UNAVAILABLE
-                }
+        return withPinnedHandle(RustDspBridge.STATUS_INVALID_HANDLE) { handle ->
+            try {
+                backend.setEnabled(handle, enabled)
+            } catch (_: LinkageError) {
+                RustDspBridge.STATUS_NATIVE_UNAVAILABLE
             }
         }
     }
 
     fun setGain(gain: Float): Int {
-        if (nativeHandle.get() == 0L) return RustDspBridge.STATUS_INVALID_HANDLE
+        if (isClosed) return RustDspBridge.STATUS_INVALID_HANDLE
         if (!gain.isFinite() || gain < RustDspBridge.MIN_GAIN || gain > RustDspBridge.MAX_GAIN) {
             return RustDspBridge.STATUS_INVALID_GAIN
         }
-        return synchronized(lock) {
-            val handle = nativeHandle.get()
-            if (handle == 0L) {
-                RustDspBridge.STATUS_INVALID_HANDLE
-            } else {
-                try {
-                    backend.setGain(handle, gain)
-                } catch (_: LinkageError) {
-                    RustDspBridge.STATUS_NATIVE_UNAVAILABLE
-                }
+        return withPinnedHandle(RustDspBridge.STATUS_INVALID_HANDLE) { handle ->
+            try {
+                backend.setGain(handle, gain)
+            } catch (_: LinkageError) {
+                RustDspBridge.STATUS_NATIVE_UNAVAILABLE
             }
         }
     }
 
     /**
-     * Validates, encodes, and atomically applies a full [RustDspParams] snapshot.
+     * Validates, encodes into the reusable direct snapshot buffer (zero allocation),
+     * and atomically applies a full [RustDspParams] snapshot.
      */
     fun applyParams(params: RustDspParams): Int {
-        if (nativeHandle.get() == 0L) return RustDspBridge.STATUS_INVALID_HANDLE
+        if (isClosed) return RustDspBridge.STATUS_INVALID_HANDLE
         if (!RustDspSnapshotCodec.isValid(params)) return RustDspBridge.STATUS_INVALID_SNAPSHOT
-        return synchronized(lock) {
-            val handle = nativeHandle.get()
-            if (handle == 0L) {
-                RustDspBridge.STATUS_INVALID_HANDLE
-            } else if (!RustDspSnapshotCodec.encodeInto(params, snapshotBuffer)) {
+        return withPinnedHandle(RustDspBridge.STATUS_INVALID_HANDLE) { handle ->
+            if (!RustDspSnapshotCodec.encodeInto(params, snapshotBuffer)) {
                 RustDspBridge.STATUS_INVALID_SNAPSHOT
             } else {
                 try {
@@ -427,23 +425,18 @@ class RustDspEngine internal constructor(
      * Applies a raw pre-encoded direct [ByteBuffer] snapshot (V1, 236 bytes).
      */
     fun applySnapshot(buffer: ByteBuffer?, byteLength: Int): Int {
-        if (nativeHandle.get() == 0L) return RustDspBridge.STATUS_INVALID_HANDLE
+        if (isClosed) return RustDspBridge.STATUS_INVALID_HANDLE
         if (buffer == null) return RustDspBridge.STATUS_NULL_BUFFER
         if (!buffer.isDirect) return RustDspBridge.STATUS_NOT_DIRECT_BUFFER
         if (byteLength != RustDspBridge.SNAPSHOT_V1_BYTE_SIZE) {
             return RustDspBridge.STATUS_INVALID_SNAPSHOT
         }
         if (buffer.capacity() < byteLength) return RustDspBridge.STATUS_BUFFER_TOO_SMALL
-        return synchronized(lock) {
-            val handle = nativeHandle.get()
-            if (handle == 0L) {
-                RustDspBridge.STATUS_INVALID_HANDLE
-            } else {
-                try {
-                    backend.applySnapshot(handle, buffer, byteLength)
-                } catch (_: LinkageError) {
-                    RustDspBridge.STATUS_NATIVE_UNAVAILABLE
-                }
+        return withPinnedHandle(RustDspBridge.STATUS_INVALID_HANDLE) { handle ->
+            try {
+                backend.applySnapshot(handle, buffer, byteLength)
+            } catch (_: LinkageError) {
+                RustDspBridge.STATUS_NATIVE_UNAVAILABLE
             }
         }
     }
@@ -453,22 +446,16 @@ class RustDspEngine internal constructor(
      * is closed, native linkage is unavailable, or decoding fails.
      */
     fun readMeter(): RustDspMeterSnapshot? {
-        if (nativeHandle.get() == 0L) return null
-        return synchronized(lock) {
-            val handle = nativeHandle.get()
-            if (handle == 0L) {
-                null
+        return withPinnedHandle(null) { handle ->
+            val status = try {
+                backend.readMeter(handle, meterBuffer, RustDspBridge.METER_V1_BYTE_SIZE)
+            } catch (_: LinkageError) {
+                RustDspBridge.STATUS_NATIVE_UNAVAILABLE
+            }
+            if (status == RustDspBridge.STATUS_OK) {
+                RustDspSnapshotCodec.decodeMeter(meterBuffer)
             } else {
-                val status = try {
-                    backend.readMeter(handle, meterBuffer, RustDspBridge.METER_V1_BYTE_SIZE)
-                } catch (_: LinkageError) {
-                    RustDspBridge.STATUS_NATIVE_UNAVAILABLE
-                }
-                if (status == RustDspBridge.STATUS_OK) {
-                    RustDspSnapshotCodec.decodeMeter(meterBuffer)
-                } else {
-                    null
-                }
+                null
             }
         }
     }
@@ -477,17 +464,11 @@ class RustDspEngine internal constructor(
      * Resets post-DSP meter accumulators (peak, RMS, clipping count, limiter min gain).
      */
     fun resetMeter(): Int {
-        if (nativeHandle.get() == 0L) return RustDspBridge.STATUS_INVALID_HANDLE
-        return synchronized(lock) {
-            val handle = nativeHandle.get()
-            if (handle == 0L) {
-                RustDspBridge.STATUS_INVALID_HANDLE
-            } else {
-                try {
-                    backend.resetMeter(handle)
-                } catch (_: LinkageError) {
-                    RustDspBridge.STATUS_NATIVE_UNAVAILABLE
-                }
+        return withPinnedHandle(RustDspBridge.STATUS_INVALID_HANDLE) { handle ->
+            try {
+                backend.resetMeter(handle)
+            } catch (_: LinkageError) {
+                RustDspBridge.STATUS_NATIVE_UNAVAILABLE
             }
         }
     }
@@ -496,27 +477,21 @@ class RustDspEngine internal constructor(
      * Clears filter delay lines, resets limiter/meter, and snaps smoothers to targets.
      */
     fun resetState(): Int {
-        if (nativeHandle.get() == 0L) return RustDspBridge.STATUS_INVALID_HANDLE
-        return synchronized(lock) {
-            val handle = nativeHandle.get()
-            if (handle == 0L) {
-                RustDspBridge.STATUS_INVALID_HANDLE
-            } else {
-                try {
-                    backend.resetState(handle)
-                } catch (_: LinkageError) {
-                    RustDspBridge.STATUS_NATIVE_UNAVAILABLE
-                }
+        return withPinnedHandle(RustDspBridge.STATUS_INVALID_HANDLE) { handle ->
+            try {
+                backend.resetState(handle)
+            } catch (_: LinkageError) {
+                RustDspBridge.STATUS_NATIVE_UNAVAILABLE
             }
         }
     }
 
     /**
      * Processes [sampleCount] interleaved Float32 samples in-place starting at
-     * byte offset 0 of [buffer].
+     * byte offset 0 of [buffer]. Lock-free and allocation-free.
      */
     fun process(buffer: ByteBuffer?, sampleCount: Int): Int {
-        if (nativeHandle.get() == 0L) return RustDspBridge.STATUS_INVALID_HANDLE
+        if (isClosed) return RustDspBridge.STATUS_INVALID_HANDLE
         if (sampleCount < 0) return RustDspBridge.STATUS_INVALID_SAMPLE_COUNT
         if (buffer == null) return RustDspBridge.STATUS_NULL_BUFFER
         if (!buffer.isDirect) return RustDspBridge.STATUS_NOT_DIRECT_BUFFER
@@ -529,11 +504,8 @@ class RustDspEngine internal constructor(
             return RustDspBridge.STATUS_UNALIGNED_FRAME_COUNT
         }
 
-        return synchronized(lock) {
-            val handle = nativeHandle.get()
-            if (handle == 0L) {
-                RustDspBridge.STATUS_INVALID_HANDLE
-            } else if (sampleCount == 0) {
+        return withPinnedHandle(RustDspBridge.STATUS_INVALID_HANDLE) { handle ->
+            if (sampleCount == 0) {
                 RustDspBridge.STATUS_OK
             } else {
                 try {
@@ -546,28 +518,74 @@ class RustDspEngine internal constructor(
     }
 
     override fun close() {
-        if (nativeHandle.get() == 0L) return
-        synchronized(lock) {
-            val handle = nativeHandle.getAndSet(0L)
-            if (handle != 0L) {
-                try {
-                    backend.destroy(handle)
-                } catch (_: LinkageError) {
-                    // Defensively avoid throwing during close if native linkage is missing.
+        while (true) {
+            val state = callState.get()
+            if ((state and CLOSED_BIT) != 0) {
+                if (state == CLOSED_BIT) {
+                    destroyHandleOnce()
                 }
+                return
+            }
+            val next = state or CLOSED_BIT
+            if (callState.compareAndSet(state, next)) {
+                if (next == CLOSED_BIT) {
+                    destroyHandleOnce()
+                }
+                return
             }
         }
+    }
+
+    private inline fun <T> withPinnedHandle(closedResult: T, block: (Long) -> T): T {
+        while (true) {
+            val state = callState.get()
+            if ((state and CLOSED_BIT) != 0) {
+                return closedResult
+            }
+            val next = state + 1
+            if ((next and CLOSED_BIT) != 0) {
+                return closedResult
+            }
+            if (callState.compareAndSet(state, next)) {
+                break
+            }
+        }
+        try {
+            val handle = nativeHandle.get()
+            if (handle == 0L) return closedResult
+            return block(handle)
+        } finally {
+            val after = callState.decrementAndGet()
+            if (after == CLOSED_BIT) {
+                destroyHandleOnce()
+            }
+        }
+    }
+
+    private fun destroyHandleOnce() {
+        val handle = nativeHandle.getAndSet(0L)
+        if (handle != 0L) {
+            try {
+                backend.destroy(handle)
+            } catch (_: LinkageError) {
+                // Defensively avoid throwing during close if native linkage is missing.
+            }
+        }
+    }
+
+    private companion object {
+        const val CLOSED_BIT = Int.MIN_VALUE
     }
 }
 
 /**
  * JNI bridge for the Shyntax Audio 2.0 Rust DSP engine (`libshyntax_rust_dsp.so`).
  *
- * Not wired into active playback yet (Stage 3): when the native library is absent
- * (non-arm64 devices, JVM unit tests, or stripped builds), [status] reports
- * [NativeLoadStatus.Unavailable] and [createEngine] returns `null` without
- * throwing or touching any `external` method so the existing Kotlin audio path
- * continues unaffected.
+ * Wired into active Media3 playback via [RustDspAudioProcessor] and [DspEngineCoordinator]
+ * (Stage 4): when the native library is absent (non-arm64 devices, JVM unit tests,
+ * or stripped builds), [status] reports [NativeLoadStatus.Unavailable] and
+ * [createEngine] returns `null` without throwing or touching any `external` method
+ * so the existing Kotlin/Android audio path takes over automatically.
  */
 object RustDspBridge {
 
@@ -693,6 +711,8 @@ object RustDspBridge {
         val handle = try {
             backend.create(sampleRate, channels)
         } catch (_: LinkageError) {
+            0L
+        } catch (_: RuntimeException) {
             0L
         }
         if (handle == 0L) {

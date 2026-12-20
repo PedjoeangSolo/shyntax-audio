@@ -5,14 +5,19 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
@@ -37,13 +42,75 @@ fun HiResAudioDialog(
     fileInfo: AudioFileInfo,
     outputs: List<AudioOutputInfo>,
     onRefresh: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    dspStatus: DspRuntimeStatus = DspRuntimeState.uiStatus,
+    onSelectDspMode: (DspProcessingMode) -> Unit = {}
 ) {
+    LaunchedEffect(Unit) {
+        AudioEffectsBridge.probeNativeStatus()
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Advanced Audio Analyzer", color = Color(0xFF62D9FF)) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 560.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(9.dp)
+            ) {
+                Text("STATUS DSP NATIVE (RUST)", color = Color(0xFF62D9FF), style = MaterialTheme.typography.labelMedium)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    DspProcessingMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = dspStatus.requestedMode == mode,
+                            onClick = { onSelectDspMode(mode) },
+                            label = { Text(mode.label, maxLines = 1) }
+                        )
+                    }
+                }
+                InfoRow("Mode diminta", dspStatus.requestedMode.label)
+                InfoRow("Mode aktif aktual", dspStatus.effectiveMode.label)
+                InfoRow(
+                    "Library native",
+                    when (dspStatus.nativeLibraryStatus) {
+                        null -> "Belum diperiksa"
+                        is NativeLoadStatus.Available -> "Ter-load (Tersedia)"
+                        is NativeLoadStatus.Unavailable -> "Gagal load"
+                    }
+                )
+                val unavailableReason = (dspStatus.nativeLibraryStatus as? NativeLoadStatus.Unavailable)?.reason
+                if (!unavailableReason.isNullOrBlank()) {
+                    Text(
+                        "Alasan load: $unavailableReason",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFFFFC168)
+                    )
+                }
+                InfoRow("Format PCM", dspStatus.formatLabel)
+                InfoRow("Fallback aktif", if (dspStatus.fallbackActive) "Ya (ke Legacy)" else "Tidak")
+                InfoRow(
+                    "Efek sesi Android",
+                    when {
+                        dspStatus.legacyEqAllowed && dspStatus.legacyDspAllowed -> "Diizinkan (Legacy)"
+                        dspStatus.effectiveMode == EffectiveDspMode.NATIVE -> "Nonaktif (digantikan Rust)"
+                        else -> "Nonaktif (Bypass)"
+                    }
+                )
+                Text(
+                    dspStatus.statusReason,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (dspStatus.fallbackActive) Color(0xFFFFC168) else Color.LightGray
+                )
+                if (dspStatus.effectiveMode == EffectiveDspMode.NATIVE) {
+                    Text(
+                        "Saat Native aktif: EQ, Preamp, Stereo Width, dan Limiter dijalankan oleh Rust. Efek sesi Android legacy (Bass Boost, Treble, Loudness, Reverb) dinonaktifkan sementara agar tidak terjadi efek ganda atau lonjakan puncak sesudah limiter.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color.LightGray
+                    )
+                }
+                HorizontalDivider()
                 Text("INFORMASI FILE", color = Color(0xFF62D9FF), style = MaterialTheme.typography.labelMedium)
                 InfoRow("Codec / MIME", fileInfo.mimeType)
                 InfoRow("Profil sumber", when (fileInfo.mimeType.lowercase()) {
@@ -87,7 +154,12 @@ fun HiResAudioDialog(
                 )
             }
         },
-        confirmButton = { TextButton(onClick = onRefresh) { Text("Perbarui") } },
+        confirmButton = {
+            TextButton(onClick = {
+                AudioEffectsBridge.probeNativeStatus()
+                onRefresh()
+            }) { Text("Perbarui") }
+        },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Tutup") } },
         shape = RoundedCornerShape(20.dp)
     )
