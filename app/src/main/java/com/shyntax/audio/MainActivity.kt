@@ -32,6 +32,7 @@ import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -129,6 +130,8 @@ class MainActivity : ComponentActivity() {
     // start screen is not decided while `tracks` is still empty only
     // because the restore has not finished yet.
     private var libraryRestoreFinished by mutableStateOf(false)
+    private var libraryRestoreJob: Job? = null
+    private var libraryRestoreGeneration = 0L
     private val playbackQueue = mutableStateListOf<Track>()
     private val recentTrackUris = mutableStateListOf<String>()
     private var abRepeatStart by mutableStateOf<Long?>(null)
@@ -228,6 +231,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private val picker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isEmpty()) return@registerForActivityResult
         uris.forEach { uri ->
             runCatching {
                 contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -272,7 +276,9 @@ class MainActivity : ComponentActivity() {
             controller?.let { registerPlaybackListener(it) }
             // Keep an existing MediaSession queue intact. Restore the last track only
             // when the service/player was recreated and its queue is empty.
-            if (controller?.mediaItemCount == 0) restoreLastPlayback()
+            if (controller?.mediaItemCount == 0 && pendingControllerActions.isEmpty()) {
+                scheduleRestoreLastPlayback()
+            }
             val connected = controller
             if (connected != null && pendingControllerActions.isNotEmpty()) {
                 val actions = pendingControllerActions.toList()
@@ -441,7 +447,11 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
-        lifecycleScope.launch { delay(700); requestMusicScan() }
+        lifecycleScope.launch {
+            delay(700)
+            libraryRestoreJob?.join()
+            requestMusicScan()
+        }
     }
 
     private fun requestMusicScan(force: Boolean = false) {
@@ -471,7 +481,9 @@ class MainActivity : ComponentActivity() {
     private fun scanMediaLibrary(treeUri: Uri, isNewFolder: Boolean = false) {
         scanStatus = "Memindai folder musik yang dipilih…"
         lifecycleScope.launch {
+            libraryRestoreJob?.join()
             scanMutex.withLock {
+            scanStatus = "Memindai folder musik yang dipilih…"
             val existingTracks = tracks.toList()
             val prefs = getSharedPreferences("shyntax_music_folder", MODE_PRIVATE)
             val oldScanned = prefs.getStringSet("scanned_track_uris", emptySet()).orEmpty().toSet()
@@ -844,7 +856,9 @@ class MainActivity : ComponentActivity() {
             if (isFirstConnection) {
                 registerPlaybackListener(connected)
                 applyPlaybackParameters()
-                if (connected.mediaItemCount == 0) restoreLastPlayback()
+                if (connected.mediaItemCount == 0 && pendingControllerActions.isEmpty()) {
+                    scheduleRestoreLastPlayback()
+                }
             }
             val actions = pendingControllerActions.toList()
             pendingControllerActions.clear()
@@ -855,51 +869,88 @@ class MainActivity : ComponentActivity() {
     private fun togglePlayback() {
         withController { current ->
             if (current.mediaItemCount == 0) {
-                val savedUri = getSharedPreferences("shyntax_playback_state", MODE_PRIVATE).getString("last_uri", null)
-                if (savedUri != null) {
-                    restoreLastPlayback()
-                    current.play()
-                } else if (tracks.isNotEmpty()) playTrack(0)
+                scheduleRestoreLastPlayback(forcePlay = true)
                 return@withController
             }
             if (current.isPlaying) current.pause() else current.play()
         }
     }
 
-    private fun restoreLastPlayback() {
+    private fun scheduleRestoreLastPlayback(forcePlay: Boolean = false) {
+        val savedUri = getSharedPreferences("shyntax_playback_state", MODE_PRIVATE)
+            .getString("last_uri", null)
+        if (savedUri.isNullOrBlank()) {
+            if (!forcePlay) return
+            if (libraryRestoreFinished) {
+                if (tracks.isNotEmpty()) playTrack(0)
+                return
+            }
+            lifecycleScope.launch {
+                libraryRestoreJob?.join()
+                val player = controller ?: return@launch
+                if (player.mediaItemCount == 0 && tracks.isNotEmpty()) playTrack(0)
+            }
+            return
+        }
+        if (libraryRestoreFinished) {
+            val restored = restoreLastPlayback(forcePlay = forcePlay)
+            if (!restored && forcePlay && tracks.isNotEmpty()) playTrack(0)
+            return
+        }
+        lifecycleScope.launch {
+            libraryRestoreJob?.join()
+            val player = controller ?: return@launch
+            if (player.mediaItemCount == 0) {
+                val restored = restoreLastPlayback(forcePlay = forcePlay)
+                if (!restored && forcePlay && tracks.isNotEmpty()) playTrack(0)
+            } else if (forcePlay && !player.isPlaying) {
+                player.play()
+            }
+        }
+    }
+
+    private fun restoreLastPlayback(forcePlay: Boolean = false): Boolean {
         val prefs = getSharedPreferences("shyntax_playback_state", MODE_PRIVATE)
-        val uriText = prefs.getString("last_uri", null) ?: return
-        val uri = runCatching { Uri.parse(uriText) }.getOrNull() ?: return
+        val uriText = prefs.getString("last_uri", null) ?: return false
+        val uri = runCatching { Uri.parse(uriText) }.getOrNull() ?: return false
         // A saved folder (SAF) item whose permission was revoked can never play again;
         // drop it instead of preparing an unreadable item on every launch.
         if (uriText.contains("/document/") || uriText.contains("/tree/")) {
             val readable = runCatching { contentResolver.openInputStream(uri)?.use { } }.isSuccess
             if (!readable) {
                 prefs.edit().remove("last_uri").apply()
-                return
+                return false
             }
         }
         val savedPosition = prefs.getLong("last_position", 0L).coerceAtLeast(0L)
         val shouldResume = prefs.getBoolean("was_playing", false)
-        val track = tracks.firstOrNull { it.uri == uri }
+        val track = tracks.firstOrNull { it.uri == uri || it.uri.toString() == uriText }
+        val resolvedTitle = LibraryCache.resolvePlaybackTitle(
+            matchedTitle = track?.title,
+            fallbackLastPathSegment = uri.lastPathSegment
+        )
         val metadata = MediaMetadata.Builder()
-            .setTitle(track?.title ?: uri.lastPathSegment ?: "SHYNTAX AUDIO")
+            .setTitle(resolvedTitle)
             .setArtist(track?.artist ?: "")
             .setAlbumTitle(track?.album ?: "")
             .build()
         val item = MediaItem.Builder().setUri(uri).setMediaMetadata(metadata).build()
-        val player = controller ?: return
+        val player = controller ?: return false
+        currentTitle = resolvedTitle
         player.setMediaItem(item, savedPosition)
         playbackQueue.clear()
         track?.let {
             playbackQueue.add(it)
-            currentTrackIndex = tracks.indexOfFirst { saved -> saved.uri == uri }.coerceAtLeast(0)
+            currentTrackIndex = tracks.indexOfFirst { saved ->
+                saved.uri == uri || saved.uri.toString() == uriText
+            }.coerceAtLeast(0)
             loadLyricsForCurrentTrack()
             loadArtwork(it.uri, it.album, it.artist)
             refreshAudioInfo(it.uri)
         }
         player.prepare()
-        if (shouldResume) player.play() else player.pause()
+        if (forcePlay || shouldResume) player.play() else player.pause()
+        return true
     }
 
     private fun applyPlaybackParameters() {
@@ -1109,44 +1160,94 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun restoreLibrary() {
-        // SharedPreferences access is lightweight; metadata extraction is not.
-        // Copy the URI set before leaving the main thread, then read tags on IO.
-        val saved = getSharedPreferences(PREFS, MODE_PRIVATE)
-            .getStringSet(TRACK_URIS, emptySet())
-            .orEmpty()
-            .toList()
+    private fun mergeRestoredTracks(restored: List<Track>) {
+        // Merge instead of replacing: a user may import files while restore is running.
+        val existingUris = tracks.mapTo(mutableSetOf()) { it.uri.toString() }
+        restored.forEach { track ->
+            if (existingUris.add(track.uri.toString())) tracks.add(track)
+        }
+    }
 
-        if (saved.isEmpty()) {
+    private fun restoreLibrary() {
+        libraryRestoreJob?.cancel()
+        val generation = ++libraryRestoreGeneration
+        val cacheFile = LibraryCacheStore.cacheFile(this)
+        val libraryPrefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        val folderPrefs = getSharedPreferences("shyntax_music_folder", MODE_PRIVATE)
+        val legacyTrackUris = libraryPrefs.getStringSet(TRACK_URIS, emptySet()).orEmpty().toList()
+        val legacyScannedUris = folderPrefs.getStringSet("scanned_track_uris", emptySet()).orEmpty().toList()
+
+        // Fast path for a genuinely empty library: finish synchronously so cold
+        // start lands immediately on EmptyLibrary without a loading flash.
+        if (!cacheFile.exists() && legacyTrackUris.isEmpty() && legacyScannedUris.isEmpty()) {
+            libraryRestoreJob = null
             libraryRestoreFinished = true
             return
         }
 
-        lifecycleScope.launch {
+        libraryRestoreFinished = false
+        scanStatus = "Memuat perpustakaan dari penyimpanan…"
+        libraryRestoreJob = lifecycleScope.launch {
             try {
-                val restored = withContext(Dispatchers.IO) {
-                    saved.mapNotNull { value ->
-                        val uri = runCatching { Uri.parse(value) }.getOrNull() ?: return@mapNotNull null
-                        runCatching { readTrack(uri) }.getOrNull()
-                    }
+                val plan = withContext(Dispatchers.IO) {
+                    val cacheResult = LibraryCacheStore.readFile(cacheFile)
+                    LibraryCache.planRestore(
+                        cacheResult = cacheResult,
+                        legacyTrackUris = legacyTrackUris,
+                        legacyScannedUris = legacyScannedUris
+                    )
                 }
 
-                // Merge instead of replacing: a user may import files while restore is running.
-                val existingUris = tracks.mapTo(mutableSetOf()) { it.uri.toString() }
-                restored.forEach { track ->
-                    if (existingUris.add(track.uri.toString())) tracks.add(track)
+                when (plan) {
+                    LibraryRestorePlan.Empty -> {
+                        if (tracks.isEmpty()) {
+                            scanStatus = "Menyiapkan pemindaian musik…"
+                        }
+                    }
+                    is LibraryRestorePlan.FromCache -> {
+                        val restored = withContext(Dispatchers.IO) {
+                            plan.tracks.mapNotNull { it.toTrack() }
+                        }
+                        mergeRestoredTracks(restored)
+                        scanStatus = if (tracks.isNotEmpty()) {
+                            "Perpustakaan dimuat dari penyimpanan. Tekan Rescan jika ingin mencari lagu baru."
+                        } else {
+                            "Menyiapkan pemindaian musik…"
+                        }
+                    }
+                    is LibraryRestorePlan.MigrateLegacy -> {
+                        scanStatus = "Memuat metadata pustaka (${plan.uris.size} lagu)…"
+                        val restored = withContext(Dispatchers.IO) {
+                            plan.uris.mapNotNull { value ->
+                                val uri = runCatching { Uri.parse(value) }.getOrNull() ?: return@mapNotNull null
+                                runCatching { readTrack(uri) }.getOrNull()
+                            }
+                        }
+                        mergeRestoredTracks(restored)
+                        if (tracks.isNotEmpty()) {
+                            saveLibrary()
+                            scanStatus = "Perpustakaan dimuat dari penyimpanan. Tekan Rescan jika ingin mencari lagu baru."
+                        } else {
+                            scanStatus = "Menyiapkan pemindaian musik…"
+                        }
+                    }
                 }
             } finally {
                 // Even if the restore fails, the start screen must be
                 // decided from whatever library there is, not wait forever.
-                libraryRestoreFinished = true
+                // Ignore stale completion if a newer restoreLibrary() replaced this job.
+                if (generation == libraryRestoreGeneration) {
+                    libraryRestoreFinished = true
+                }
             }
         }
     }
 
     private fun saveLibrary() {
+        val snapshot = tracks.toList()
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-            .putStringSet(TRACK_URIS, tracks.map { it.uri.toString() }.toSet()).apply()
+            .putStringSet(TRACK_URIS, snapshot.map { it.uri.toString() }.toSet()).apply()
+        LibraryCacheStore.saveTracksAsync(this, snapshot)
     }
 
     private fun restorePlayHistory() {
@@ -1255,6 +1356,23 @@ private fun EmptyLibrary(onChooseMusicFolder: () -> Unit, onImport: () -> Unit) 
 }
 
 @Composable
+private fun LoadingLibrary() {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 18.dp)
+    ) {
+        Icon(Icons.Default.LibraryMusic, null, tint = Ice, modifier = Modifier.size(54.dp))
+        Spacer(Modifier.height(12.dp))
+        Text("Memuat perpustakaan…", color = Color.White, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "Membaca daftar lagu yang tersimpan.",
+            color = Color.LightGray, fontSize = 12.sp, textAlign = TextAlign.Center
+        )
+    }
+}
+
+@Composable
 private fun AudioHome(
     tracks: List<Track>, libraryRestoreFinished: Boolean, recentTrackUris: List<String>, title: String, playing: Boolean, position: Long, duration: Long,
     playingTrackIndex: Int, shuffleEnabled: Boolean, repeatMode: Int,
@@ -1313,7 +1431,15 @@ private fun AudioHome(
             showLibraryChoice = tracks.isEmpty()
         }
     }
-    val showLibrary = showLibraryChoice ?: (libraryRestoreFinished && tracks.isEmpty())
+    val showLibrary = LibraryCache.shouldOpenLibraryOnStart(
+        userChoice = showLibraryChoice,
+        restoreFinished = libraryRestoreFinished,
+        trackCount = tracks.size
+    )
+    val libraryDisplayState = LibraryCache.resolveDisplayState(
+        trackCount = tracks.size,
+        restoreFinished = libraryRestoreFinished
+    )
     var tab by remember { mutableStateOf("Beranda") }
     var query by remember { mutableStateOf("") }
     var groupFilter by remember { mutableStateOf<String?>(null) }
@@ -1673,22 +1799,25 @@ private fun AudioHome(
                 Category("Riwayat", Icons.Default.History, Color(0xFF607D8B), "") { tab = "Riwayat"; groupFilter = null }
             )
             LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                if (tracks.isEmpty()) item {
-                    EmptyLibrary(onChooseMusicFolder = onChooseMusicFolder, onImport = onImport)
-                }
-                // With no songs yet the category list is all zeroes and dead ends,
-                // so the empty state above stands alone until the first scan lands.
-                items(if (tracks.isEmpty()) emptyList() else categories) { category ->
-                    Row(
-                        Modifier.fillMaxWidth().clickable { category.action() }.padding(vertical = 9.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(Modifier.size(46.dp).background(category.color, androidx.compose.foundation.shape.CircleShape), contentAlignment = Alignment.Center) {
-                            Icon(category.icon, null, tint = Color.White, modifier = Modifier.size(24.dp))
+                when (libraryDisplayState) {
+                    LibraryDisplayState.LOADING -> item { LoadingLibrary() }
+                    LibraryDisplayState.EMPTY -> item {
+                        EmptyLibrary(onChooseMusicFolder = onChooseMusicFolder, onImport = onImport)
+                    }
+                    // With no songs yet the category list is all zeroes and dead ends,
+                    // so the empty or loading state above stands alone until tracks land.
+                    LibraryDisplayState.FILLED -> items(categories) { category ->
+                        Row(
+                            Modifier.fillMaxWidth().clickable { category.action() }.padding(vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(Modifier.size(46.dp).background(category.color, androidx.compose.foundation.shape.CircleShape), contentAlignment = Alignment.Center) {
+                                Icon(category.icon, null, tint = Color.White, modifier = Modifier.size(24.dp))
+                            }
+                            Spacer(Modifier.width(16.dp))
+                            Text(category.label, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                            if (category.count.isNotBlank()) Text(category.count, color = MutedText, fontSize = 11.sp)
                         }
-                        Spacer(Modifier.width(16.dp))
-                        Text(category.label, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                        if (category.count.isNotBlank()) Text(category.count, color = MutedText, fontSize = 11.sp)
                     }
                 }
             }
@@ -1715,7 +1844,11 @@ private fun AudioHome(
                                 }
                             }
                         }
-                        if (tracks.isEmpty()) item { Text("Belum ada lagu di pustaka.", color = Color.LightGray, modifier = Modifier.padding(18.dp)) }
+                        if (libraryDisplayState == LibraryDisplayState.LOADING) {
+                            item { LoadingLibrary() }
+                        } else if (tracks.isEmpty()) {
+                            item { Text("Belum ada lagu di pustaka.", color = Color.LightGray, modifier = Modifier.padding(18.dp)) }
+                        }
                     }
                 }
             } else if (currentPlaylist != null) {
@@ -1842,9 +1975,13 @@ private fun AudioHome(
                     Text("Tidak ada folder di sini.", color = Color.LightGray, modifier = Modifier.padding(18.dp))
                 }
             }
-        } else if (tracks.isEmpty()) {
+        } else if (libraryDisplayState != LibraryDisplayState.FILLED) {
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                EmptyLibrary(onChooseMusicFolder = onChooseMusicFolder, onImport = onImport)
+                if (libraryDisplayState == LibraryDisplayState.LOADING) {
+                    LoadingLibrary()
+                } else {
+                    EmptyLibrary(onChooseMusicFolder = onChooseMusicFolder, onImport = onImport)
+                }
             }
         } else if (tab in listOf("Album", "Artis", "Artis Album", "Aliran", "Tahun", "Komposer", "Folder") && groupFilter == null && !favoritesOnly) {
             val groups = when (tab) {
