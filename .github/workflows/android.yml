@@ -157,12 +157,23 @@ jobs:
 
           echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
 
+      - name: Build Rust DSP native library (arm64-v8a)
+        shell: bash
+        run: NDK_PATH="$ANDROID_HOME/ndk/26.1.10909125" bash scripts/build-rust-dsp.sh
+
       - name: Build debug and signed release APKs
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --stacktrace
+
+      - name: Verify Rust DSP native library in APKs
+        shell: bash
+        run: |
+          bash scripts/verify-native-in-apk.sh \
+            app/build/outputs/apk/debug/app-debug.apk \
+            app/build/outputs/apk/release/app-release.apk
 
       - name: Upload signed release APK
         uses: actions/upload-artifact@v4

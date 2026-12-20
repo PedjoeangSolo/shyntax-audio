@@ -71,8 +71,16 @@ jobs:
         with:
           gradle-version: "8.9"
 
+      - name: Build Rust DSP native library (arm64-v8a)
+        shell: bash
+        run: NDK_PATH="$ANDROID_HOME/ndk/26.1.10909125" bash scripts/build-rust-dsp.sh
+
       - name: Build signed release APK
         run: gradle :app:assembleRelease --stacktrace
+
+      - name: Verify Rust DSP native library in release APK
+        shell: bash
+        run: bash scripts/verify-native-in-apk.sh app/build/outputs/apk/release/app-release.apk
 
       - name: Verify APK signature
         run: |

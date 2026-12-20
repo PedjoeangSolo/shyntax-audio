@@ -1,0 +1,19 @@
+[package]
+name = "shyntax_rust_dsp"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Stage 2 Rust/JNI toolchain prototype for Shyntax Audio 2.0"
+
+[lib]
+name = "shyntax_rust_dsp"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jni = "=0.21.1"
+
+[profile.release]
+# Keep panic = "unwind" (the default) so std::panic::catch_unwind works across JNI.
+opt-level = 3
+lto = true
+codegen-units = 1

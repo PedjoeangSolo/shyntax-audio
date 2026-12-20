@@ -1,0 +1,11 @@
+# Rust build outputs (rust-dsp/Cargo.lock is intentionally tracked)
+/rust-dsp/target/
+
+# Generated native shared libraries staged for Android packaging
+/app/src/main/jniLibs/**/*.so
+
+# Local Gradle / Android build outputs
+/.gradle/
+/build/
+/app/build/
+/local.properties
