@@ -57,6 +57,9 @@ class SoundEngineNavigationTest {
 
     @After
     fun tearDown() {
+        // Bukti watchdog dicetak di sini, di thread tes, supaya exception
+        // 60 detiknya tidak menelan diagnostiknya.
+        FrameDiagnostics.stopAndReport()
         scenario?.close()
         scenario = null
         launched = null
@@ -82,6 +85,9 @@ class SoundEngineNavigationTest {
             composeRule.onAllNodesWithText("Belum ada lagu").fetchSemanticsNodes().isEmpty()
         }
         composeRule.waitForIdle()
+        // Aplikasi sudah settled; mulai merekam penulisan state dan pasang
+        // watchdog sebelum navigasi ke Mesin Suara. Lihat FrameDiagnostics.
+        FrameDiagnostics.start(javaClass.simpleName, launched!!)
         // The clock stays auto-advancing on purpose. Runs #233-#236 froze
         // it after launch and stepped advanceTimeBy() after most clicks,
         // and that harness, not the screen, produced every failure: the
