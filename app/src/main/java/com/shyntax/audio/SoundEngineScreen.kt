@@ -34,8 +34,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
-import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -142,37 +140,41 @@ fun SoundEngineScreen(
             }
         }
 
-        TabRow(
-            selectedTabIndex = safeTab,
-            containerColor = ShyntaxBackground,
-            contentColor = ShyntaxIce
-        ) {
-            Tab(
-                selected = safeTab == 0,
-                onClick = { onSelectTab(0) },
-                modifier = Modifier.testTag(ShyntaxTestTags.SOUND_ENGINE_TAB_ENGINE),
-                text = {
+        // Static tab bar instead of Material3 TabRow. The TabRow indicator
+        // animation never reached idle under Robolectric on some runs
+        // (60 s AppNotIdleException, CI 50641770385 and 50643221706), and a
+        // two-tab switch does not need an animated indicator to read clearly.
+        Row(modifier = Modifier.fillMaxWidth()) {
+            listOf(
+                Triple("Mesin", 0, ShyntaxTestTags.SOUND_ENGINE_TAB_ENGINE),
+                Triple("Diagnostik", 1, ShyntaxTestTags.SOUND_ENGINE_TAB_DIAGNOSTICS)
+            ).forEach { (label, index, tag) ->
+                val selected = safeTab == index
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .clickable { onSelectTab(index) }
+                        .testTag(tag),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Bottom
+                ) {
                     Text(
-                        text = "Mesin",
+                        text = label,
+                        color = if (selected) ShyntaxIce else ShyntaxMuted,
                         fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                        maxLines = 1,
+                        modifier = Modifier.padding(vertical = 12.dp)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(2.dp)
+                            .background(if (selected) ShyntaxIce else ShyntaxBorder)
                     )
                 }
-            )
-            Tab(
-                selected = safeTab == 1,
-                onClick = { onSelectTab(1) },
-                modifier = Modifier.testTag(ShyntaxTestTags.SOUND_ENGINE_TAB_DIAGNOSTICS),
-                text = {
-                    Text(
-                        text = "Diagnostik",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1
-                    )
-                }
-            )
+            }
         }
 
         Column(
