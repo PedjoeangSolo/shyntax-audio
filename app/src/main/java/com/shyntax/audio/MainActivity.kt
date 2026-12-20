@@ -1,6 +1,7 @@
 package com.shyntax.audio
 
 import android.content.ComponentName
+import android.content.SharedPreferences
 import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
@@ -154,7 +155,8 @@ class MainActivity : ComponentActivity() {
     private var playbackSpeed by mutableFloatStateOf(1f)
     private var pitchSemitones by mutableIntStateOf(0)
     private var showVisualizer by mutableStateOf(false)
-    private var visualizerEngine: AudioVisualizerEngine? = null
+    private var visualizerController: AudioVisualizerController? = null
+    private var audioSessionPrefListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
     private var visualizerWave by mutableStateOf(FloatArray(0))
     private var visualizerFft by mutableStateOf(FloatArray(0))
     private var visualizerStatus by mutableStateOf("Visualizer belum dimulai")
@@ -163,7 +165,7 @@ class MainActivity : ComponentActivity() {
     private var visualizerQuality by mutableIntStateOf(64)
     private val audioPermissionLauncher = registerForActivityResult(RequestPermission()) { granted ->
         if (granted) startVisualizerCapture()
-        else visualizerStatus = "Izin Audio ditolak. Izinkan RECORD_AUDIO untuk membaca visualizer."
+        else visualizerStatus = AudioVisualizerController.STATUS_PERMISSION_DENIED
     }
     private val scanMutex = Mutex()
     private val pendingControllerActions = mutableListOf<(MediaController) -> Unit>()
@@ -211,8 +213,14 @@ class MainActivity : ComponentActivity() {
             lifecycleScope.launch(Dispatchers.IO) {
                 val result = AppBackupManager.restore(this@MainActivity, uri)
                 withContext(Dispatchers.Main) {
-                    backupStatus = result.fold({ "Pemulihan berhasil. Tutup dan buka ulang aplikasi agar semua pengaturan diterapkan." }, { "Restore gagal: ${it.message}" })
-                    if (result.isSuccess) restoreLibrary()
+                    backupStatus = result.fold(
+                        { "Pemulihan berhasil. Pengaturan EQ/DSP disinkronkan; perubahan resampler berlaku pada track berikutnya atau buka ulang aplikasi." },
+                        { "Restore gagal: ${it.message}" }
+                    )
+                    if (result.isSuccess) {
+                        reloadUiPreferencesAfterRestore()
+                        restoreLibrary()
+                    }
                 }
             }
         }
@@ -267,6 +275,30 @@ class MainActivity : ComponentActivity() {
         visualizerMode = visualPrefs.getString("mode", "Waveform") ?: "Waveform"
         visualizerFps = visualPrefs.getInt("fps", 30).coerceIn(15, 60)
         visualizerQuality = visualPrefs.getInt("quality", 64).coerceIn(32, 128)
+        visualizerController = AudioVisualizerController(
+            initialFps = visualizerFps,
+            hasRecordAudioPermission = {
+                checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            },
+            onFrame = { wave, fft ->
+                visualizerWave = wave
+                visualizerFft = fft
+            },
+            onStatusChange = { status ->
+                visualizerStatus = status
+            }
+        )
+        val audioSessionPrefs = getSharedPreferences(AudioEffectSettingsStore.AUDIO_PREFS, MODE_PRIVATE)
+        val sessionListener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
+            if (key == AudioEffectSettingsStore.KEY_AUDIO_SESSION_ID || key == null) {
+                val nextSessionId = prefs.getInt(AudioEffectSettingsStore.KEY_AUDIO_SESSION_ID, 0)
+                runOnUiThread {
+                    visualizerController?.onSessionChanged(nextSessionId)
+                }
+            }
+        }
+        audioSessionPrefListener = sessionListener
+        audioSessionPrefs.registerOnSharedPreferenceChangeListener(sessionListener)
         val playbackPrefs = getSharedPreferences("shyntax_playback", MODE_PRIVATE)
         playbackSpeed = playbackPrefs.getFloat("speed", 1f).coerceIn(0.5f, 2f)
         pitchSemitones = playbackPrefs.getInt("pitch", 0).coerceIn(-12, 12)
@@ -373,9 +405,9 @@ class MainActivity : ComponentActivity() {
                     visualizerMode = visualizerMode, visualizerWave = visualizerWave, visualizerFft = visualizerFft,
                     visualizerFps = visualizerFps, visualizerQuality = visualizerQuality, visualizerStatus = visualizerStatus,
                     onStartVisualizer = { requestVisualizerPermission() },
-                    onStopVisualizer = { visualizerEngine?.stop(); visualizerStatus = "Visualizer dijeda" },
+                    onStopVisualizer = { visualizerController?.stop() },
                     onVisualizerMode = { visualizerMode = it; getSharedPreferences("shyntax_visualizer", MODE_PRIVATE).edit().putString("mode", it).apply() },
-                    onVisualizerFps = { visualizerFps = it; getSharedPreferences("shyntax_visualizer", MODE_PRIVATE).edit().putInt("fps", it).apply(); visualizerEngine?.setFrameRate(it) },
+                    onVisualizerFps = { visualizerFps = it; getSharedPreferences("shyntax_visualizer", MODE_PRIVATE).edit().putInt("fps", it).apply(); visualizerController?.setFrameRate(it) },
                     onVisualizerQuality = { visualizerQuality = it; getSharedPreferences("shyntax_visualizer", MODE_PRIVATE).edit().putInt("quality", it).apply() },
                     dspBass = dspBass, dspTreble = dspTreble, dspWidth = dspWidth, dspLoudness = dspLoudness, reverb = reverbSettings,
                     limiterEnabled = limiterEnabled,
@@ -977,22 +1009,24 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startVisualizerCapture() {
-        val sessionId = getSharedPreferences("shyntax_audio", MODE_PRIVATE).getInt("audio_session_id", 0)
-        if (sessionId <= 0) {
-            visualizerStatus = "Sesi audio belum tersedia. Putar lagu terlebih dahulu."
-            return
-        }
-        runCatching {
-            visualizerEngine?.stop()
-            visualizerEngine = AudioVisualizerEngine(sessionId, visualizerFps) { wave, fft ->
-                visualizerWave = wave
-                visualizerFft = fft
-            }
-            visualizerEngine?.start()
-            visualizerStatus = "Terhubung ke sesi audio"
-        }.onFailure {
-            visualizerStatus = "Visualizer tidak tersedia: ${it.message ?: "efek audio ditolak perangkat"}"
-        }
+        val sessionId = getSharedPreferences(AudioEffectSettingsStore.AUDIO_PREFS, MODE_PRIVATE)
+            .getInt(AudioEffectSettingsStore.KEY_AUDIO_SESSION_ID, 0)
+        visualizerController?.setFrameRate(visualizerFps)
+        visualizerController?.start(sessionId)
+    }
+
+    private fun reloadUiPreferencesAfterRestore() {
+        limiterEnabled = AudioEffectSettingsStore.loadLimiterEnabled(this)
+        loadAudioEffectSettings()
+        val visualPrefs = getSharedPreferences("shyntax_visualizer", MODE_PRIVATE)
+        visualizerMode = visualPrefs.getString("mode", "Waveform") ?: "Waveform"
+        visualizerFps = visualPrefs.getInt("fps", 30).coerceIn(15, 60)
+        visualizerQuality = visualPrefs.getInt("quality", 64).coerceIn(32, 128)
+        visualizerController?.setFrameRate(visualizerFps)
+        val playbackPrefs = getSharedPreferences("shyntax_playback", MODE_PRIVATE)
+        playbackSpeed = playbackPrefs.getFloat("speed", 1f).coerceIn(0.5f, 2f)
+        pitchSemitones = playbackPrefs.getInt("pitch", 0).coerceIn(-12, 12)
+        applyPlaybackParameters()
     }
 
     private fun loadAudioEffectSettings() {
@@ -1326,7 +1360,13 @@ class MainActivity : ComponentActivity() {
             (getSystemService(AUDIO_SERVICE) as AudioManager).unregisterAudioDeviceCallback(it)
         }
         // EQ/DSP engines are owned by PlaybackService so they stay alive during background playback.
-        visualizerEngine?.stop()
+        audioSessionPrefListener?.let { listener ->
+            getSharedPreferences(AudioEffectSettingsStore.AUDIO_PREFS, MODE_PRIVATE)
+                .unregisterOnSharedPreferenceChangeListener(listener)
+        }
+        audioSessionPrefListener = null
+        visualizerController?.release()
+        visualizerController = null
         controller?.release()
         super.onDestroy()
     }

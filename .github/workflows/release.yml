@@ -2,6 +2,11 @@ name: Release SHYNTAX AUDIO
 
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (required, must start with 'v', e.g. v2.0.0)"
+        required: true
+        type: string
   push:
     tags:
       - "v*"
@@ -19,6 +24,30 @@ jobs:
       ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
       ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
     steps:
+      - name: Resolve and validate release tag
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "${REF_TYPE}" = "tag" ]; then
+            TAG="${REF_NAME}"
+          else
+            TAG="$(printf '%s' "${INPUT_TAG}" | tr -d '[:space:]')"
+          fi
+          if [ -z "${TAG}" ]; then
+            echo "::error::Release tag is required. Provide a tag input (e.g. v2.0.0) when using workflow_dispatch." >&2
+            exit 1
+          fi
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9._-]+)?$ ]]; then
+            echo "::error::Invalid release tag '${TAG}'. Expected semantic version tag starting with 'v' (e.g. v2.0.0)." >&2
+            exit 1
+          fi
+          echo "Resolved release tag: ${TAG} (commit: ${GITHUB_SHA})"
+          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+
       - name: Checkout source
         uses: actions/checkout@v4
 
@@ -27,18 +56,31 @@ jobs:
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          test -n "$KEYSTORE_B64" || { echo "Missing ANDROID_KEYSTORE_BASE64"; exit 1; }
-          test -n "$ANDROID_KEYSTORE_PASSWORD" || { echo "Missing ANDROID_KEYSTORE_PASSWORD"; exit 1; }
-          test -n "$ANDROID_KEY_ALIAS" || { echo "Missing ANDROID_KEY_ALIAS"; exit 1; }
-          test -n "$ANDROID_KEY_PASSWORD" || { echo "Missing ANDROID_KEY_PASSWORD"; exit 1; }
-          echo "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/shyntax-release.jks"
-          echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/shyntax-release.jks" >> "$GITHUB_ENV"
+          set -euo pipefail
+          : "${KEYSTORE_B64:?Missing ANDROID_KEYSTORE_BASE64 secret}"
+          : "${ANDROID_KEYSTORE_PASSWORD:?Missing ANDROID_KEYSTORE_PASSWORD secret}"
+          : "${ANDROID_KEY_ALIAS:?Missing ANDROID_KEY_ALIAS secret}"
+          : "${ANDROID_KEY_PASSWORD:?Missing ANDROID_KEY_PASSWORD secret}"
+
+          KEYSTORE_PATH="$RUNNER_TEMP/shyntax-release.jks"
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$KEYSTORE_PATH"
+          test -s "$KEYSTORE_PATH"
+          chmod 600 "$KEYSTORE_PATH"
+          echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
 
       - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
+
+      - name: Verify signing keystore alias
+        shell: bash
+        run: |
+          set -euo pipefail
+          keytool -list -keystore "$ANDROID_KEYSTORE_PATH" \
+            -storepass "$ANDROID_KEYSTORE_PASSWORD" \
+            -alias "$ANDROID_KEY_ALIAS" >/dev/null
 
       - name: Accept Android SDK licenses
         shell: bash
@@ -51,20 +93,25 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" \
             "platforms;android-35" "build-tools;35.0.0" "ndk;26.1.10909125" "cmake;3.22.1"
 
+      - name: Restore Media3 FFmpeg cache
+        id: media3-ffmpeg-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/androidx-media
+          key: media3-1.5.1-ffmpeg-release6.0-ndk26.1.10909125-api26-alac-${{ runner.os }}-v1
+
       - name: Set up Media3 FFmpeg ALAC decoder
         shell: bash
-        run: |
-          set -euo pipefail
-          MEDIA3_SOURCE_DIR="$RUNNER_TEMP/androidx-media"
-          git clone --depth 1 --branch 1.5.1 https://github.com/androidx/media.git "$MEDIA3_SOURCE_DIR"
-          FFMPEG_DIR="$MEDIA3_SOURCE_DIR/libraries/decoder_ffmpeg/src/main/jni/ffmpeg"
-          git clone --depth 1 --branch release/6.0 https://github.com/FFmpeg/FFmpeg.git "$FFMPEG_DIR"
-          FFMPEG_MODULE_PATH="$MEDIA3_SOURCE_DIR/libraries/decoder_ffmpeg/src/main"
-          NDK_PATH="$ANDROID_HOME/ndk/26.1.10909125"
-          test -x "$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
-          cd "$FFMPEG_MODULE_PATH/jni"
-          bash ./build_ffmpeg.sh "$FFMPEG_MODULE_PATH" "$NDK_PATH" linux-x86_64 26 alac
-          echo "MEDIA3_SOURCE_DIR=$MEDIA3_SOURCE_DIR" >> "$GITHUB_ENV"
+        env:
+          CACHE_HIT: ${{ steps.media3-ffmpeg-cache.outputs.cache-hit }}
+        run: NDK_PATH="$ANDROID_HOME/ndk/26.1.10909125" bash scripts/setup-media3-ffmpeg.sh
+
+      - name: Save Media3 FFmpeg cache
+        if: steps.media3-ffmpeg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/androidx-media
+          key: media3-1.5.1-ffmpeg-release6.0-ndk26.1.10909125-api26-alac-${{ runner.os }}-v1
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -75,8 +122,8 @@ jobs:
         shell: bash
         run: NDK_PATH="$ANDROID_HOME/ndk/26.1.10909125" bash scripts/build-rust-dsp.sh
 
-      - name: Build signed release APK
-        run: gradle :app:assembleRelease --stacktrace
+      - name: Run unit tests and build signed release APK
+        run: gradle :app:testDebugUnitTest :app:assembleRelease --stacktrace
 
       - name: Verify Rust DSP native library in release APK
         shell: bash
@@ -88,12 +135,15 @@ jobs:
           test -f "$APK"
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$APK"
 
+      # Point the GitHub Release at the exact commit SHA built and tested above
+      # rather than hardcoding `main`, so dispatching from another branch never
+      # tags `main` with an APK compiled from a different branch.
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'v1.3.2' }}
-          name: SHYNTAX AUDIO ${{ github.ref_type == 'tag' && github.ref_name || 'v1.3.2' }}
-          target_commitish: main
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: SHYNTAX AUDIO ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ github.sha }}
           generate_release_notes: true
           draft: false
           prerelease: false

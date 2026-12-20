@@ -2,36 +2,62 @@ package com.shyntax.audio
 
 import android.content.Context
 import android.net.Uri
+import androidx.compose.ui.unit.dp
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.io.OutputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
-import androidx.compose.ui.unit.dp
 
 object AppBackupManager {
-    private const val ENTRY = "shyntax-backup.json"
-    private const val MAX_BACKUP_BYTES = 8 * 1024 * 1024
-    private val preferenceFiles = listOf(
-        "shyntax_library", "shyntax_lyrics", "shyntax_playback",
-        "shyntax_visualizer", "shyntax_dsp", "shyntax_eq"
+    internal const val ENTRY = "shyntax-backup.json"
+    internal const val LIBRARY_CACHE_ENTRY = LibraryCacheStore.CACHE_FILE_NAME
+    internal const val SCHEMA_VERSION = 2
+    private const val MAX_BACKUP_BYTES = 16 * 1024 * 1024
+
+    internal val preferenceFiles = listOf(
+        "shyntax_library",
+        "shyntax_lyrics",
+        "shyntax_playback",
+        "shyntax_visualizer",
+        "shyntax_dsp",
+        "shyntax_eq",
+        "shyntax_playlists",
+        "shyntax_output",
+        "shyntax_eq_custom_presets"
     )
 
     fun export(context: Context, uri: Uri): Result<Unit> = runCatching {
+        val output = context.contentResolver.openOutputStream(uri)
+            ?: error("Tidak dapat membuka lokasi penyimpanan.")
+        output.use { stream ->
+            exportToStream(context, stream).getOrThrow()
+        }
+    }
+
+    internal fun exportToStream(context: Context, output: OutputStream): Result<Unit> = runCatching {
+        val appContext = context.applicationContext ?: context
         val root = JSONObject()
             .put("app", "SHYNTAX AUDIO")
-            .put("schemaVersion", 1)
+            .put("schemaVersion", SCHEMA_VERSION)
             .put("createdAt", System.currentTimeMillis())
         val allPrefs = JSONObject()
         preferenceFiles.forEach { fileName ->
-            val source = context.getSharedPreferences(fileName, Context.MODE_PRIVATE).all
+            val source = appContext.getSharedPreferences(fileName, Context.MODE_PRIVATE).all
             val values = JSONObject()
             source.forEach { (key, value) ->
                 val encoded = when (value) {
                     is Boolean -> JSONObject().put("type", "boolean").put("value", value)
                     is Int -> JSONObject().put("type", "int").put("value", value)
                     is Long -> JSONObject().put("type", "long").put("value", value)
-                    is Float -> JSONObject().put("type", "float").put("value", value.toDouble())
+                    is Float -> if (value.isFinite()) {
+                        JSONObject().put("type", "float").put("value", value.toDouble())
+                    } else {
+                        null
+                    }
                     is String -> JSONObject().put("type", "string").put("value", value)
                     is Set<*> -> JSONObject().put("type", "string_set")
                         .put("value", JSONArray(value.filterIsInstance<String>().sorted()))
@@ -42,60 +68,113 @@ object AppBackupManager {
             allPrefs.put(fileName, values)
         }
         root.put("preferences", allPrefs)
-        val bytes = root.toString(2).toByteArray(Charsets.UTF_8)
-        require(bytes.size <= MAX_BACKUP_BYTES) { "Ukuran data backup melebihi batas aman." }
-        val output = context.contentResolver.openOutputStream(uri)
-            ?: error("Tidak dapat membuka lokasi penyimpanan.")
+        val prefsBytes = root.toString(2).toByteArray(Charsets.UTF_8)
+
+        val cacheFile = LibraryCacheStore.cacheFile(appContext)
+        val cacheBytes: ByteArray? = if (cacheFile.isFile) {
+            val rawText = cacheFile.readText(Charsets.UTF_8)
+            when (LibraryCache.decode(rawText)) {
+                is LibraryCacheReadResult.Loaded -> rawText.toByteArray(Charsets.UTF_8)
+                else -> null
+            }
+        } else {
+            null
+        }
+
+        val totalSize = prefsBytes.size + (cacheBytes?.size ?: 0)
+        require(totalSize <= MAX_BACKUP_BYTES) { "Ukuran data backup melebihi batas aman." }
+
         ZipOutputStream(output).use { zip ->
             zip.putNextEntry(ZipEntry(ENTRY))
-            zip.write(bytes)
+            zip.write(prefsBytes)
             zip.closeEntry()
+            if (cacheBytes != null) {
+                zip.putNextEntry(ZipEntry(LIBRARY_CACHE_ENTRY))
+                zip.write(cacheBytes)
+                zip.closeEntry()
+            }
         }
     }
 
     fun restore(context: Context, uri: Uri): Result<Unit> = runCatching {
         val input = context.contentResolver.openInputStream(uri)
             ?: error("Tidak dapat membaca file backup.")
-        val bytes = ZipInputStream(input).use { zip ->
-            var found: ByteArray? = null
+        input.use { stream ->
+            restoreFromStream(context, stream).getOrThrow()
+        }
+    }
+
+    internal fun restoreFromStream(context: Context, input: InputStream): Result<Unit> = runCatching {
+        val appContext = context.applicationContext ?: context
+        var prefsEntryBytes: ByteArray? = null
+        var cacheEntryBytes: ByteArray? = null
+
+        // Phase 1: Read and verify the entire ZIP stream before mutating any local state.
+        ZipInputStream(input).use { zip ->
+            var totalBytes = 0
+            val buffer = ByteArray(8192)
             while (true) {
                 val entry = zip.nextEntry ?: break
-                if (!entry.isDirectory && entry.name == ENTRY) {
-                    val out = java.io.ByteArrayOutputStream()
-                    val buffer = ByteArray(8192)
-                    var total = 0
-                    while (true) {
-                        val count = zip.read(buffer)
-                        if (count < 0) break
-                        total += count
-                        require(total <= MAX_BACKUP_BYTES) { "File backup terlalu besar." }
-                        out.write(buffer, 0, count)
-                    }
-                    found = out.toByteArray()
-                    break
+                if (entry.isDirectory) {
+                    zip.closeEntry()
+                    continue
                 }
+                when (entry.name) {
+                    ENTRY -> {
+                        require(prefsEntryBytes == null) { "Backup rusak: entri $ENTRY duplikat." }
+                        val (bytes, updatedTotal) = readEntryBounded(zip, buffer, totalBytes)
+                        totalBytes = updatedTotal
+                        prefsEntryBytes = bytes
+                    }
+                    LIBRARY_CACHE_ENTRY -> {
+                        require(cacheEntryBytes == null) { "Backup rusak: entri $LIBRARY_CACHE_ENTRY duplikat." }
+                        val (bytes, updatedTotal) = readEntryBounded(zip, buffer, totalBytes)
+                        totalBytes = updatedTotal
+                        cacheEntryBytes = bytes
+                    }
+                    else -> {
+                        // Drain unknown entries within the safety bound so a truncated archive still fails.
+                        var count: Int
+                        while (zip.read(buffer).also { count = it } >= 0) {
+                            totalBytes += count
+                            require(totalBytes <= MAX_BACKUP_BYTES) { "File backup terlalu besar." }
+                        }
+                    }
+                }
+                zip.closeEntry()
             }
-            found ?: error("Isi backup SHYNTAX tidak ditemukan.")
         }
-        val root = JSONObject(bytes.toString(Charsets.UTF_8))
-        require(root.optString("app") == "SHYNTAX AUDIO") { "File bukan backup SHYNTAX AUDIO." }
-        require(root.optInt("schemaVersion", -1) == 1) { "Versi backup tidak didukung." }
-        val prefs = root.optJSONObject("preferences") ?: error("Data pengaturan tidak ditemukan.")
 
-        // Validate every value before changing any local preferences.
-        val validated = mutableMapOf<String, Map<String, Any>>()
+        val rawPrefsBytes = prefsEntryBytes ?: error("Isi backup SHYNTAX tidak ditemukan.")
+        val root = JSONObject(rawPrefsBytes.toString(Charsets.UTF_8))
+        require(root.optString("app") == "SHYNTAX AUDIO") { "File bukan backup SHYNTAX AUDIO." }
+        val schemaVersion = root.optInt("schemaVersion", -1)
+        require(schemaVersion in 1..SCHEMA_VERSION) { "Versi backup tidak didukung." }
+        val prefs = root.opt("preferences") as? JSONObject
+            ?: error("Data pengaturan tidak ditemukan.")
+
+        // Phase 2: Validate every present preference file & cache JSON completely before writing.
+        // Missing preference sections (e.g. old V1 backups without playlists/output/custom presets)
+        // are intentionally skipped so existing local data is NOT wiped silently.
+        val validated = LinkedHashMap<String, Map<String, Any>>()
         preferenceFiles.forEach { fileName ->
-            val values = prefs.optJSONObject(fileName) ?: JSONObject()
-            val map = mutableMapOf<String, Any>()
+            if (!prefs.has(fileName)) return@forEach
+            val values = prefs.opt(fileName) as? JSONObject
+                ?: error("Data pengaturan $fileName rusak.")
+            val map = LinkedHashMap<String, Any>()
             val keys = values.keys()
             while (keys.hasNext()) {
                 val key = keys.next()
-                val item = values.optJSONObject(key) ?: error("Data pengaturan rusak.")
+                val item = values.opt(key) as? JSONObject ?: error("Data pengaturan rusak.")
                 val value: Any = when (item.optString("type")) {
                     "boolean" -> item.getBoolean("value")
                     "int" -> item.getInt("value")
                     "long" -> item.getLong("value")
-                    "float" -> item.getDouble("value").toFloat()
+                    "float" -> {
+                        val d = item.getDouble("value")
+                        require(d.isFinite()) { "Nilai float backup tidak valid." }
+                        d.toFloat()
+                    }
                     "string" -> item.getString("value")
                     "string_set" -> {
                         val array = item.getJSONArray("value")
@@ -107,20 +186,114 @@ object AppBackupManager {
             }
             validated[fileName] = map
         }
-        validated.forEach { (fileName, values) ->
-            val editor = context.getSharedPreferences(fileName, Context.MODE_PRIVATE).edit().clear()
-            values.forEach { (key, value) ->
-                when (value) {
-                    is Boolean -> editor.putBoolean(key, value)
-                    is Int -> editor.putInt(key, value)
-                    is Long -> editor.putLong(key, value)
-                    is Float -> editor.putFloat(key, value)
-                    is String -> editor.putString(key, value)
-                    is Set<*> -> editor.putStringSet(key, value.filterIsInstance<String>().toSet())
+
+        val validatedCacheText: String? = cacheEntryBytes?.let { bytes ->
+            val text = bytes.toString(Charsets.UTF_8)
+            when (val decoded = LibraryCache.decode(text)) {
+                is LibraryCacheReadResult.Loaded -> text
+                is LibraryCacheReadResult.Corrupt ->
+                    error("Cache perpustakaan dalam backup rusak: ${decoded.reason}")
+                LibraryCacheReadResult.Missing ->
+                    error("Cache perpustakaan dalam backup kosong.")
+            }
+        }
+
+        // Phase 3: Snapshot existing state for rollback, then commit atomically.
+        val prefBackups = LinkedHashMap<String, Map<String, Any?>>()
+        validated.keys.forEach { fileName ->
+            prefBackups[fileName] = HashMap(
+                appContext.getSharedPreferences(fileName, Context.MODE_PRIVATE).all
+            )
+        }
+        val cacheFile = LibraryCacheStore.cacheFile(appContext)
+        val previousCacheExisted = cacheFile.exists()
+        val previousCacheBytes = if (validatedCacheText != null && previousCacheExisted) {
+            runCatching { cacheFile.readBytes() }.getOrNull()
+        } else {
+            null
+        }
+
+        val committedPrefs = ArrayList<String>()
+        var wroteCache = false
+        try {
+            validated.forEach { (fileName, values) ->
+                writePrefsBlocking(appContext, fileName, values)
+                committedPrefs.add(fileName)
+            }
+            if (validatedCacheText != null) {
+                LibraryCacheStore.writeTextAtomically(cacheFile, validatedCacheText)
+                wroteCache = true
+            }
+        } catch (t: Throwable) {
+            // Roll back any already-committed state so partial failures never leave half-restored data.
+            committedPrefs.forEach { fileName ->
+                val prev = prefBackups[fileName]
+                if (prev != null) {
+                    runCatching { writePrefsBlocking(appContext, fileName, prev) }
                 }
             }
-            check(editor.commit()) { "Gagal menyimpan pengaturan $fileName." }
+            if (wroteCache) {
+                runCatching {
+                    if (previousCacheExisted && previousCacheBytes != null) {
+                        LibraryCacheStore.writeTextAtomically(
+                            cacheFile,
+                            previousCacheBytes.toString(Charsets.UTF_8)
+                        )
+                    } else if (!previousCacheExisted) {
+                        cacheFile.delete()
+                    }
+                }
+            }
+            throw t
         }
+
+        // Phase 4: Synchronize restored audio/resampler settings with the live service bridge
+        // so restored DSP, limiter, mode, and resampler configs take effect without requiring a
+        // full service recreation (resampler rate/quality takes effect on next Media3 reconfigure).
+        if ("shyntax_output" in validated) {
+            AudioEffectsBridge.dispatchResamplerSettings(ResamplerSettingsStore.load(appContext))
+        }
+        if ("shyntax_dsp" in validated || "shyntax_eq" in validated) {
+            AudioEffectsBridge.dispatchSettings(AudioEffectSettingsStore.load(appContext))
+            AudioEffectsBridge.dispatchLimiterEnabled(AudioEffectSettingsStore.loadLimiterEnabled(appContext))
+            AudioEffectsBridge.dispatchDspMode(AudioEffectSettingsStore.loadDspMode(appContext))
+        }
+    }
+
+    private fun readEntryBounded(
+        zip: ZipInputStream,
+        buffer: ByteArray,
+        initialTotal: Int
+    ): Pair<ByteArray, Int> {
+        val out = ByteArrayOutputStream()
+        var total = initialTotal
+        while (true) {
+            val count = zip.read(buffer)
+            if (count < 0) break
+            total += count
+            require(total <= MAX_BACKUP_BYTES) { "File backup terlalu besar." }
+            out.write(buffer, 0, count)
+        }
+        return out.toByteArray() to total
+    }
+
+    private fun writePrefsBlocking(
+        context: Context,
+        fileName: String,
+        values: Map<String, Any?>
+    ) {
+        val editor = context.getSharedPreferences(fileName, Context.MODE_PRIVATE).edit().clear()
+        values.forEach { (key, value) ->
+            when (value) {
+                is Boolean -> editor.putBoolean(key, value)
+                is Int -> editor.putInt(key, value)
+                is Long -> editor.putLong(key, value)
+                is Float -> editor.putFloat(key, value)
+                is String -> editor.putString(key, value)
+                is Set<*> -> editor.putStringSet(key, value.filterIsInstance<String>().toSet())
+            }
+        }
+        check(editor.commit()) { "Gagal menyimpan pengaturan $fileName." }
     }
 }
 
@@ -143,10 +316,10 @@ fun BackupDialog(
                     "Simpan atau pulihkan pengaturan SHYNTAX AUDIO dalam satu file ZIP."
                 )
                 androidx.compose.material3.Text(
-                    "Termasuk EQ, DSP, tempo/pitch, visualizer, playlist/perpustakaan, favorit, dan lirik. File musik tidak disalin."
+                    "Termasuk EQ & preset kustom, DSP, output/resampler, tempo/pitch, visualizer, playlist, cache perpustakaan, favorit, dan lirik. File musik tidak disalin."
                 )
                 androidx.compose.material3.Text(
-                    "Setelah pemulihan, buka ulang aplikasi agar semua efek dan pengaturan diterapkan."
+                    "Pengaturan EQ/DSP langsung disinkronkan; perubahan resampler berlaku pada track berikutnya atau setelah membuka ulang aplikasi."
                 )
                 if (status.isNotBlank()) {
                     androidx.compose.material3.Text(status, color = androidx.compose.ui.graphics.Color(0xFF62D9FF))
