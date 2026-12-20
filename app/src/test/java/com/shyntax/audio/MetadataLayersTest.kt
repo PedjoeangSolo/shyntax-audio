@@ -7,6 +7,9 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -20,6 +23,8 @@ import java.nio.charset.StandardCharsets
  * 4. Strict metadata precedence (MANUAL > EMBEDDED_TAG > ONLINE_MUSICBRAINZ > LOCAL_GUESS)
  * 5. Master online toggle (OFF = strictly zero calls on fake client) + caching FOUND / NOT_FOUND / NetworkError
  */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
 class MetadataLayersTest {
 
     // =========================================================================

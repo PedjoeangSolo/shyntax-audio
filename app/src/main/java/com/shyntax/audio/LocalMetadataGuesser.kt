@@ -198,7 +198,7 @@ object LocalMetadataGuesser {
 
     private fun stripAudioExtension(name: String): String {
         val dot = name.lastIndexOf('.')
-        if (dot <= 0 || dot >= name.lastIndex) return name
+        if (dot < 0 || dot >= name.lastIndex) return name
         val ext = name.substring(dot + 1).lowercase()
         return if (ext in AUDIO_EXTENSIONS) name.substring(0, dot) else name
     }
