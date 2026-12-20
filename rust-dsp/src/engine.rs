@@ -10,9 +10,21 @@
 //! 2. Smoothed preamp (`-12..+12 dB`, plus Stage 2 immediate `legacy_gain` if `!= 1.0`)
 //! 3. Equalizer: Graphic 31-band (`Q ≈ 4.3185`) OR Graphic 10-band (`Q = sqrt(2)`)
 //!    OR Parametric 5-band (Peaking / LowShelf / HighShelf / LowPass / HighPass)
-//! 4. Stereo Width + Balance (2-channel streams only)
-//! 5. Linked-channel Peak Limiter (`-1 dBFS` ceiling, instant attack, 50 ms release)
-//! 6. Post-DSP Peak / RMS / Clipping / Gain-Reduction Meter
+//! 4. Tone controls (independent of `eq_enabled`, matching DSP panel semantics):
+//!    - Bass Boost: RBJ LowShelf `100 Hz`, `Q = 1/sqrt(2)`, `0..100% -> 0..+9.0 dB`
+//!    - Treble: RBJ HighShelf `6300 Hz`, `Q = 1/sqrt(2)`, `-12..+12 dB`
+//!      (mirrors Legacy 2 kHz -> 20 kHz logarithmic ramp with midpoint at 6.32 kHz)
+//! 5. Dynamic Loudness: linked-channel RMS soft-knee downward compressor with
+//!    target makeup (`0..1000 mB` -> `0..+10 dB`, ceiling-anchored at `-4 dBFS` RMS)
+//! 6. Stereo Reverb: Schroeder/Freeverb-style tank (pre-delay `0..300 ms`, early
+//!    reflections, input HF filter, 8 damped combs + 4 allpasses/ch, RT60 `0.2..6.0 s`)
+//! 7. Stereo Width (constant-power Mid/Side) -> Balance (attenuation-only, 2-ch only)
+//! 8. Linked-channel Peak Limiter (`-1 dBFS` ceiling, instant attack, 50 ms release)
+//! 9. Post-DSP Peak / RMS / Clipping / Gain-Reduction Meter
+//!
+//! Every tonal, dynamic, spatial, and stereo stage sits strictly **before** the
+//! Peak Limiter and Post-DSP Meter so enabling the limiter guarantees output peaks
+//! never exceed `-1 dBFS` and the meter always observes the true final PCM output.
 //!
 //! # Bypass & Neutrality Guarantees
 //! - When `enabled == false` (total bypass): [`DspEngine::process`] and
@@ -20,25 +32,40 @@
 //!   reading or writing the buffer (preserving `NaN` payloads and `-0.0`), and
 //!   the post-DSP meter does not move.
 //! - When `enabled == true` and all active stages are settled at neutral (0 dB
-//!   preamp, `legacy_gain == 1.0`, all EQ bands bypassed/flat, width=0,
-//!   balance=0, limiter off): the buffer is left untouched (bit-exact neutral)
-//!   while the post-DSP meter observes the signal read-only.
+//!   preamp, `legacy_gain == 1.0`, all EQ bands bypassed/flat, bass=0, treble=0,
+//!   loudness=0, reverb off or mix=0, width=0, balance=0, limiter off): the buffer
+//!   is left untouched (bit-exact neutral) while the post-DSP meter observes the
+//!   signal read-only.
 //!
 //! # Buffer-Size Invariance & Zero Allocations
-//! - All parameter smoothers, biquads, stereo processing, limiter release, and
-//!   metering advance strictly per-frame. Output is bit-exact invariant to
-//!   buffer chunking (including 1-frame chunks during active parameter ramps).
+//! - All parameter smoothers, biquads, loudness envelope, reverb delay lines,
+//!   stereo processing, limiter release, and metering advance strictly per-frame.
+//!   Output is bit-exact invariant to buffer chunking (including 1-frame chunks
+//!   during active parameter ramps).
 //! - The process path performs zero heap allocations, zero I/O, and zero logging.
+
+use std::f64::consts::SQRT_2;
 
 use crate::biquad::{is_representable_frequency, BiquadCoeffs, BiquadState, FilterType};
 use crate::limiter::PeakLimiter;
+use crate::loudness::DynamicLoudness;
 use crate::meter::{MeterSnapshot, PostDspMeter};
 use crate::params::{
     DspParams, EqMode, ParametricBandParams, DEFAULT_PARAMETRIC_FREQS_HZ, GRAPHIC_10_BAND_COUNT,
     GRAPHIC_10_FREQS_HZ, GRAPHIC_10_Q, GRAPHIC_31_BAND_COUNT, GRAPHIC_31_FREQS_HZ, GRAPHIC_31_Q,
     PARAMETRIC_BAND_COUNT,
 };
+use crate::reverb::StereoReverb;
 use crate::stereo::StereoProcessor;
+
+/// Bass Boost shelf corner frequency in Hz (leaves 1 kHz virtually untouched).
+pub const BASS_SHELF_FREQ_HZ: f64 = 100.0;
+/// Maximum Bass Boost gain at 100% (`0..100%` maps linearly to `0..+9.0 dB`).
+pub const BASS_MAX_GAIN_DB: f64 = 9.0;
+/// Treble HighShelf midpoint frequency in Hz (`sqrt(2000 * 20000) ≈ 6325 Hz`).
+pub const TREBLE_SHELF_FREQ_HZ: f64 = 6_300.0;
+/// Butterworth shelf Q (`1 / sqrt(2)`) — maximally flat, zero resonant bump.
+pub const TONE_SHELF_Q: f64 = 1.0 / SQRT_2;
 
 /// Operation succeeded.
 pub const STATUS_OK: i32 = 0;
@@ -144,9 +171,11 @@ impl OnePoleSmoother {
     }
 }
 
-/// Fixed-frequency peaking band for 31-band or 10-band graphic EQ.
+/// Fixed-frequency biquad band (Peaking for graphic EQ, LowShelf for Bass,
+/// HighShelf for Treble) with 10 ms gain smoothing and automatic flat-skip.
 #[derive(Debug, Clone)]
-struct SmoothedGraphicBand {
+struct SmoothedFixedBand {
+    filter_type: FilterType,
     representable: bool,
     freq_hz: f64,
     q: f64,
@@ -156,9 +185,10 @@ struct SmoothedGraphicBand {
     bypassed: bool,
 }
 
-impl SmoothedGraphicBand {
-    fn new(freq_hz: f64, q: f64, sample_rate: u32) -> Self {
+impl SmoothedFixedBand {
+    fn new(filter_type: FilterType, freq_hz: f64, q: f64, sample_rate: u32) -> Self {
         Self {
+            filter_type,
             representable: is_representable_frequency(freq_hz, sample_rate),
             freq_hz,
             q,
@@ -174,7 +204,7 @@ impl SmoothedGraphicBand {
         self.bypassed
     }
 
-    fn set_target_gain_db(&mut self, target_db: f32) {
+    fn set_target_gain_db(&mut self, target_db: f64) {
         if !self.representable {
             self.gain_db.snap(0.0);
             self.coeffs = BiquadCoeffs::IDENTITY;
@@ -185,7 +215,7 @@ impl SmoothedGraphicBand {
         let target = if target_db.abs() < 1.0e-5 {
             0.0
         } else {
-            target_db as f64
+            target_db
         };
         self.gain_db.set_target(target);
         if target != 0.0 || self.gain_db.current != 0.0 {
@@ -207,7 +237,7 @@ impl SmoothedGraphicBand {
             self.bypassed = true;
         } else {
             self.coeffs = BiquadCoeffs::design(
-                FilterType::Peaking,
+                self.filter_type,
                 sample_rate,
                 self.freq_hz,
                 self.q,
@@ -239,7 +269,7 @@ impl SmoothedGraphicBand {
                 return;
             }
             self.coeffs = BiquadCoeffs::design(
-                FilterType::Peaking,
+                self.filter_type,
                 sample_rate,
                 self.freq_hz,
                 self.q,
@@ -487,9 +517,13 @@ pub struct DspEngine {
     legacy_gain: f32,
     params: DspParams,
     preamp_linear: OnePoleSmoother,
-    graphic31: [SmoothedGraphicBand; GRAPHIC_31_BAND_COUNT],
-    graphic10: [SmoothedGraphicBand; GRAPHIC_10_BAND_COUNT],
+    graphic31: [SmoothedFixedBand; GRAPHIC_31_BAND_COUNT],
+    graphic10: [SmoothedFixedBand; GRAPHIC_10_BAND_COUNT],
     parametric: [SmoothedParametricBand; PARAMETRIC_BAND_COUNT],
+    bass_shelf: SmoothedFixedBand,
+    treble_shelf: SmoothedFixedBand,
+    loudness: DynamicLoudness,
+    reverb: StereoReverb,
     stereo: StereoProcessor,
     limiter: PeakLimiter,
     meter: PostDspMeter,
@@ -498,7 +532,7 @@ pub struct DspEngine {
 impl DspEngine {
     /// Creates a new engine after validating `sample_rate` and `channels`.
     ///
-    /// Initial state: `enabled = true`, `legacy_gain = 1.0`, all Stage 3
+    /// Initial state: `enabled = true`, `legacy_gain = 1.0`, all Stage 3/A
     /// parameters flat/off (so an unmodified engine acts as a bit-exact neutral
     /// pass-through while observing samples on the post-DSP meter).
     pub fn create(sample_rate: i32, channels: i32) -> Result<Self, i32> {
@@ -510,14 +544,18 @@ impl DspEngine {
         }
         let fs = sample_rate as u32;
         let graphic31 = std::array::from_fn(|i| {
-            SmoothedGraphicBand::new(GRAPHIC_31_FREQS_HZ[i], GRAPHIC_31_Q, fs)
+            SmoothedFixedBand::new(FilterType::Peaking, GRAPHIC_31_FREQS_HZ[i], GRAPHIC_31_Q, fs)
         });
         let graphic10 = std::array::from_fn(|i| {
-            SmoothedGraphicBand::new(GRAPHIC_10_FREQS_HZ[i], GRAPHIC_10_Q, fs)
+            SmoothedFixedBand::new(FilterType::Peaking, GRAPHIC_10_FREQS_HZ[i], GRAPHIC_10_Q, fs)
         });
         let parametric = std::array::from_fn(|i| {
             SmoothedParametricBand::new(DEFAULT_PARAMETRIC_FREQS_HZ[i], fs)
         });
+        let bass_shelf =
+            SmoothedFixedBand::new(FilterType::LowShelf, BASS_SHELF_FREQ_HZ, TONE_SHELF_Q, fs);
+        let treble_shelf =
+            SmoothedFixedBand::new(FilterType::HighShelf, TREBLE_SHELF_FREQ_HZ, TONE_SHELF_Q, fs);
 
         Ok(Self {
             sample_rate: fs,
@@ -529,6 +567,10 @@ impl DspEngine {
             graphic31,
             graphic10,
             parametric,
+            bass_shelf,
+            treble_shelf,
+            loudness: DynamicLoudness::new(fs),
+            reverb: StereoReverb::new(fs),
             stereo: StereoProcessor::new(fs),
             limiter: PeakLimiter::new(fs),
             meter: PostDspMeter::new(),
@@ -630,7 +672,7 @@ impl DspEngine {
 
         for i in 0..GRAPHIC_31_BAND_COUNT {
             let target = if g31_active {
-                params.graphic_gains_db[i]
+                params.graphic_gains_db[i] as f64
             } else {
                 0.0
             };
@@ -639,7 +681,7 @@ impl DspEngine {
 
         for i in 0..GRAPHIC_10_BAND_COUNT {
             let target = if g10_active {
-                params.graphic_gains_db[i]
+                params.graphic_gains_db[i] as f64
             } else {
                 0.0
             };
@@ -653,6 +695,15 @@ impl DspEngine {
                 self.parametric[i].set_inactive();
             }
         }
+
+        // Tone controls (DSP panel): active whenever master `enabled == true`, independent of `eq_enabled`.
+        self.bass_shelf
+            .set_target_gain_db((params.bass_boost as f64) * BASS_MAX_GAIN_DB);
+        self.treble_shelf
+            .set_target_gain_db(params.treble_db as f64);
+
+        self.loudness.set_target_mb(params.loudness_mb);
+        self.reverb.set_params(params.reverb);
 
         self.stereo
             .set_targets(params.stereo_width, params.stereo_balance);
@@ -676,9 +727,9 @@ impl DspEngine {
         STATUS_OK
     }
 
-    /// Clears filter delay lines, resets limiter gain and meter, and snaps
-    /// parameter smoothers to their current targets (intended for seek / track
-    /// boundary resets).
+    /// Clears filter delay lines, reverb tanks, loudness detector, limiter gain
+    /// and meter, and snaps parameter smoothers to their current targets
+    /// (intended for seek / track boundary resets).
     pub fn reset_state(&mut self) -> i32 {
         self.preamp_linear.snap_to_target();
         for band in &mut self.graphic31 {
@@ -690,6 +741,10 @@ impl DspEngine {
         for band in &mut self.parametric {
             band.reset_and_snap(self.sample_rate);
         }
+        self.bass_shelf.reset_and_snap(self.sample_rate);
+        self.treble_shelf.reset_and_snap(self.sample_rate);
+        self.loudness.reset();
+        self.reverb.reset();
         self.stereo.snap_to_targets();
         self.limiter.reset();
         self.meter.reset();
@@ -702,6 +757,10 @@ impl DspEngine {
     fn is_settled_neutral(&self) -> bool {
         if self.legacy_gain != 1.0_f32
             || !self.preamp_linear.is_settled_at(1.0)
+            || !self.bass_shelf.is_bypassed()
+            || !self.treble_shelf.is_bypassed()
+            || !self.loudness.is_settled_neutral()
+            || !self.reverb.is_settled_neutral()
             || self.limiter.is_enabled()
         {
             return false;
@@ -768,15 +827,33 @@ impl DspEngine {
             }
         }
 
-        // 4. Stereo width -> balance (2-channel only).
+        // 4. Tone controls: Bass Boost (LowShelf 100 Hz) + Treble (HighShelf 6300 Hz).
+        if !self.bass_shelf.is_bypassed() {
+            self.bass_shelf.process_frame(fs, frame);
+        }
+        if !self.treble_shelf.is_bypassed() {
+            self.treble_shelf.process_frame(fs, frame);
+        }
+
+        // 5. Dynamic Loudness (linked-channel soft-knee compressor + target makeup).
+        if !self.loudness.is_settled_neutral() {
+            self.loudness.process_frame(frame);
+        }
+
+        // 6. Stereo Reverb (pre-delay, early reflections, damped combs + allpasses).
+        if !self.reverb.is_settled_neutral() {
+            self.reverb.process_frame(frame);
+        }
+
+        // 7. Stereo width -> balance (2-channel only).
         if self.channels == 2 && !self.stereo.is_settled_neutral() {
             self.stereo.process_frame(frame);
         }
 
-        // 5. Linked-channel peak limiter.
+        // 8. Linked-channel peak limiter.
         let limiter_gain = self.limiter.process_frame(frame);
 
-        // 6. Post-DSP meter.
+        // 9. Post-DSP meter.
         self.meter.observe_frame(frame, limiter_gain);
     }
 
@@ -879,7 +956,8 @@ fn sanitize_sample(sample: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::params::{DEFAULT_LIMITER_CEILING, SNAPSHOT_V1_BYTE_SIZE};
+    use crate::params::{DEFAULT_LIMITER_CEILING, SNAPSHOT_V1_BYTE_SIZE, SNAPSHOT_V2_BYTE_SIZE};
+    use crate::reverb::ReverbParams;
     use std::f64::consts::{PI, SQRT_2};
 
     fn to_ne_bytes_vec(samples: &[f32]) -> Vec<u8> {
@@ -1747,5 +1825,391 @@ mod tests {
         assert_eq!(engine.reset_meter(), STATUS_OK);
         assert_eq!(engine.meter_snapshot().sample_count, 0);
         assert_eq!(SNAPSHOT_V1_BYTE_SIZE, 236);
+        assert_eq!(SNAPSHOT_V2_BYTE_SIZE, 276);
+    }
+
+    // =========================================================================
+    // Stage A numerical verification tests (Bass, Treble, Loudness, Reverb, V2)
+    // =========================================================================
+
+    #[test]
+    fn bass_boost_frequency_response_is_monotonic_leaves_1khz_flat_and_zero_is_bit_exact() {
+        let fs = 48_000_u32;
+
+        // 0% bass boost -> bit-exact neutral including -0.0.
+        let mut zero_engine = DspEngine::create(fs as i32, 2).unwrap();
+        let mut p_zero = DspParams::default();
+        p_zero.bass_boost = 0.0;
+        assert_eq!(zero_engine.apply_params(&p_zero), STATUS_OK);
+        let mut neutral = [-0.0_f32, 0.25_f32, -0.5_f32, 0.75_f32];
+        let before: Vec<u32> = neutral.iter().map(|s| s.to_bits()).collect();
+        assert_eq!(zero_engine.process(&mut neutral), STATUS_OK);
+        assert_eq!(
+            neutral.iter().map(|s| s.to_bits()).collect::<Vec<_>>(),
+            before
+        );
+
+        let freqs = [40.0_f64, 60.0, 100.0, 250.0, 1_000.0];
+        let percents = [0.25_f32, 0.50, 0.75, 1.00];
+        let mut prev_by_freq = [0.0_f64; 5];
+
+        for &pct in &percents {
+            let mut p = DspParams::default();
+            p.bass_boost = pct;
+            let mut gains = [0.0_f64; 5];
+            for (fi, &f) in freqs.iter().enumerate() {
+                gains[fi] = measure_engine_sine_gain_db(&p, fs, f, 0.15, 12_000, 9_600);
+                // Strictly monotonic with percentage across bass frequencies (40..250 Hz).
+                let min_step = if fi < 3 { 0.5 } else { 0.03 };
+                if fi < 4 {
+                    assert!(
+                        gains[fi] > prev_by_freq[fi] + min_step,
+                        "Bass gain at {f} Hz not monotonic for {}%: prev={:.3}, cur={:.3}",
+                        pct * 100.0,
+                        prev_by_freq[fi],
+                        gains[fi]
+                    );
+                }
+                prev_by_freq[fi] = gains[fi];
+            }
+            // 1 kHz must remain nearly untouched (< 0.15 dB even at 100% bass).
+            assert!(
+                gains[4].abs() < 0.15,
+                "Bass boost {}% shifted 1 kHz by {:.3} dB (expected < 0.15 dB)",
+                pct * 100.0,
+                gains[4]
+            );
+            // Shape check: 40 Hz > 60 Hz > 100 Hz > 250 Hz > 1 kHz.
+            assert!(gains[0] > gains[1] && gains[1] > gains[2] && gains[2] > gains[3] && gains[3] > gains[4]);
+            eprintln!(
+                "[MEASURED BASS {:3.0}%] 40Hz={:+.2} dB, 60Hz={:+.2} dB, 100Hz={:+.2} dB, 250Hz={:+.2} dB, 1kHz={:+.3} dB",
+                pct * 100.0, gains[0], gains[1], gains[2], gains[3], gains[4]
+            );
+        }
+
+        // At 100% (+9 dB low shelf @ 100 Hz): 40 Hz > +7.8 dB, 100 Hz ≈ +4.5 dB (+/-0.3).
+        assert!(prev_by_freq[0] > 7.8 && prev_by_freq[0] <= 9.1);
+        assert!((prev_by_freq[2] - 4.5).abs() < 0.35);
+    }
+
+    #[test]
+    fn treble_shelf_matches_legacy_ramp_semantics_is_symmetric_and_works_with_eq_off() {
+        let fs = 48_000_u32;
+        let freqs = [500.0_f64, 2_000.0, 6_300.0, 8_000.0, 16_000.0];
+
+        // 0 dB treble -> bit-exact neutral.
+        let mut zero_engine = DspEngine::create(fs as i32, 2).unwrap();
+        let mut neutral = [-0.0_f32, 0.33_f32];
+        let before: Vec<u32> = neutral.iter().map(|s| s.to_bits()).collect();
+        assert_eq!(zero_engine.process(&mut neutral), STATUS_OK);
+        assert_eq!(
+            neutral.iter().map(|s| s.to_bits()).collect::<Vec<_>>(),
+            before
+        );
+
+        // Test +12, +6, -6, -12 dB with eq_enabled = false (proves independent DSP-panel semantics).
+        let mut plus12 = [0.0_f64; 5];
+        let mut minus12 = [0.0_f64; 5];
+        for &td in &[12.0_f32, 6.0, -6.0, -12.0] {
+            let mut p = DspParams::default();
+            p.eq_enabled = false;
+            p.treble_db = td;
+            let mut g = [0.0_f64; 5];
+            for (fi, &f) in freqs.iter().enumerate() {
+                g[fi] = measure_engine_sine_gain_db(&p, fs, f, 0.15, 9_600, 4_800);
+            }
+            if td == 12.0 {
+                plus12 = g;
+            } else if td == -12.0 {
+                minus12 = g;
+            }
+            eprintln!(
+                "[MEASURED TREBLE {:+5.1} dB] 500Hz={:+.2} dB, 2kHz={:+.2} dB, 6.3kHz={:+.2} dB, 8kHz={:+.2} dB, 16kHz={:+.2} dB",
+                td, g[0], g[1], g[2], g[3], g[4]
+            );
+        }
+
+        // Compare +12 dB against Legacy ramp: 500Hz≈0, 2kHz near 0 (<1 dB), 6.3kHz≈+6 dB,
+        // 8kHz (~+7.2 dB Legacy vs ~+7.8 dB shelf), 16kHz (~+10.8 dB Legacy vs ~+11.4 dB shelf).
+        assert!(plus12[0].abs() < 0.1, "500 Hz should stay ~0 dB, got {:.3}", plus12[0]);
+        assert!(plus12[1] >= 0.0 && plus12[1] < 1.0, "2 kHz should barely start rising, got {:.3}", plus12[1]);
+        assert!((plus12[2] - 6.0).abs() < 0.4, "6.3 kHz midpoint expected ~+6 dB, got {:.3}", plus12[2]);
+        assert!(plus12[3] > 6.5 && plus12[3] < 9.0, "8 kHz expected ~+7..+8.5 dB, got {:.3}", plus12[3]);
+        assert!(plus12[4] > 10.5 && plus12[4] < 12.1, "16 kHz expected ~+11..+12 dB, got {:.3}", plus12[4]);
+
+        // Exact mirror symmetry between +12 dB and -12 dB at every frequency.
+        for fi in 0..freqs.len() {
+            assert!(
+                (plus12[fi] + minus12[fi]).abs() < 0.1,
+                "Treble asymmetry at {} Hz: +12={:.3}, -12={:.3}",
+                freqs[fi],
+                plus12[fi],
+                minus12[fi]
+            );
+        }
+    }
+
+    #[test]
+    fn loudness_and_all_effects_extreme_with_limiter_respect_minus_1_dbfs_and_match_meter() {
+        let fs = 48_000_u32;
+
+        // 1. Loudness quiet vs loud inside full DspEngine.
+        let mut p_loud = DspParams::default();
+        p_loud.loudness_mb = 1_000.0;
+        p_loud.limiter_enabled = true;
+
+        let quiet_rms_in = 10.0_f64.powf(-30.0 / 20.0);
+        let quiet_peak_in = (quiet_rms_in * 2.0_f64.sqrt()) as f32;
+        // Release tau is 250 ms; settle 60_000 frames (1.25 s = 5*tau) to reach steady-state from 0 dB.
+        let quiet_gain = measure_engine_sine_gain_db(&p_loud, fs, 1_000.0, quiet_peak_in, 60_000, 9_600);
+        assert!(
+            (quiet_gain - 10.0).abs() < 0.2,
+            "Engine loudness 1000 mB on -30 dBFS RMS expected ~+10 dB, got {quiet_gain:.3} dB"
+        );
+
+        let loud_peak_in = 10.0_f64.powf(-3.0 / 20.0) as f32; // -3 dBFS peak
+        let mut loud_eng = DspEngine::create(fs as i32, 2).unwrap();
+        assert_eq!(loud_eng.apply_params(&p_loud), STATUS_OK);
+        assert_eq!(loud_eng.reset_state(), STATUS_OK);
+        let mut loud_buf = generate_stereo_sine(fs, 1_000.0, loud_peak_in, 24_000);
+        assert_eq!(loud_eng.process(&mut loud_buf), STATUS_OK);
+        let loud_max = loud_buf.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        assert!(
+            loud_max <= DEFAULT_LIMITER_CEILING + 1e-6,
+            "Loudness + Limiter exceeded -1 dBFS ceiling: {loud_max}"
+        );
+        eprintln!(
+            "[MEASURED LOUDNESS 1000mB] quiet(-30dBFS RMS) gain={:+.2} dB, loud(-3dBFS peak)+limiter max={:.5} ({:.2} dBFS)",
+            quiet_gain,
+            loud_max,
+            20.0 * (loud_max as f64).log10()
+        );
+
+        // 2. ALL effects maxed simultaneously + limiter ON -> output peak <= -1 dBFS AND meter matches exact buffer peak.
+        let mut extreme = DspParams::default();
+        extreme.enabled = true;
+        extreme.eq_enabled = true;
+        extreme.eq_mode = EqMode::Graphic31;
+        extreme.preamp_db = 12.0;
+        extreme.graphic_gains_db = [12.0; GRAPHIC_31_BAND_COUNT];
+        extreme.bass_boost = 1.0;
+        extreme.treble_db = 12.0;
+        extreme.loudness_mb = 1_000.0;
+        extreme.reverb = ReverbParams {
+            enabled: true,
+            damp: 0.2,
+            filter: 0.1,
+            decay: 1.0,
+            pre_delay: 0.1,
+            pre_delay_mix: 1.0,
+            size: 1.0,
+            mix: 0.8,
+        };
+        extreme.stereo_width = 1.0;
+        extreme.stereo_balance = 0.0;
+        extreme.limiter_enabled = true;
+
+        let mut eng = DspEngine::create(fs as i32, 2).unwrap();
+        assert_eq!(eng.apply_params(&extreme), STATUS_OK);
+        assert_eq!(eng.reset_state(), STATUS_OK);
+
+        // Multi-tone stereo signal (80 Hz + 1 kHz + 10 kHz).
+        let frames = 24_000;
+        let mut buf = Vec::with_capacity(frames * 2);
+        for n in 0..frames {
+            let t = (n as f64) / (fs as f64);
+            let l = (0.3 * (2.0 * PI * 80.0 * t).sin()
+                + 0.3 * (2.0 * PI * 1_000.0 * t).sin()
+                + 0.2 * (2.0 * PI * 10_000.0 * t).sin()) as f32;
+            let r = (0.3 * (2.0 * PI * 80.0 * t).cos()
+                - 0.3 * (2.0 * PI * 1_000.0 * t).sin()
+                + 0.2 * (2.0 * PI * 10_000.0 * t).cos()) as f32;
+            buf.push(l);
+            buf.push(r);
+        }
+        assert_eq!(eng.process(&mut buf), STATUS_OK);
+
+        let measured_peak = buf.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        assert!(
+            buf.iter().all(|s| s.is_finite()),
+            "Extreme chain produced non-finite sample"
+        );
+        assert!(
+            measured_peak <= DEFAULT_LIMITER_CEILING + 1e-6,
+            "Extreme chain + limiter exceeded -1 dBFS ceiling: {measured_peak}"
+        );
+        let meter = eng.meter_snapshot();
+        assert!(
+            (meter.peak_linear - measured_peak).abs() < 1e-6,
+            "Meter peak {} did not match actual buffer peak {}",
+            meter.peak_linear,
+            measured_peak
+        );
+        assert_eq!(meter.clipping_samples, 0);
+        assert!(meter.limiter_min_gain < 0.25);
+        eprintln!(
+            "[MEASURED EXTREME+LIMITER] peak={:.6} ({:.2} dBFS), meter_peak={:.6}, limiter_min_gain={:.4}",
+            measured_peak,
+            20.0 * (measured_peak as f64).log10(),
+            meter.peak_linear,
+            meter.limiter_min_gain
+        );
+    }
+
+    #[test]
+    fn stage_a_effects_buffer_size_invariance_mid_sine_smoothing_nan_recovery_and_v2_rejection() {
+        let fs = 48_000_u32;
+
+        // 1. Buffer-size invariance with ALL Stage A effects active during live transition.
+        let mut p_all = DspParams::default();
+        p_all.eq_enabled = true;
+        p_all.graphic_gains_db[17] = 3.0;
+        p_all.bass_boost = 0.7;
+        p_all.treble_db = 5.0;
+        p_all.loudness_mb = 750.0;
+        p_all.reverb = ReverbParams {
+            enabled: true,
+            damp: 0.4,
+            filter: 0.3,
+            decay: 0.6,
+            pre_delay: 0.1,
+            pre_delay_mix: 0.4,
+            size: 0.6,
+            mix: 0.45,
+        };
+        p_all.stereo_width = 0.5;
+        p_all.limiter_enabled = true;
+
+        let frames = 1_537;
+        let input = generate_stereo_sine(fs, 660.0, 0.25, frames);
+
+        let mut single = DspEngine::create(fs as i32, 2).unwrap();
+        assert_eq!(single.apply_params(&p_all), STATUS_OK);
+        let mut ref_buf = input.clone();
+        assert_eq!(single.process(&mut ref_buf), STATUS_OK);
+
+        let mut one_frame = DspEngine::create(fs as i32, 2).unwrap();
+        assert_eq!(one_frame.apply_params(&p_all), STATUS_OK);
+        let mut one_buf = input.clone();
+        for ch in one_buf.chunks_exact_mut(2) {
+            assert_eq!(one_frame.process(ch), STATUS_OK);
+        }
+        assert_eq!(
+            one_buf.iter().map(|s| s.to_bits()).collect::<Vec<_>>(),
+            ref_buf.iter().map(|s| s.to_bits()).collect::<Vec<_>>(),
+            "1-frame chunking with Bass+Treble+Loudness+Reverb+Limiter must be bit-exact"
+        );
+
+        let mut odd = DspEngine::create(fs as i32, 2).unwrap();
+        assert_eq!(odd.apply_params(&p_all), STATUS_OK);
+        let mut odd_buf = input.clone();
+        let sizes = [1usize, 3, 7, 13, 31, 64, 19, 5];
+        let mut pos = 0;
+        let mut idx = 0;
+        while pos < frames {
+            let n = sizes[idx % sizes.len()].min(frames - pos);
+            idx += 1;
+            assert_eq!(odd.process(&mut odd_buf[pos * 2..(pos + n) * 2]), STATUS_OK);
+            pos += n;
+        }
+        assert_eq!(
+            odd_buf.iter().map(|s| s.to_bits()).collect::<Vec<_>>(),
+            ref_buf.iter().map(|s| s.to_bits()).collect::<Vec<_>>(),
+            "Odd-chunking with all Stage A effects must be bit-exact"
+        );
+
+        // 2. Mid-sine parameter jumps (Bass 0->100%, Treble 0->+12 dB, Loudness 0->1000 mB,
+        //    Reverb off->on + knob jumps) without clicks (< 0.16 per-sample step on 0.15 amp 1 kHz sine).
+        let mut smooth_eng = DspEngine::create(fs as i32, 2).unwrap();
+        let mut sp = DspParams::default();
+        assert_eq!(smooth_eng.apply_params(&sp), STATUS_OK);
+
+        let sine = generate_stereo_sine(fs, 1_000.0, 0.15, 19_200);
+        let mut out = Vec::with_capacity(sine.len());
+
+        // Segment 1: neutral (ends at sine peak: 2412 frames).
+        let mut seg1 = sine[..2_412 * 2].to_vec();
+        assert_eq!(smooth_eng.process(&mut seg1), STATUS_OK);
+        out.extend_from_slice(&seg1);
+
+        // Segment 2: turn on Bass=100%, Treble=+12 dB, Loudness=1000 mB, Reverb=Aula mid-sine.
+        sp.bass_boost = 1.0;
+        sp.treble_db = 12.0;
+        sp.loudness_mb = 1_000.0;
+        sp.reverb = ReverbParams {
+            enabled: true,
+            damp: 0.5,
+            filter: 0.35,
+            decay: 0.7,
+            pre_delay: 0.15,
+            pre_delay_mix: 0.3,
+            size: 0.7,
+            mix: 0.5,
+        };
+        assert_eq!(smooth_eng.apply_params(&sp), STATUS_OK);
+        let mut seg2 = sine[2_412 * 2..12_000 * 2].to_vec();
+        assert_eq!(smooth_eng.process(&mut seg2), STATUS_OK);
+        out.extend_from_slice(&seg2);
+
+        // Segment 3: jump reverb size/pre_delay/decay/mix sharply mid-stream.
+        sp.reverb.size = 0.1;
+        sp.reverb.pre_delay = 0.8;
+        sp.reverb.decay = 0.1;
+        sp.reverb.mix = 0.0;
+        sp.bass_boost = 0.0;
+        sp.treble_db = -12.0;
+        sp.loudness_mb = 0.0;
+        assert_eq!(smooth_eng.apply_params(&sp), STATUS_OK);
+        let mut seg3 = sine[12_000 * 2..].to_vec();
+        assert_eq!(smooth_eng.process(&mut seg3), STATUS_OK);
+        out.extend_from_slice(&seg3);
+
+        let mut max_step = 0.0_f32;
+        for f in 1..19_200 {
+            let d = (out[f * 2] - out[(f - 1) * 2]).abs();
+            if d > max_step {
+                max_step = d;
+            }
+        }
+        assert!(
+            max_step < 0.18,
+            "Mid-sine Stage A parameter jump clicked: max_step={max_step}"
+        );
+        eprintln!("[MEASURED MID-SINE CLICK] max_sample_delta={max_step:.5} (limit 0.18)");
+
+        // 3. NaN/Infinity recovery with all Stage A effects active.
+        let mut nan_eng = DspEngine::create(fs as i32, 2).unwrap();
+        assert_eq!(nan_eng.apply_params(&p_all), STATUS_OK);
+        assert_eq!(nan_eng.reset_state(), STATUS_OK);
+        let mut corrupt = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN].repeat(8);
+        assert_eq!(nan_eng.process(&mut corrupt), STATUS_OK);
+        assert!(corrupt.iter().all(|s| s.is_finite()));
+        let mut after = generate_stereo_sine(fs, 1_000.0, 0.2, 4_800);
+        assert_eq!(nan_eng.process(&mut after), STATUS_OK);
+        assert!(after.iter().all(|s| s.is_finite()));
+        // Reset kills reverb tail to exact zero.
+        assert_eq!(nan_eng.reset_state(), STATUS_OK);
+        let mut silence = vec![0.0_f32; 4_800 * 2];
+        assert_eq!(nan_eng.process(&mut silence), STATUS_OK);
+        assert!(silence.iter().all(|&s| s == 0.0_f32));
+
+        // 4. V2 snapshot round-trip + corrupt/V1 rejection without mutating active state.
+        let mut snap_eng = DspEngine::create(fs as i32, 2).unwrap();
+        assert_eq!(snap_eng.apply_snapshot_bytes(&p_all.to_le_bytes()), STATUS_OK);
+        assert_eq!(snap_eng.params().bass_boost, 0.7);
+        assert_eq!(snap_eng.params().treble_db, 5.0);
+        assert_eq!(snap_eng.params().loudness_mb, 750.0);
+        assert!(snap_eng.params().reverb.enabled);
+
+        // V1 (236-byte) snapshot rejected without mutating state.
+        let mut v1_fake = [0u8; SNAPSHOT_V1_BYTE_SIZE];
+        v1_fake[0..4].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(snap_eng.apply_snapshot_bytes(&v1_fake), STATUS_INVALID_SNAPSHOT);
+        // Corrupt V2 (loudness NaN) rejected without mutating state.
+        let mut bad_v2 = p_all.to_le_bytes();
+        bad_v2[244..248].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert_eq!(snap_eng.apply_snapshot_bytes(&bad_v2), STATUS_INVALID_SNAPSHOT);
+        assert_eq!(snap_eng.params().loudness_mb, 750.0);
+        assert_eq!(snap_eng.params().bass_boost, 0.7);
     }
 }

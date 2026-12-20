@@ -3,6 +3,7 @@ package com.shyntax.audio
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
@@ -492,5 +493,134 @@ class DspEngineControllerTest {
             allowProcessExit.countDown()
             audioThread.shutdownNow()
         }
+    }
+
+    // =========================================================================
+    // 6. Stage A DSP effects handoff (no Android session effects in Native) & honest dialog status
+    // =========================================================================
+
+    @Test
+    fun stageAEffectsStayInRustMailboxWithoutAttachingAndroidEffectsInNativeAndReturnInLegacy() {
+        val createdEq = mutableListOf<FakeEqHandle>()
+        val createdDsp = mutableListOf<FakeDspHandle>()
+        val stageASettings = AudioEffectSettings(
+            bass = 70,
+            treble = 6,
+            width = 50,
+            loudness = 600,
+            reverb = ReverbSettings(
+                enabled = true,
+                damp = 0.5f,
+                filter = 0.35f,
+                decay = 0.7f,
+                preDelay = 0.15f,
+                preDelayMix = 0.3f,
+                size = 0.7f,
+                mix = 0.5f
+            ),
+            eqEnabled = false,
+            eqPreamp = 5.0f
+        )
+
+        val effects = AudioEffectsController(
+            initialSettings = stageASettings,
+            eqFactory = { sid -> FakeEqHandle(sid).also { createdEq.add(it) } },
+            dspFactory = { sid -> FakeDspHandle(sid).also { createdDsp.add(it) } }
+        )
+        effects.updateSession(88)
+
+        val coordinator = DspEngineCoordinator(
+            effectsController = effects,
+            initialMode = DspProcessingMode.NATIVE,
+            initialSettings = stageASettings,
+            initialLimiterEnabled = true,
+            nativeStatusProvider = { NativeLoadStatus.Available },
+            publishGlobalState = false,
+            postToMain = { it() }
+        )
+
+        // Native active: Android session EQ & DSP MUST NOT attach even with all Stage A effects enabled.
+        assertEquals(EffectiveDspMode.NATIVE, coordinator.currentPolicy().effectiveMode)
+        assertFalse(effects.isEqAttached)
+        assertFalse(effects.isDspAttached)
+
+        // Mailbox zeroes preamp when eqEnabled=false, while preserving DSP-panel Bass/Treble/Loudness/Reverb.
+        val rustParams = coordinator.mailbox.current().rustParams
+        assertEquals(0.0f, rustParams.preampDb, 0f)
+        assertEquals(0.70f, rustParams.bassBoost, 1e-6f)
+        assertEquals(6.0f, rustParams.trebleDb, 1e-6f)
+        assertEquals(600.0f, rustParams.loudnessMb, 1e-6f)
+        assertEquals(stageASettings.reverb, rustParams.reverb)
+
+        // Switching to Legacy re-attaches Android DSP (and EQ once eqEnabled=true) without duplicates.
+        coordinator.setRequestedMode(DspProcessingMode.LEGACY)
+        assertTrue(effects.isDspAttached)
+        assertFalse(effects.isEqAttached)
+        coordinator.updateSettings(stageASettings.copy(eqEnabled = true))
+        assertTrue(effects.isEqAttached)
+        assertEquals(1, createdEq.size)
+        assertEquals(2, createdDsp.size) // 1 from pre-coordinator Legacy default, 1 on return to Legacy
+    }
+
+    @Test
+    fun dialogStatusDescriptionsAreHonestAcrossNativeLegacyFallbackAndBypassModes() {
+        val nativeStatus = DspRuntimeStatus(
+            requestedMode = DspProcessingMode.NATIVE,
+            effectiveMode = EffectiveDspMode.NATIVE,
+            nativeLibraryStatus = NativeLoadStatus.Available,
+            fallbackActive = false
+        )
+        assertTrue(nativeStatus.nativeEffectsSummary.contains("Bass"))
+        assertTrue(nativeStatus.nativeEffectsSummary.contains("Treble"))
+        assertTrue(nativeStatus.nativeEffectsSummary.contains("Loudness"))
+        assertTrue(nativeStatus.nativeEffectsSummary.contains("Reverb"))
+        assertTrue(nativeStatus.nativeEffectsSummary.contains("6 dtk"))
+        assertNotNull(nativeStatus.hiResNativeNotice)
+        assertTrue(nativeStatus.hiResNativeNotice!!.contains("sebelum limiter"))
+        assertTrue(
+            "Native notice must state that -1 dBFS peak capping applies when limiter is active",
+            nativeStatus.hiResNativeNotice!!.contains("saat aktif")
+        )
+        assertFalse(
+            "Native notice must not unconditionally imply peaks never exceed -1 dBFS when limiter is off",
+            nativeStatus.hiResNativeNotice!!.contains("atau puncak melampaui -1 dBFS")
+        )
+        assertFalse(
+            "Native DSP note must not falsely claim device-dependent Android effects",
+            nativeStatus.dspPanelStatusNote.contains("bergantung pada implementasi")
+        )
+        assertTrue(nativeStatus.dspPanelStatusNote.contains("Rust"))
+        assertFalse(
+            "Native Reverb note must not claim Android built-in reverb",
+            nativeStatus.reverbPanelStatusNote.contains("bawaan Android")
+        )
+        assertTrue(nativeStatus.reverbPanelStatusNote.contains("0,2–6,0 dtk"))
+
+        val legacyStatus = DspRuntimeStatus(
+            requestedMode = DspProcessingMode.LEGACY,
+            effectiveMode = EffectiveDspMode.LEGACY,
+            fallbackActive = false
+        )
+        assertNull(legacyStatus.hiResNativeNotice)
+        assertTrue(legacyStatus.dspPanelStatusNote.contains("Mode Legacy"))
+        assertTrue(legacyStatus.reverbPanelStatusNote.contains("bawaan Android"))
+
+        val fallbackStatus = DspRuntimeStatus(
+            requestedMode = DspProcessingMode.NATIVE,
+            effectiveMode = EffectiveDspMode.LEGACY,
+            nativeLibraryStatus = NativeLoadStatus.Unavailable("missing .so"),
+            fallbackActive = true
+        )
+        assertTrue(fallbackStatus.nativeEffectsSummary.contains("fallback"))
+        assertTrue(fallbackStatus.dspPanelStatusNote.contains("Fallback ke Legacy"))
+
+        val bypassStatus = DspRuntimeStatus(
+            requestedMode = DspProcessingMode.BYPASS,
+            effectiveMode = EffectiveDspMode.BYPASS,
+            fallbackActive = false
+        )
+        assertTrue(bypassStatus.nativeEffectsSummary.contains("bypass"))
+        assertTrue(bypassStatus.dspPanelStatusNote.contains("Bypass"))
+        assertTrue(bypassStatus.reverbPanelStatusNote.contains("Bypass"))
     }
 }

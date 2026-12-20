@@ -188,7 +188,7 @@ fun EqualizerDialog(
                             Slider(value=dspW,onValueChange={dspW=it},valueRange=0f..100f,colors=dspSliderColors)
                             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){Text("LOUDNESS ENHANCER",color=Color.White,fontSize=10.sp,fontWeight=FontWeight.Bold);Text(dspL.toInt().toString()+" mB",color=eqBlue,fontSize=11.sp)}
                             Slider(value=dspL,onValueChange={dspL=it},valueRange=0f..1000f,steps=19,colors=dspSliderColors)
-                            Text("Ketersediaan efek bergantung pada implementasi audio perangkat. Jika efek tidak didukung, aplikasi melewatinya dengan aman.",color=eqMuted,fontSize=9.sp)
+                            Text(DspRuntimeState.uiStatus.dspPanelStatusNote,color=eqMuted,fontSize=9.sp)
                             Button(onClick={onDspChange(dspB.toInt(),dspT.toInt(),dspW.toInt(),dspL.toInt())},modifier=Modifier.fillMaxWidth()){Text("TERAPKAN DSP")}
                         }
                     }
@@ -289,7 +289,7 @@ private fun ReverbPanel(reverb:ReverbSettings,onReverbChange:(ReverbSettings)->U
                 }
                 ReverbKnob("",rv.mix,132.dp,showCaption=false){update(rv.copy(mix=it))}
             }
-            Text("Geser knob ke atas atau bawah untuk mengubah nilai. Reverb memakai efek ruangan bawaan Android; bila perangkat tidak mendukung parameter lengkap, aplikasi memakai preset ruangan terdekat.",color=eqMuted,fontSize=9.sp)
+            Text(DspRuntimeState.uiStatus.reverbPanelStatusNote,color=eqMuted,fontSize=9.sp)
         }
     }
 }

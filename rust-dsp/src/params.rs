@@ -1,12 +1,12 @@
 //! Versioned parameter snapshot model, UI constants, and strict binary codec.
 //!
-//! # Snapshot V1 Binary Layout (236 bytes, little-endian)
+//! # Snapshot V2 Binary Layout (276 bytes, little-endian)
 //! Shared identically with `RustDspSnapshotCodec` in `RustDspBridge.kt`:
 //!
 //! | Byte Offset | Size | Type | Field | Valid Range |
 //! |---:|---:|---|---|---|
-//! | `0..4` | 4 | `u32` | `version` | Must be `1` ([`SNAPSHOT_VERSION`]) |
-//! | `4..8` | 4 | `u32` | `flags` | Bit 0: `enabled`, Bit 1: `eq_enabled`, Bit 2: `limiter_enabled`; bits 3..31 must be `0` |
+//! | `0..4` | 4 | `u32` | `version` | Must be `2` ([`SNAPSHOT_VERSION`]) |
+//! | `4..8` | 4 | `u32` | `flags` | Bit 0: `enabled`, Bit 1: `eq_enabled`, Bit 2: `limiter_enabled`, Bit 3: `reverb_enabled`; bits 4..31 must be `0` |
 //! | `8..12` | 4 | `u32` | `eq_mode` | `0` = Graphic31, `1` = Graphic10, `2` = Parametric |
 //! | `12..16` | 4 | `f32` | `preamp_db` | `-12.0..=12.0` |
 //! | `16..20` | 4 | `f32` | `stereo_width` | `0.0..=1.0` (UI `0..100` divided by `100`) |
@@ -15,6 +15,24 @@
 //! | `28..32` | 4 | `f32` | `limiter_release_ms` | `5.0..=500.0` (default `50.0` ms) |
 //! | `32..156` | 124 | `31 × f32` | `graphic_gains_db` | Each `-12.0..=12.0` |
 //! | `156..236` | 80 | `5 × (u32, f32, f32, f32)` | `parametric[0..5]` | `filter_type` `0..=5`, `freq_hz` `20..=20000`, `gain_db` `-12..=12`, `q` `0.3..=4.0` |
+//! | `236..240` | 4 | `f32` | `bass_boost` | `0.0..=1.0` (UI `0..100%` divided by `100`) |
+//! | `240..244` | 4 | `f32` | `treble_db` | `-12.0..=12.0` (UI `-12..+12 dB`) |
+//! | `244..248` | 4 | `f32` | `loudness_mb` | `0.0..=1000.0` (UI `0..1000 mB`) |
+//! | `248..252` | 4 | `f32` | `reverb_damp` | `0.0..=1.0` |
+//! | `252..256` | 4 | `f32` | `reverb_filter` | `0.0..=1.0` |
+//! | `256..260` | 4 | `f32` | `reverb_decay` | `0.0..=1.0` |
+//! | `260..264` | 4 | `f32` | `reverb_pre_delay` | `0.0..=1.0` |
+//! | `264..268` | 4 | `f32` | `reverb_pre_delay_mix` | `0.0..=1.0` |
+//! | `268..272` | 4 | `f32` | `reverb_size` | `0.0..=1.0` |
+//! | `272..276` | 4 | `f32` | `reverb_mix` | `0.0..=1.0` |
+//!
+//! # V1 Snapshot Rejection Policy
+//! Legacy V1 snapshots (236 bytes, `version == 1`) are **strictly rejected** with
+//! [`STATUS_INVALID_SNAPSHOT`]. Binary DSP snapshots are never persisted to disk
+//! (they are encoded live from `SharedPreferences` by Kotlin bundled in the same
+//! APK as `libshyntax_rust_dsp.so`), so strict rejection guarantees fast, honest
+//! fallback to Legacy if a mismatched `.so` and APK were ever paired, instead of
+//! silently zeroing Bass/Treble/Loudness/Reverb.
 //!
 //! Any snapshot with wrong byte length, unknown version/flags/mode/filter_type,
 //! non-finite float (`NaN`/`±Infinity`), or out-of-range value is strictly
@@ -24,10 +42,13 @@ use std::f64::consts::SQRT_2;
 
 use crate::biquad::FilterType;
 use crate::engine::STATUS_INVALID_SNAPSHOT;
+use crate::reverb::ReverbParams;
 
-/// Current binary snapshot format version.
-pub const SNAPSHOT_VERSION: u32 = 1;
-/// Exact byte length of a V1 snapshot.
+/// Current binary snapshot format version (V2: adds Bass, Treble, Loudness, Reverb).
+pub const SNAPSHOT_VERSION: u32 = 2;
+/// Exact byte length of a V2 snapshot.
+pub const SNAPSHOT_V2_BYTE_SIZE: usize = 276;
+/// Historical V1 snapshot byte size (strictly rejected in V2).
 pub const SNAPSHOT_V1_BYTE_SIZE: usize = 236;
 
 /// Master DSP enable bit (`0` = total bit-exact bypass).
@@ -36,8 +57,11 @@ pub const FLAG_ENABLED: u32 = 1 << 0;
 pub const FLAG_EQ_ENABLED: u32 = 1 << 1;
 /// Peak limiter enable bit.
 pub const FLAG_LIMITER_ENABLED: u32 = 1 << 2;
-/// Mask of all defined flag bits in V1.
-pub const FLAGS_KNOWN_MASK: u32 = FLAG_ENABLED | FLAG_EQ_ENABLED | FLAG_LIMITER_ENABLED;
+/// Stereo reverb enable bit (V2).
+pub const FLAG_REVERB_ENABLED: u32 = 1 << 3;
+/// Mask of all defined flag bits in V2.
+pub const FLAGS_KNOWN_MASK: u32 =
+    FLAG_ENABLED | FLAG_EQ_ENABLED | FLAG_LIMITER_ENABLED | FLAG_REVERB_ENABLED;
 
 /// Number of bands in 31-band graphic EQ.
 pub const GRAPHIC_31_BAND_COUNT: usize = 31;
@@ -81,6 +105,14 @@ pub const MIN_STEREO_WIDTH: f32 = 0.0;
 pub const MAX_STEREO_WIDTH: f32 = 1.0;
 pub const MIN_STEREO_BALANCE: f32 = -1.0;
 pub const MAX_STEREO_BALANCE: f32 = 1.0;
+pub const MIN_BASS_BOOST: f32 = 0.0;
+pub const MAX_BASS_BOOST: f32 = 1.0;
+pub const MIN_TREBLE_DB: f32 = -12.0;
+pub const MAX_TREBLE_DB: f32 = 12.0;
+pub const MIN_LOUDNESS_MB: f32 = 0.0;
+pub const MAX_LOUDNESS_MB: f32 = 1_000.0;
+pub const MIN_REVERB_KNOB: f32 = 0.0;
+pub const MAX_REVERB_KNOB: f32 = 1.0;
 
 /// Default limiter ceiling (-1.0 dBFS), matching `ShyntaxLimiterProcessor.kt`.
 pub const DEFAULT_LIMITER_CEILING: f32 = 0.8912509;
@@ -146,6 +178,14 @@ pub struct DspParams {
     pub limiter_release_ms: f32,
     pub graphic_gains_db: [f32; GRAPHIC_31_BAND_COUNT],
     pub parametric_bands: [ParametricBandParams; PARAMETRIC_BAND_COUNT],
+    /// Bass boost normalized `0.0..=1.0` (UI `0..100%`).
+    pub bass_boost: f32,
+    /// Treble shelf gain `-12.0..=12.0` dB (UI `-12..+12 dB`).
+    pub treble_db: f32,
+    /// Dynamic loudness target `0.0..=1000.0` mB (`0..10 dB`).
+    pub loudness_mb: f32,
+    /// Stereo reverb controls (`enabled` + 7 UI knobs `0.0..=1.0`).
+    pub reverb: ReverbParams,
 }
 
 impl Default for DspParams {
@@ -168,6 +208,10 @@ impl Default for DspParams {
                 ParametricBandParams::peaking(DEFAULT_PARAMETRIC_FREQS_HZ[3], 0.0, 1.0),
                 ParametricBandParams::peaking(DEFAULT_PARAMETRIC_FREQS_HZ[4], 0.0, 1.0),
             ],
+            bass_boost: 0.0,
+            treble_db: 0.0,
+            loudness_mb: 0.0,
+            reverb: ReverbParams::default(),
         }
     }
 }
@@ -196,12 +240,22 @@ impl DspParams {
             check_range(band.gain_db, MIN_GAIN_DB, MAX_GAIN_DB)?;
             check_range(band.q, MIN_PARAM_Q, MAX_PARAM_Q)?;
         }
+        check_range(self.bass_boost, MIN_BASS_BOOST, MAX_BASS_BOOST)?;
+        check_range(self.treble_db, MIN_TREBLE_DB, MAX_TREBLE_DB)?;
+        check_range(self.loudness_mb, MIN_LOUDNESS_MB, MAX_LOUDNESS_MB)?;
+        check_range(self.reverb.damp, MIN_REVERB_KNOB, MAX_REVERB_KNOB)?;
+        check_range(self.reverb.filter, MIN_REVERB_KNOB, MAX_REVERB_KNOB)?;
+        check_range(self.reverb.decay, MIN_REVERB_KNOB, MAX_REVERB_KNOB)?;
+        check_range(self.reverb.pre_delay, MIN_REVERB_KNOB, MAX_REVERB_KNOB)?;
+        check_range(self.reverb.pre_delay_mix, MIN_REVERB_KNOB, MAX_REVERB_KNOB)?;
+        check_range(self.reverb.size, MIN_REVERB_KNOB, MAX_REVERB_KNOB)?;
+        check_range(self.reverb.mix, MIN_REVERB_KNOB, MAX_REVERB_KNOB)?;
         Ok(())
     }
 
-    /// Decodes and validates a V1 little-endian snapshot byte slice without heap allocation.
+    /// Decodes and validates a V2 little-endian snapshot byte slice without heap allocation.
     pub fn from_le_bytes(bytes: &[u8]) -> Result<Self, i32> {
-        if bytes.len() != SNAPSHOT_V1_BYTE_SIZE {
+        if bytes.len() != SNAPSHOT_V2_BYTE_SIZE {
             return Err(STATUS_INVALID_SNAPSHOT);
         }
 
@@ -244,6 +298,20 @@ impl DspParams {
             };
         }
 
+        let bass_boost = normalize_zero(read_f32_le(bytes, 236));
+        let treble_db = normalize_zero(read_f32_le(bytes, 240));
+        let loudness_mb = normalize_zero(read_f32_le(bytes, 244));
+        let reverb = ReverbParams {
+            enabled: (flags & FLAG_REVERB_ENABLED) != 0,
+            damp: normalize_zero(read_f32_le(bytes, 248)),
+            filter: normalize_zero(read_f32_le(bytes, 252)),
+            decay: normalize_zero(read_f32_le(bytes, 256)),
+            pre_delay: normalize_zero(read_f32_le(bytes, 260)),
+            pre_delay_mix: normalize_zero(read_f32_le(bytes, 264)),
+            size: normalize_zero(read_f32_le(bytes, 268)),
+            mix: normalize_zero(read_f32_le(bytes, 272)),
+        };
+
         let params = Self {
             enabled: (flags & FLAG_ENABLED) != 0,
             eq_enabled: (flags & FLAG_EQ_ENABLED) != 0,
@@ -256,14 +324,18 @@ impl DspParams {
             limiter_release_ms,
             graphic_gains_db,
             parametric_bands,
+            bass_boost,
+            treble_db,
+            loudness_mb,
+            reverb,
         };
         params.validate()?;
         Ok(params)
     }
 
-    /// Encodes this snapshot into the exact 236-byte V1 little-endian layout.
-    pub fn to_le_bytes(&self) -> [u8; SNAPSHOT_V1_BYTE_SIZE] {
-        let mut out = [0u8; SNAPSHOT_V1_BYTE_SIZE];
+    /// Encodes this snapshot into the exact 276-byte V2 little-endian layout.
+    pub fn to_le_bytes(&self) -> [u8; SNAPSHOT_V2_BYTE_SIZE] {
+        let mut out = [0u8; SNAPSHOT_V2_BYTE_SIZE];
         let mut flags = 0u32;
         if self.enabled {
             flags |= FLAG_ENABLED;
@@ -273,6 +345,9 @@ impl DspParams {
         }
         if self.limiter_enabled {
             flags |= FLAG_LIMITER_ENABLED;
+        }
+        if self.reverb.enabled {
+            flags |= FLAG_REVERB_ENABLED;
         }
 
         write_u32_le(&mut out, 0, SNAPSHOT_VERSION);
@@ -294,6 +369,17 @@ impl DspParams {
             write_f32_le(&mut out, base + 8, band.gain_db);
             write_f32_le(&mut out, base + 12, band.q);
         }
+
+        write_f32_le(&mut out, 236, self.bass_boost);
+        write_f32_le(&mut out, 240, self.treble_db);
+        write_f32_le(&mut out, 244, self.loudness_mb);
+        write_f32_le(&mut out, 248, self.reverb.damp);
+        write_f32_le(&mut out, 252, self.reverb.filter);
+        write_f32_le(&mut out, 256, self.reverb.decay);
+        write_f32_le(&mut out, 260, self.reverb.pre_delay);
+        write_f32_le(&mut out, 264, self.reverb.pre_delay_mix);
+        write_f32_le(&mut out, 268, self.reverb.size);
+        write_f32_le(&mut out, 272, self.reverb.mix);
         out
     }
 }
@@ -351,7 +437,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn snapshot_v1_round_trip_and_exact_byte_size() {
+    fn snapshot_v2_round_trip_and_exact_byte_size() {
         let mut params = DspParams::default();
         params.eq_enabled = true;
         params.eq_mode = EqMode::Parametric;
@@ -372,20 +458,42 @@ mod tests {
             gain_db: 0.0,
             q: 0.707,
         };
+        params.bass_boost = 0.75;
+        params.treble_db = -4.0;
+        params.loudness_mb = 650.0;
+        params.reverb = ReverbParams {
+            enabled: true,
+            damp: 0.45,
+            filter: 0.30,
+            decay: 0.70,
+            pre_delay: 0.15,
+            pre_delay_mix: 0.35,
+            size: 0.80,
+            mix: 0.50,
+        };
 
         let bytes = params.to_le_bytes();
-        assert_eq!(bytes.len(), SNAPSHOT_V1_BYTE_SIZE);
+        assert_eq!(bytes.len(), SNAPSHOT_V2_BYTE_SIZE);
         let decoded = DspParams::from_le_bytes(&bytes).unwrap();
         assert_eq!(decoded, params);
     }
 
     #[test]
-    fn snapshot_rejects_wrong_length_version_flags_enums_and_corrupt_floats() {
+    fn snapshot_rejects_v1_wrong_length_version_flags_enums_and_corrupt_floats() {
         let valid = DspParams::default().to_le_bytes();
+
+        // Legacy V1 236-byte snapshot (with version=1) must be strictly rejected.
+        let mut legacy_v1 = [0u8; SNAPSHOT_V1_BYTE_SIZE];
+        legacy_v1.copy_from_slice(&valid[..SNAPSHOT_V1_BYTE_SIZE]);
+        write_u32_le(&mut legacy_v1, 0, 1);
+        assert_eq!(
+            DspParams::from_le_bytes(&legacy_v1).unwrap_err(),
+            STATUS_INVALID_SNAPSHOT
+        );
 
         // Wrong length
         assert_eq!(
-            DspParams::from_le_bytes(&valid[..SNAPSHOT_V1_BYTE_SIZE - 1]).unwrap_err(),
+            DspParams::from_le_bytes(&valid[..SNAPSHOT_V2_BYTE_SIZE - 1]).unwrap_err(),
             STATUS_INVALID_SNAPSHOT
         );
         let mut too_long = valid.to_vec();
@@ -395,17 +503,22 @@ mod tests {
             STATUS_INVALID_SNAPSHOT
         );
 
-        // Wrong version
+        // Wrong version (1 or 3)
         let mut bad_ver = valid;
-        write_u32_le(&mut bad_ver, 0, 2);
+        write_u32_le(&mut bad_ver, 0, 1);
+        assert_eq!(
+            DspParams::from_le_bytes(&bad_ver).unwrap_err(),
+            STATUS_INVALID_SNAPSHOT
+        );
+        write_u32_le(&mut bad_ver, 0, 3);
         assert_eq!(
             DspParams::from_le_bytes(&bad_ver).unwrap_err(),
             STATUS_INVALID_SNAPSHOT
         );
 
-        // Unknown flag bit
+        // Unknown flag bit (bit 4 and above)
         let mut bad_flag = valid;
-        write_u32_le(&mut bad_flag, 4, 1 << 7);
+        write_u32_le(&mut bad_flag, 4, 1 << 4);
         assert_eq!(
             DspParams::from_le_bytes(&bad_flag).unwrap_err(),
             STATUS_INVALID_SNAPSHOT
@@ -450,5 +563,94 @@ mod tests {
             DspParams::from_le_bytes(&bad_q).unwrap_err(),
             STATUS_INVALID_SNAPSHOT
         );
+
+        // V2 new field bounds & NaN rejection: bass_boost, treble_db, loudness_mb, reverb knobs.
+        for &(offset, bad_val) in &[
+            (236usize, -0.01_f32),
+            (236, 1.01),
+            (236, f32::NAN),
+            (240, -12.1),
+            (240, 12.1),
+            (240, f32::INFINITY),
+            (244, -1.0),
+            (244, 1_000.1),
+            (244, f32::NAN),
+            (248, 1.5),
+            (252, -0.1),
+            (256, f32::NAN),
+            (260, 1.1),
+            (264, -0.5),
+            (268, f32::NEG_INFINITY),
+            (272, 1.01),
+        ] {
+            let mut bad = valid;
+            write_f32_le(&mut bad, offset, bad_val);
+            assert_eq!(
+                DspParams::from_le_bytes(&bad).unwrap_err(),
+                STATUS_INVALID_SNAPSHOT,
+                "Expected rejection at offset {offset} for {bad_val}"
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_v2_golden_byte_vector_for_kotlin_parity() {
+        let mut p = DspParams::default();
+        p.enabled = true;
+        p.eq_enabled = true;
+        p.eq_mode = EqMode::Parametric;
+        p.preamp_db = -3.0;
+        p.stereo_width = 0.5;
+        p.stereo_balance = 0.25;
+        p.limiter_enabled = true;
+        p.graphic_gains_db[17] = 5.5;
+        p.parametric_bands[0] = ParametricBandParams {
+            filter_type: FilterType::LowShelf,
+            freq_hz: 90.0,
+            gain_db: 4.0,
+            q: 0.707,
+        };
+        p.parametric_bands[4] = ParametricBandParams {
+            filter_type: FilterType::HighPass,
+            freq_hz: 40.0,
+            gain_db: 0.0,
+            q: 0.707,
+        };
+        p.bass_boost = 0.75;
+        p.treble_db = -6.0;
+        p.loudness_mb = 500.0;
+        p.reverb = ReverbParams {
+            enabled: true,
+            damp: 0.50,
+            filter: 0.35,
+            decay: 0.70,
+            pre_delay: 0.15,
+            pre_delay_mix: 0.30,
+            size: 0.70,
+            mix: 0.50,
+        };
+
+        let bytes = p.to_le_bytes();
+        assert_eq!(bytes.len(), SNAPSHOT_V2_BYTE_SIZE);
+        // Compute FNV-1a 64-bit hash over all 276 bytes for byte-for-byte parity with Kotlin test.
+        let mut fnv: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in &bytes {
+            fnv ^= b as u64;
+            fnv = fnv.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        eprintln!("[GOLDEN V2 FNV64] 0x{fnv:016x}");
+        assert_eq!(fnv, 0xab2f_17cb_fce8_d1f6);
+        assert_eq!(read_u32_le(&bytes, 0), 2);
+        assert_eq!(read_u32_le(&bytes, 4), 0x0f);
+        assert_eq!(read_f32_le(&bytes, 236), 0.75);
+        assert_eq!(read_f32_le(&bytes, 240), -6.0);
+        assert_eq!(read_f32_le(&bytes, 244), 500.0);
+        assert_eq!(read_f32_le(&bytes, 248), 0.50);
+        assert_eq!(read_f32_le(&bytes, 252), 0.35);
+        assert_eq!(read_f32_le(&bytes, 256), 0.70);
+        assert_eq!(read_f32_le(&bytes, 260), 0.15);
+        assert_eq!(read_f32_le(&bytes, 264), 0.30);
+        assert_eq!(read_f32_le(&bytes, 268), 0.70);
+        assert_eq!(read_f32_le(&bytes, 272), 0.50);
     }
 }

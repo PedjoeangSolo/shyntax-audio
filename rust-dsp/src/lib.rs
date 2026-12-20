@@ -18,7 +18,7 @@
 //!   starting at byte offset `0` of the direct buffer (JNI `GetDirectBufferAddress`
 //!   ignores `ByteBuffer.position()` unless the caller passes a `slice()`).
 //! - `nativeApplySnapshot` expects a **direct `ByteBuffer`** containing a
-//!   236-byte V1 little-endian snapshot starting at byte offset `0`.
+//!   276-byte V2 little-endian snapshot starting at byte offset `0`.
 //! - `nativeReadMeter` writes a 40-byte V1 little-endian meter snapshot starting
 //!   at byte offset `0` of a direct `ByteBuffer`.
 //! - Pointer alignment is NOT assumed: Rust reads/writes via `&[u8]`/`&mut [u8]`
@@ -27,9 +27,11 @@
 pub mod biquad;
 pub mod engine;
 pub mod limiter;
+pub mod loudness;
 pub mod meter;
 pub mod params;
 pub mod resampler;
+pub mod reverb;
 pub mod stereo;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -45,7 +47,7 @@ use crate::engine::{
     STATUS_NOT_DIRECT_BUFFER, STATUS_NULL_BUFFER, STATUS_OK,
 };
 use crate::meter::METER_V1_BYTE_SIZE;
-use crate::params::SNAPSHOT_V1_BYTE_SIZE;
+use crate::params::SNAPSHOT_V2_BYTE_SIZE;
 use crate::resampler::{Resampler, ResamplerQuality};
 
 #[inline]
@@ -109,17 +111,17 @@ pub(crate) unsafe fn apply_snapshot_handle_raw_bytes(
     let Some(engine_ptr) = handle_to_ptr(handle) else {
         return STATUS_INVALID_HANDLE;
     };
-    if byte_length != SNAPSHOT_V1_BYTE_SIZE as i32 {
+    if byte_length != SNAPSHOT_V2_BYTE_SIZE as i32 {
         return STATUS_INVALID_SNAPSHOT;
     }
-    if capacity_bytes < SNAPSHOT_V1_BYTE_SIZE {
+    if capacity_bytes < SNAPSHOT_V2_BYTE_SIZE {
         return STATUS_BUFFER_TOO_SMALL;
     }
     if ptr.is_null() {
         return STATUS_NULL_BUFFER;
     }
     let engine = &mut *engine_ptr;
-    let bytes = slice::from_raw_parts(ptr, SNAPSHOT_V1_BYTE_SIZE);
+    let bytes = slice::from_raw_parts(ptr, SNAPSHOT_V2_BYTE_SIZE);
     engine.apply_snapshot_bytes(bytes)
 }
 
@@ -276,14 +278,14 @@ pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeApplySnapshot<
         if snapshot.is_null() {
             return STATUS_NULL_BUFFER;
         }
-        if byte_length != SNAPSHOT_V1_BYTE_SIZE as i32 {
+        if byte_length != SNAPSHOT_V2_BYTE_SIZE as i32 {
             return STATUS_INVALID_SNAPSHOT;
         }
         let capacity_bytes = match env.get_direct_buffer_capacity(&snapshot) {
             Ok(cap) => cap,
             Err(_) => return STATUS_NOT_DIRECT_BUFFER,
         };
-        if capacity_bytes < SNAPSHOT_V1_BYTE_SIZE {
+        if capacity_bytes < SNAPSHOT_V2_BYTE_SIZE {
             return STATUS_BUFFER_TOO_SMALL;
         }
         let ptr = match env.get_direct_buffer_address(&snapshot) {
@@ -902,7 +904,7 @@ mod tests {
                     handle,
                     snap.as_ptr(),
                     16,
-                    SNAPSHOT_V1_BYTE_SIZE as i32
+                    SNAPSHOT_V2_BYTE_SIZE as i32
                 ),
                 STATUS_BUFFER_TOO_SMALL
             );
@@ -910,8 +912,8 @@ mod tests {
                 apply_snapshot_handle_raw_bytes(
                     handle,
                     std::ptr::null(),
-                    SNAPSHOT_V1_BYTE_SIZE,
-                    SNAPSHOT_V1_BYTE_SIZE as i32
+                    SNAPSHOT_V2_BYTE_SIZE,
+                    SNAPSHOT_V2_BYTE_SIZE as i32
                 ),
                 STATUS_NULL_BUFFER
             );

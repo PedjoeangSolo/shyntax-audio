@@ -73,10 +73,11 @@ data class RustParametricBand(
 )
 
 /**
- * Complete atomic parameter snapshot sent to the Rust DSP engine over JNI.
+ * Complete atomic parameter snapshot sent to the Rust DSP engine over JNI (Snapshot V2).
  *
- * Legacy Android session effects (`bass`, `treble`, `loudness`, `reverb`) are
- * intentionally excluded in Stage 3 and remain owned by `NativeDspEngine`/`NativeEqEngine`.
+ * Includes EQ, Preamp, Bass Boost, Treble, Dynamic Loudness, Stereo Reverb,
+ * Stereo Width/Balance, and Peak Limiter — all processed in Rust strictly
+ * before the Peak Limiter and Post-DSP Meter.
  */
 data class RustDspParams(
     val enabled: Boolean = true,
@@ -89,7 +90,11 @@ data class RustDspParams(
     val limiterCeiling: Float = RustDspBridge.DEFAULT_LIMITER_CEILING,
     val limiterReleaseMs: Float = RustDspBridge.DEFAULT_LIMITER_RELEASE_MS,
     val graphicGainsDb: List<Float> = DEFAULT_GRAPHIC_GAINS,
-    val parametricBands: List<RustParametricBand> = DEFAULT_PARAMETRIC_BANDS
+    val parametricBands: List<RustParametricBand> = DEFAULT_PARAMETRIC_BANDS,
+    val bassBoost: Float = 0f,
+    val trebleDb: Float = 0f,
+    val loudnessMb: Float = 0f,
+    val reverb: ReverbSettings = ReverbSettings()
 ) {
     companion object {
         val GRAPHIC_31_FREQUENCIES_HZ: FloatArray = floatArrayOf(
@@ -172,7 +177,11 @@ data class RustDspParams(
                 limiterCeiling = RustDspBridge.DEFAULT_LIMITER_CEILING,
                 limiterReleaseMs = RustDspBridge.DEFAULT_LIMITER_RELEASE_MS,
                 graphicGainsDb = graphicGains,
-                parametricBands = parametricBands
+                parametricBands = parametricBands,
+                bassBoost = safe.bass.coerceIn(0, 100) / 100f,
+                trebleDb = safe.treble.coerceIn(-12, 12).toFloat(),
+                loudnessMb = safe.loudness.coerceIn(0, 1000).toFloat(),
+                reverb = safe.reverb
             )
         }
     }
@@ -201,7 +210,7 @@ data class RustDspMeterSnapshot(
 }
 
 /**
- * Versioned little-endian binary codec for V1 parameter snapshots (236 bytes)
+ * Versioned little-endian binary codec for V2 parameter snapshots (276 bytes)
  * and V1 post-DSP meter readouts (40 bytes).
  *
  * Binary layout must match `rust-dsp/src/params.rs` and `rust-dsp/src/meter.rs`
@@ -225,26 +234,37 @@ object RustDspSnapshotCodec {
             if (!inRange(band.gainDb, RustDspBridge.MIN_GAIN_DB, RustDspBridge.MAX_GAIN_DB)) return false
             if (!inRange(band.q, RustDspBridge.MIN_PARAM_Q, RustDspBridge.MAX_PARAM_Q)) return false
         }
+        if (!inRange(params.bassBoost, RustDspBridge.MIN_BASS_BOOST, RustDspBridge.MAX_BASS_BOOST)) return false
+        if (!inRange(params.trebleDb, RustDspBridge.MIN_TREBLE_DB, RustDspBridge.MAX_TREBLE_DB)) return false
+        if (!inRange(params.loudnessMb, RustDspBridge.MIN_LOUDNESS_MB, RustDspBridge.MAX_LOUDNESS_MB)) return false
+        val rv = params.reverb
+        if (!inRange(rv.damp, RustDspBridge.MIN_REVERB_KNOB, RustDspBridge.MAX_REVERB_KNOB)) return false
+        if (!inRange(rv.filter, RustDspBridge.MIN_REVERB_KNOB, RustDspBridge.MAX_REVERB_KNOB)) return false
+        if (!inRange(rv.decay, RustDspBridge.MIN_REVERB_KNOB, RustDspBridge.MAX_REVERB_KNOB)) return false
+        if (!inRange(rv.preDelay, RustDspBridge.MIN_REVERB_KNOB, RustDspBridge.MAX_REVERB_KNOB)) return false
+        if (!inRange(rv.preDelayMix, RustDspBridge.MIN_REVERB_KNOB, RustDspBridge.MAX_REVERB_KNOB)) return false
+        if (!inRange(rv.size, RustDspBridge.MIN_REVERB_KNOB, RustDspBridge.MAX_REVERB_KNOB)) return false
+        if (!inRange(rv.mix, RustDspBridge.MIN_REVERB_KNOB, RustDspBridge.MAX_REVERB_KNOB)) return false
         return true
     }
 
     /**
-     * Validates and encodes [params] into a fresh 236-byte little-endian array,
+     * Validates and encodes [params] into a fresh 276-byte little-endian array,
      * or returns `null` if any field is non-finite or out of range.
      */
     fun encodeToByteArray(params: RustDspParams): ByteArray? {
         if (!isValid(params)) return null
-        val bytes = ByteArray(RustDspBridge.SNAPSHOT_V1_BYTE_SIZE)
+        val bytes = ByteArray(RustDspBridge.SNAPSHOT_V2_BYTE_SIZE)
         val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
         return if (encodeInto(params, buffer)) bytes else null
     }
 
     /**
-     * Validates and encodes [params] into bytes `0..235` of [dest] in little-endian order.
+     * Validates and encodes [params] into bytes `0..275` of [dest] in little-endian order.
      * Returns `false` without mutating [dest] if validation fails or capacity is too small.
      */
     fun encodeInto(params: RustDspParams, dest: ByteBuffer): Boolean {
-        if (!isValid(params) || dest.capacity() < RustDspBridge.SNAPSHOT_V1_BYTE_SIZE) {
+        if (!isValid(params) || dest.capacity() < RustDspBridge.SNAPSHOT_V2_BYTE_SIZE) {
             return false
         }
         val view = if (dest.order() == ByteOrder.LITTLE_ENDIAN) {
@@ -256,6 +276,7 @@ object RustDspSnapshotCodec {
         if (params.enabled) flags = flags or RustDspBridge.FLAG_ENABLED
         if (params.eqEnabled) flags = flags or RustDspBridge.FLAG_EQ_ENABLED
         if (params.limiterEnabled) flags = flags or RustDspBridge.FLAG_LIMITER_ENABLED
+        if (params.reverb.enabled) flags = flags or RustDspBridge.FLAG_REVERB_ENABLED
 
         view.putInt(0, RustDspBridge.SNAPSHOT_VERSION)
         view.putInt(4, flags)
@@ -277,6 +298,17 @@ object RustDspSnapshotCodec {
             view.putFloat(base + 8, normalizeZero(band.gainDb))
             view.putFloat(base + 12, band.q)
         }
+
+        view.putFloat(236, normalizeZero(params.bassBoost))
+        view.putFloat(240, normalizeZero(params.trebleDb))
+        view.putFloat(244, normalizeZero(params.loudnessMb))
+        view.putFloat(248, normalizeZero(params.reverb.damp))
+        view.putFloat(252, normalizeZero(params.reverb.filter))
+        view.putFloat(256, normalizeZero(params.reverb.decay))
+        view.putFloat(260, normalizeZero(params.reverb.preDelay))
+        view.putFloat(264, normalizeZero(params.reverb.preDelayMix))
+        view.putFloat(268, normalizeZero(params.reverb.size))
+        view.putFloat(272, normalizeZero(params.reverb.mix))
         return true
     }
 
@@ -420,7 +452,7 @@ class RustDspEngine internal constructor(
     private val nativeHandle = AtomicLong(handle)
     private val callState = AtomicInteger(if (handle == 0L) CLOSED_BIT else 0)
     private val snapshotBuffer: ByteBuffer =
-        ByteBuffer.allocateDirect(RustDspBridge.SNAPSHOT_V1_BYTE_SIZE).order(ByteOrder.LITTLE_ENDIAN)
+        ByteBuffer.allocateDirect(RustDspBridge.SNAPSHOT_V2_BYTE_SIZE).order(ByteOrder.LITTLE_ENDIAN)
     private val meterBuffer: ByteBuffer =
         ByteBuffer.allocateDirect(RustDspBridge.METER_V1_BYTE_SIZE).order(ByteOrder.LITTLE_ENDIAN)
 
@@ -463,7 +495,7 @@ class RustDspEngine internal constructor(
                 RustDspBridge.STATUS_INVALID_SNAPSHOT
             } else {
                 try {
-                    backend.applySnapshot(handle, snapshotBuffer, RustDspBridge.SNAPSHOT_V1_BYTE_SIZE)
+                    backend.applySnapshot(handle, snapshotBuffer, RustDspBridge.SNAPSHOT_V2_BYTE_SIZE)
                 } catch (_: LinkageError) {
                     RustDspBridge.STATUS_NATIVE_UNAVAILABLE
                 }
@@ -472,13 +504,13 @@ class RustDspEngine internal constructor(
     }
 
     /**
-     * Applies a raw pre-encoded direct [ByteBuffer] snapshot (V1, 236 bytes).
+     * Applies a raw pre-encoded direct [ByteBuffer] snapshot (V2, 276 bytes).
      */
     fun applySnapshot(buffer: ByteBuffer?, byteLength: Int): Int {
         if (isClosed) return RustDspBridge.STATUS_INVALID_HANDLE
         if (buffer == null) return RustDspBridge.STATUS_NULL_BUFFER
         if (!buffer.isDirect) return RustDspBridge.STATUS_NOT_DIRECT_BUFFER
-        if (byteLength != RustDspBridge.SNAPSHOT_V1_BYTE_SIZE) {
+        if (byteLength != RustDspBridge.SNAPSHOT_V2_BYTE_SIZE) {
             return RustDspBridge.STATUS_INVALID_SNAPSHOT
         }
         if (buffer.capacity() < byteLength) return RustDspBridge.STATUS_BUFFER_TOO_SMALL
@@ -871,13 +903,15 @@ object RustDspBridge {
     internal const val FLOAT_BYTE_SIZE = 4L
 
     // Snapshot & meter wire contract — must stay in sync with rust-dsp/src/params.rs & meter.rs.
-    const val SNAPSHOT_VERSION = 1
+    const val SNAPSHOT_VERSION = 2
+    const val SNAPSHOT_V2_BYTE_SIZE = 276
     const val SNAPSHOT_V1_BYTE_SIZE = 236
     const val METER_VERSION = 1
     const val METER_V1_BYTE_SIZE = 40
     const val FLAG_ENABLED = 1 shl 0
     const val FLAG_EQ_ENABLED = 1 shl 1
     const val FLAG_LIMITER_ENABLED = 1 shl 2
+    const val FLAG_REVERB_ENABLED = 1 shl 3
 
     const val GRAPHIC_31_BAND_COUNT = 31
     const val GRAPHIC_10_BAND_COUNT = 10
@@ -893,6 +927,14 @@ object RustDspBridge {
     const val MAX_STEREO_WIDTH = 1.0f
     const val MIN_STEREO_BALANCE = -1.0f
     const val MAX_STEREO_BALANCE = 1.0f
+    const val MIN_BASS_BOOST = 0.0f
+    const val MAX_BASS_BOOST = 1.0f
+    const val MIN_TREBLE_DB = -12.0f
+    const val MAX_TREBLE_DB = 12.0f
+    const val MIN_LOUDNESS_MB = 0.0f
+    const val MAX_LOUDNESS_MB = 1_000.0f
+    const val MIN_REVERB_KNOB = 0.0f
+    const val MAX_REVERB_KNOB = 1.0f
     const val DEFAULT_LIMITER_CEILING = 0.8912509f
     const val MIN_LIMITER_CEILING = 0.1f
     const val MAX_LIMITER_CEILING = 1.0f

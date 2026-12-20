@@ -53,7 +53,7 @@ fun DspDialog(
                         FilterChip(selected = r == option, onClick = { r = option }, label = { Text(option) })
                     }
                 }
-                Text("Ketersediaan efek bergantung pada implementasi audio perangkat. Jika efek tidak didukung, aplikasi melewatinya dengan aman.", color = DspMuted, fontSize = 11.sp)
+                Text(DspRuntimeState.uiStatus.dspPanelStatusNote, color = DspMuted, fontSize = 11.sp)
             }
         },
         confirmButton = { Button(onClick = { onChange(b.toInt(), t.toInt(), w.toInt(), l.toInt(), r); onDismiss() }) { Text("Terapkan") } },

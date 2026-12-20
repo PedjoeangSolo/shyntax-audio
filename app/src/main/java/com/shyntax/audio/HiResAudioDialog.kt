@@ -98,14 +98,15 @@ fun HiResAudioDialog(
                         else -> "Nonaktif (Bypass)"
                     }
                 )
+                InfoRow("Efek Native aktif", dspStatus.nativeEffectsSummary)
                 Text(
                     dspStatus.statusReason,
                     style = MaterialTheme.typography.bodySmall,
                     color = if (dspStatus.fallbackActive) Color(0xFFFFC168) else Color.LightGray
                 )
-                if (dspStatus.effectiveMode == EffectiveDspMode.NATIVE) {
+                dspStatus.hiResNativeNotice?.let { notice ->
                     Text(
-                        "Saat Native aktif: EQ, Preamp, Stereo Width, dan Limiter dijalankan oleh Rust. Efek sesi Android legacy (Bass Boost, Treble, Loudness, Reverb) dinonaktifkan sementara agar tidak terjadi efek ganda atau lonjakan puncak sesudah limiter.",
+                        notice,
                         style = MaterialTheme.typography.bodySmall,
                         color = Color.LightGray
                     )

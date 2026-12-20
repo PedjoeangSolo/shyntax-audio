@@ -429,7 +429,7 @@ class RustDspBridgeTest {
     }
 
     @Test
-    fun snapshotCodecProducesExactV1LittleEndianBinaryLayoutAndRejectsInvalidParams() {
+    fun snapshotCodecProducesExactV2LittleEndianBinaryLayoutMatchingRustAndRejectsInvalidParams() {
         val gains = MutableList(31) { 0f }.also { it[17] = 5.5f }
         val bands = RustDspParams.DEFAULT_PARAMETRIC_BANDS.toMutableList().also {
             it[0] = RustParametricBand(RustFilterType.LOW_SHELF, 90f, 4.0f, 0.707f)
@@ -444,17 +444,41 @@ class RustDspBridgeTest {
             stereoBalance = 0.25f,
             limiterEnabled = true,
             graphicGainsDb = gains,
-            parametricBands = bands
+            parametricBands = bands,
+            bassBoost = 0.75f,
+            trebleDb = -6.0f,
+            loudnessMb = 500.0f,
+            reverb = ReverbSettings(
+                enabled = true,
+                damp = 0.50f,
+                filter = 0.35f,
+                decay = 0.70f,
+                preDelay = 0.15f,
+                preDelayMix = 0.30f,
+                size = 0.70f,
+                mix = 0.50f
+            )
         )
 
         val bytes = RustDspSnapshotCodec.encodeToByteArray(params)
         assertNotNull(bytes)
-        assertEquals(RustDspBridge.SNAPSHOT_V1_BYTE_SIZE, bytes!!.size)
+        assertEquals(RustDspBridge.SNAPSHOT_V2_BYTE_SIZE, bytes!!.size)
+
+        // Exact FNV-1a 64-bit byte-for-byte parity with Rust `params::tests::snapshot_v2_golden_byte_vector_for_kotlin_parity`.
+        var fnv = 0xcbf29ce484222325UL.toLong()
+        for (b in bytes) {
+            fnv = fnv xor (b.toInt() and 0xFF).toLong()
+            fnv *= 0x00000100000001b3L
+        }
+        assertEquals(0xab2f17cbfce8d1f6UL.toLong(), fnv)
 
         val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
         assertEquals(RustDspBridge.SNAPSHOT_VERSION, buf.getInt(0))
         assertEquals(
-            RustDspBridge.FLAG_ENABLED or RustDspBridge.FLAG_EQ_ENABLED or RustDspBridge.FLAG_LIMITER_ENABLED,
+            RustDspBridge.FLAG_ENABLED or
+                RustDspBridge.FLAG_EQ_ENABLED or
+                RustDspBridge.FLAG_LIMITER_ENABLED or
+                RustDspBridge.FLAG_REVERB_ENABLED,
             buf.getInt(4)
         )
         assertEquals(RustEqMode.PARAMETRIC.code, buf.getInt(8))
@@ -469,13 +493,31 @@ class RustDspBridgeTest {
         assertEquals(4.0f, buf.getFloat(164), 1e-6f)
         assertEquals(0.707f, buf.getFloat(168), 1e-6f)
         assertEquals(RustFilterType.HIGH_PASS.code, buf.getInt(156 + 4 * 16))
+        assertEquals(0.75f, buf.getFloat(236), 1e-6f)
+        assertEquals(-6.0f, buf.getFloat(240), 1e-6f)
+        assertEquals(500.0f, buf.getFloat(244), 1e-6f)
+        assertEquals(0.50f, buf.getFloat(248), 1e-6f)
+        assertEquals(0.35f, buf.getFloat(252), 1e-6f)
+        assertEquals(0.70f, buf.getFloat(256), 1e-6f)
+        assertEquals(0.15f, buf.getFloat(260), 1e-6f)
+        assertEquals(0.30f, buf.getFloat(264), 1e-6f)
+        assertEquals(0.70f, buf.getFloat(268), 1e-6f)
+        assertEquals(0.50f, buf.getFloat(272), 1e-6f)
 
-        // Invalid params (NaN, out-of-range, wrong list length) must be rejected.
+        // Invalid params (NaN, out-of-range, wrong list length, V2 effect fields) must be rejected.
         assertNull(RustDspSnapshotCodec.encodeToByteArray(params.copy(preampDb = Float.NaN)))
         assertNull(RustDspSnapshotCodec.encodeToByteArray(params.copy(preampDb = 15f)))
         assertNull(RustDspSnapshotCodec.encodeToByteArray(params.copy(stereoWidth = -0.1f)))
         assertNull(RustDspSnapshotCodec.encodeToByteArray(params.copy(graphicGainsDb = listOf(0f))))
         assertNull(RustDspSnapshotCodec.encodeToByteArray(params.copy(parametricBands = emptyList())))
+        assertNull(RustDspSnapshotCodec.encodeToByteArray(params.copy(bassBoost = 1.05f)))
+        assertNull(RustDspSnapshotCodec.encodeToByteArray(params.copy(bassBoost = Float.NaN)))
+        assertNull(RustDspSnapshotCodec.encodeToByteArray(params.copy(trebleDb = 12.5f)))
+        assertNull(RustDspSnapshotCodec.encodeToByteArray(params.copy(trebleDb = -12.5f)))
+        assertNull(RustDspSnapshotCodec.encodeToByteArray(params.copy(loudnessMb = -1f)))
+        assertNull(RustDspSnapshotCodec.encodeToByteArray(params.copy(loudnessMb = 1001f)))
+        assertNull(RustDspSnapshotCodec.encodeToByteArray(params.copy(reverb = params.reverb.copy(decay = 1.1f))))
+        assertNull(RustDspSnapshotCodec.encodeToByteArray(params.copy(reverb = params.reverb.copy(mix = Float.NaN))))
     }
 
     @Test
@@ -523,21 +565,22 @@ class RustDspBridgeTest {
         )
         assertEquals(0, backend.applySnapshotCalls.get())
 
-        // Raw applySnapshot validates null, heap, length, capacity.
-        val heap = ByteBuffer.allocate(RustDspBridge.SNAPSHOT_V1_BYTE_SIZE)
+        // Raw applySnapshot validates null, heap, length (rejecting V1 236 bytes), capacity.
+        val heap = ByteBuffer.allocate(RustDspBridge.SNAPSHOT_V2_BYTE_SIZE)
         val smallDirect = ByteBuffer.allocateDirect(16)
-        val validDirect = ByteBuffer.allocateDirect(RustDspBridge.SNAPSHOT_V1_BYTE_SIZE)
-        assertEquals(RustDspBridge.STATUS_NULL_BUFFER, engine.applySnapshot(null, 236))
-        assertEquals(RustDspBridge.STATUS_NOT_DIRECT_BUFFER, engine.applySnapshot(heap, 236))
+        val validDirect = ByteBuffer.allocateDirect(RustDspBridge.SNAPSHOT_V2_BYTE_SIZE)
+        assertEquals(RustDspBridge.STATUS_NULL_BUFFER, engine.applySnapshot(null, RustDspBridge.SNAPSHOT_V2_BYTE_SIZE))
+        assertEquals(RustDspBridge.STATUS_NOT_DIRECT_BUFFER, engine.applySnapshot(heap, RustDspBridge.SNAPSHOT_V2_BYTE_SIZE))
+        assertEquals(RustDspBridge.STATUS_INVALID_SNAPSHOT, engine.applySnapshot(validDirect, RustDspBridge.SNAPSHOT_V1_BYTE_SIZE))
         assertEquals(RustDspBridge.STATUS_INVALID_SNAPSHOT, engine.applySnapshot(validDirect, 100))
-        assertEquals(RustDspBridge.STATUS_BUFFER_TOO_SMALL, engine.applySnapshot(smallDirect, 236))
+        assertEquals(RustDspBridge.STATUS_BUFFER_TOO_SMALL, engine.applySnapshot(smallDirect, RustDspBridge.SNAPSHOT_V2_BYTE_SIZE))
         assertEquals(0, backend.applySnapshotCalls.get())
 
-        // Valid applyParams forwards encoded 236-byte snapshot.
+        // Valid applyParams forwards encoded 276-byte V2 snapshot.
         val params = RustDspParams(eqEnabled = true, preampDb = 3.0f, limiterEnabled = true)
         assertEquals(RustDspBridge.STATUS_OK, engine.applyParams(params))
         assertEquals(1, backend.applySnapshotCalls.get())
-        assertEquals(RustDspBridge.SNAPSHOT_V1_BYTE_SIZE, backend.lastSnapshotBytes?.size)
+        assertEquals(RustDspBridge.SNAPSHOT_V2_BYTE_SIZE, backend.lastSnapshotBytes?.size)
 
         // Meter read & reset & resetState.
         val meterBytes = ByteArray(RustDspBridge.METER_V1_BYTE_SIZE)
@@ -564,7 +607,7 @@ class RustDspBridgeTest {
         assertEquals(RustDspBridge.STATUS_NATIVE_UNAVAILABLE, engine.applyParams(params))
         assertEquals(
             RustDspBridge.STATUS_NATIVE_UNAVAILABLE,
-            engine.applySnapshot(validDirect, RustDspBridge.SNAPSHOT_V1_BYTE_SIZE)
+            engine.applySnapshot(validDirect, RustDspBridge.SNAPSHOT_V2_BYTE_SIZE)
         )
         assertNull(engine.readMeter())
         assertEquals(RustDspBridge.STATUS_NATIVE_UNAVAILABLE, engine.resetMeter())
@@ -572,5 +615,63 @@ class RustDspBridgeTest {
 
         engine.close()
         assertTrue(engine.isClosed)
+    }
+
+    @Test
+    fun mapsStageAEffectsFromUiSettingsIncludingReverbAndSanitizesOutOfRangeInputs() {
+        val uiSettings = AudioEffectSettings(
+            bass = 80,
+            treble = -7,
+            width = 45,
+            loudness = 650,
+            reverb = ReverbSettings(
+                enabled = true,
+                damp = 0.55f,
+                filter = 0.40f,
+                decay = 0.90f,
+                preDelay = 0.25f,
+                preDelayMix = 0.35f,
+                size = 0.95f,
+                mix = 0.55f
+            ),
+            eqEnabled = false,
+            eqPreamp = 4.0f
+        )
+        val mapped = RustDspParams.fromAudioEffectSettings(uiSettings, limiterEnabled = true)
+        assertTrue(RustDspSnapshotCodec.isValid(mapped))
+        assertEquals(0.80f, mapped.bassBoost, 1e-6f)
+        assertEquals(-7.0f, mapped.trebleDb, 1e-6f)
+        assertEquals(650.0f, mapped.loudnessMb, 1e-6f)
+        assertEquals(uiSettings.reverb, mapped.reverb)
+
+        // Corrupt/out-of-range UI values are sanitized cleanly before encoding.
+        val corrupt = AudioEffectSettings(
+            bass = 250,
+            treble = -99,
+            loudness = 5000,
+            reverb = ReverbSettings(
+                enabled = true,
+                damp = Float.NaN,
+                filter = -2f,
+                decay = 5f,
+                preDelay = Float.POSITIVE_INFINITY,
+                preDelayMix = 0.5f,
+                size = 2f,
+                mix = -0.5f
+            )
+        )
+        val safeMapped = RustDspParams.fromAudioEffectSettings(corrupt)
+        assertTrue(RustDspSnapshotCodec.isValid(safeMapped))
+        assertEquals(1.0f, safeMapped.bassBoost, 1e-6f)
+        assertEquals(-12.0f, safeMapped.trebleDb, 1e-6f)
+        assertEquals(1000.0f, safeMapped.loudnessMb, 1e-6f)
+        assertEquals(0f, safeMapped.reverb.damp, 1e-6f)
+        assertEquals(0f, safeMapped.reverb.filter, 1e-6f)
+        assertEquals(1f, safeMapped.reverb.decay, 1e-6f)
+        assertEquals(0f, safeMapped.reverb.preDelay, 1e-6f)
+        assertEquals(0.5f, safeMapped.reverb.preDelayMix, 1e-6f)
+        assertEquals(1f, safeMapped.reverb.size, 1e-6f)
+        assertEquals(0f, safeMapped.reverb.mix, 1e-6f)
+        assertNotNull(RustDspSnapshotCodec.encodeToByteArray(safeMapped))
     }
 }
