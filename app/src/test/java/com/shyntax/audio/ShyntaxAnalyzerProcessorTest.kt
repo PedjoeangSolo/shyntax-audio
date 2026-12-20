@@ -97,8 +97,11 @@ class ShyntaxAnalyzerProcessorTest {
 
         assertEquals(AudioProcessor.AudioFormat.NOT_SET, resampler.configure(format))
         assertFalse(resampler.isActive())
-        assertEquals(AudioProcessor.AudioFormat.NOT_SET, limiter.configure(format))
-        assertFalse(limiter.isActive())
+        // AUD-04: the limiter now stays in the chain while switched off so a
+        // mid-track toggle takes effect; its bypass must be bit-exact instead.
+        assertEquals(format, limiter.configure(format))
+        assertTrue(limiter.isActive())
+        limiter.flush()
 
         val analyzerOut = analyzer.configure(format)
         assertEquals(format, analyzerOut)
@@ -109,7 +112,8 @@ class ShyntaxAnalyzerProcessorTest {
         val input = pcm16Buffer(16384, -16384, 16384, -16384)
         val expectedBytes = input.array().copyOf()
 
-        analyzer.queueInput(input)
+        limiter.queueInput(input)
+        analyzer.queueInput(limiter.getOutput())
         assertEquals(0, input.remaining())
         val outputBytes = drainBytes(analyzer.getOutput())
 

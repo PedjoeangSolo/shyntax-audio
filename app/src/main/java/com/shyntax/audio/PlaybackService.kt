@@ -18,9 +18,14 @@ import androidx.media3.session.MediaSessionService
 @UnstableApi
 class PlaybackService : MediaSessionService() {
     private var mediaSession: MediaSession? = null
+    private var audioEffectsController: AudioEffectsController? = null
 
     override fun onCreate() {
         super.onCreate()
+        val effects = AudioEffectsController(AudioEffectSettingsStore.load(this))
+        audioEffectsController = effects
+        AudioEffectsBridge.attachController(effects)
+
         val renderersFactory = object : DefaultRenderersFactory(this) {
             init {
                 // Use FFmpeg when the Android platform decoder cannot handle a format such as ALAC.
@@ -66,20 +71,25 @@ class PlaybackService : MediaSessionService() {
         }
         player.addAnalyticsListener(object : AnalyticsListener {
             override fun onAudioSessionIdChanged(eventTime: AnalyticsListener.EventTime, audioSessionId: Int) {
-                getSharedPreferences("shyntax_audio", MODE_PRIVATE).edit()
-                    .putInt("audio_session_id", audioSessionId).apply()
+                AudioEffectSettingsStore.writeAudioSessionId(this@PlaybackService, audioSessionId)
+                effects.updateSession(audioSessionId)
             }
         })
-        if (player.audioSessionId > 0) {
-            getSharedPreferences("shyntax_audio", MODE_PRIVATE).edit()
-                .putInt("audio_session_id", player.audioSessionId).apply()
-        }
+        val initialSessionId = player.audioSessionId.takeIf { it > 0 } ?: 0
+        AudioEffectSettingsStore.writeAudioSessionId(this, initialSessionId)
+        effects.updateSession(initialSessionId)
         mediaSession = MediaSession.Builder(this, player).build()
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = mediaSession
 
     override fun onDestroy() {
+        audioEffectsController?.let { effects ->
+            AudioEffectsBridge.detachController(effects)
+            effects.release()
+        }
+        audioEffectsController = null
+        AudioEffectSettingsStore.clearAudioSessionId(this)
         mediaSession?.run {
             player.release()
             release()

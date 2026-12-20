@@ -42,7 +42,10 @@ fun EqualizerDialog(
     initialTab:Int=0,
     speed:Float,pitchSemitones:Int,onSpeedChange:(Float)->Unit,onPitchChange:(Int)->Unit,onResetPlayback:()->Unit,
     dspBass:Int,dspTreble:Int,dspWidth:Int,dspLoudness:Int,reverb:ReverbSettings,
-    onDspChange:(Int,Int,Int,Int)->Unit,onReverbChange:(ReverbSettings)->Unit
+    onDspChange:(Int,Int,Int,Int)->Unit,onReverbChange:(ReverbSettings)->Unit,
+    parametricFrequencies:List<Float> = AudioEffectSettings.DEFAULT_PARAMETRIC_FREQUENCIES,
+    parametricGains:List<Float> = AudioEffectSettings.DEFAULT_PARAMETRIC_GAINS,
+    parametricQs:List<Float> = AudioEffectSettings.DEFAULT_PARAMETRIC_QS
 ){
     val context=LocalContext.current
     val prefs=remember{context.getSharedPreferences("shyntax_eq_custom_presets",Context.MODE_PRIVATE)}
@@ -54,9 +57,9 @@ fun EqualizerDialog(
     var menu by remember{mutableStateOf(false)}
     var tab by remember{mutableIntStateOf(initialTab)}
     var selected by remember{mutableStateOf("Custom")}
-    var freq by remember{mutableStateOf(listOf(60f,250f,1000f,4000f,12000f))}
-    var gain by remember{mutableStateOf(List(5){0f})}
-    var q by remember{mutableStateOf(List(5){1f})}
+    var freq by remember(parametricFrequencies){mutableStateOf(parametricFrequencies)}
+    var gain by remember(parametricGains){mutableStateOf(parametricGains)}
+    var q by remember(parametricQs){mutableStateOf(parametricQs)}
     AlertDialog(
         onDismissRequest=onDismiss,
         containerColor=Color(0xFF000000),
