@@ -408,8 +408,14 @@ class ShyntaxResamplerProcessor internal constructor(
             return
         }
 
+        // Size the reusable work buffer for the theoretical steady-state output of a
+        // chunk this large, not just this call's expected frames. Early chunks emit
+        // fewer frames while the FIR history fills; sizing to those would force a
+        // reallocation once the stream reaches steady state.
+        val steadyStateFrames =
+            ((frameCount.toLong() * outputRate + inputRate - 1) / inputRate).toInt() + 2
         val outWork = if (expectedOutFrames > 0) {
-            ensureRustOutputBuffer(expectedOutFrames * channels * 4)
+            ensureRustOutputBuffer(maxOf(expectedOutFrames, steadyStateFrames) * channels * 4)
         } else {
             null
         }
