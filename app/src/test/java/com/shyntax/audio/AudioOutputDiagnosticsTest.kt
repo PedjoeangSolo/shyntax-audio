@@ -677,6 +677,7 @@ class AudioOutputDiagnosticsTest {
             assertEquals("Belum ada aliran PCM aktif", snapshot.process.decoderPcmFormatLabel)
             assertEquals("Belum ada aliran AudioTrack aktif", snapshot.output.audioTrack.formatLabel)
             assertEquals("Tidak ada aliran aktif", snapshot.output.audioTrack.stateLabel)
+            assertEquals("Tidak ada aliran aktif", snapshot.output.audioTrack.underrunLabel)
 
             val allStrings = listOfNotNull(
                 snapshot.source.codecOrMime,
@@ -705,5 +706,48 @@ class AudioOutputDiagnosticsTest {
                 }
             }
         }
+    }
+
+    @Test
+    fun audioTrackUnderrunLabelFormatsInactiveUnavailableZeroAndPositiveCountsHonestly() {
+        assertEquals("Tidak ada aliran aktif", AudioTrackRuntimeSnapshot.INACTIVE.underrunLabel)
+        assertFalse(AudioTrackRuntimeSnapshot.INACTIVE.hasObservedUnderruns)
+
+        // Uninitialized snapshot must never display a stale positive underrun count.
+        val uninitStale = AudioTrackRuntimeSnapshot(initialized = false, underrunCount = 7)
+        assertEquals("Tidak ada aliran aktif", uninitStale.underrunLabel)
+        assertFalse(uninitStale.hasObservedUnderruns)
+
+        val unavailableNull = AudioTrackRuntimeSnapshot(
+            initialized = true,
+            playState = AudioTrackPlayState.PLAYING,
+            underrunCount = null
+        )
+        assertEquals("Tidak tersedia", unavailableNull.underrunLabel)
+        assertFalse(unavailableNull.hasObservedUnderruns)
+
+        val unavailableNeg = AudioTrackRuntimeSnapshot(
+            initialized = true,
+            playState = AudioTrackPlayState.PLAYING,
+            underrunCount = -1
+        )
+        assertEquals("Tidak tersedia", unavailableNeg.underrunLabel)
+        assertFalse(unavailableNeg.hasObservedUnderruns)
+
+        val zeroUnderruns = AudioTrackRuntimeSnapshot(
+            initialized = true,
+            playState = AudioTrackPlayState.PLAYING,
+            underrunCount = 0
+        )
+        assertEquals("0 (sejak AudioTrack ini dibuat)", zeroUnderruns.underrunLabel)
+        assertFalse(zeroUnderruns.hasObservedUnderruns)
+
+        val someUnderruns = AudioTrackRuntimeSnapshot(
+            initialized = true,
+            playState = AudioTrackPlayState.PLAYING,
+            underrunCount = 4
+        )
+        assertEquals("4 kali (sejak AudioTrack ini dibuat)", someUnderruns.underrunLabel)
+        assertTrue(someUnderruns.hasObservedUnderruns)
     }
 }

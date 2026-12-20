@@ -362,6 +362,61 @@ class LibraryCacheTest {
         )
     }
 
+    @Test
+    fun migratesLegacySharedPreferencesStringSetsWhenCacheIsMissingCorruptOrUnknownVersion() {
+        val libPrefs = context.getSharedPreferences("shyntax_library", Context.MODE_PRIVATE)
+        val folderPrefs = context.getSharedPreferences("shyntax_folders", Context.MODE_PRIVATE)
+        libPrefs.edit().clear().commit()
+        folderPrefs.edit().clear().commit()
+
+        try {
+            libPrefs.edit()
+                .putStringSet("track_uris", setOf("content://legacy/a", "content://legacy/shared", ""))
+                .commit()
+            folderPrefs.edit()
+                .putStringSet("scanned_track_uris", setOf("content://legacy/shared", "content://legacy/b", "   "))
+                .commit()
+
+            val legacyTrackUris = libPrefs.getStringSet("track_uris", emptySet()).orEmpty().toList()
+            val legacyScannedUris = folderPrefs.getStringSet("scanned_track_uris", emptySet()).orEmpty().toList()
+            val expectedUriSet = setOf("content://legacy/a", "content://legacy/shared", "content://legacy/b")
+
+            // 1. Missing cache on disk -> migrates from legacy StringSet prefs without corruption flag.
+            val missingRead = LibraryCacheStore.read(context)
+            assertEquals(LibraryCacheReadResult.Missing, missingRead)
+            val missingPlan = LibraryCache.planRestore(missingRead, legacyTrackUris, legacyScannedUris)
+            assertTrue("Expected MigrateLegacy, got $missingPlan", missingPlan is LibraryRestorePlan.MigrateLegacy)
+            val missingMigrate = missingPlan as LibraryRestorePlan.MigrateLegacy
+            assertFalse(missingMigrate.recoveredFromCorruption)
+            assertEquals(expectedUriSet.size, missingMigrate.uris.size)
+            assertEquals(expectedUriSet, missingMigrate.uris.toSet())
+
+            // 2. Corrupt JSON file on disk -> recovers safely via legacy StringSet migration.
+            val file = LibraryCacheStore.cacheFile(context)
+            file.writeText("""{"version":1,"tracks":[{"uri":"content://broken""", Charsets.UTF_8)
+            val corruptRead = LibraryCacheStore.read(context)
+            assertTrue(corruptRead is LibraryCacheReadResult.Corrupt)
+            val corruptPlan = LibraryCache.planRestore(corruptRead, legacyTrackUris, legacyScannedUris)
+            assertTrue(corruptPlan is LibraryRestorePlan.MigrateLegacy)
+            val corruptMigrate = corruptPlan as LibraryRestorePlan.MigrateLegacy
+            assertTrue(corruptMigrate.recoveredFromCorruption)
+            assertEquals(expectedUriSet, corruptMigrate.uris.toSet())
+
+            // 3. Unknown future cache version on disk -> treated as Corrupt and recovers via legacy StringSet.
+            file.writeText("""{"version":99,"tracks":[]}""", Charsets.UTF_8)
+            val futureRead = LibraryCacheStore.read(context)
+            assertTrue(futureRead is LibraryCacheReadResult.Corrupt)
+            val futurePlan = LibraryCache.planRestore(futureRead, legacyTrackUris, legacyScannedUris)
+            assertTrue(futurePlan is LibraryRestorePlan.MigrateLegacy)
+            val futureMigrate = futurePlan as LibraryRestorePlan.MigrateLegacy
+            assertTrue(futureMigrate.recoveredFromCorruption)
+            assertEquals(expectedUriSet, futureMigrate.uris.toSet())
+        } finally {
+            libPrefs.edit().clear().commit()
+            folderPrefs.edit().clear().commit()
+        }
+    }
+
     // =========================================================================
     // 4. Display state (loading vs empty vs filled) & start-screen decision
     // =========================================================================

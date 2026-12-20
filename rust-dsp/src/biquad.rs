@@ -473,4 +473,64 @@ mod tests {
         let out = s.process_sample(&c, 0.5);
         assert!(out.is_finite() && out.abs() > 0.1);
     }
+
+    #[test]
+    fn measured_frequency_response_matches_rbj_analytic_magnitude_across_types_and_gains() {
+        let fs = 48_000_u32;
+        let q_bw = 1.0 / SQRT_2;
+        let configs = [
+            (FilterType::Peaking, 1_000.0, 1.4, 12.0),
+            (FilterType::Peaking, 1_000.0, 2.0, 6.0),
+            (FilterType::Peaking, 1_000.0, 2.0, -6.0),
+            (FilterType::Peaking, 250.0, 0.8, -12.0),
+            (FilterType::LowShelf, 250.0, q_bw, 6.0),
+            (FilterType::LowShelf, 250.0, q_bw, -6.0),
+            (FilterType::HighShelf, 4_000.0, q_bw, 6.0),
+            (FilterType::HighShelf, 4_000.0, q_bw, -6.0),
+            (FilterType::LowPass, 2_000.0, q_bw, 0.0),
+            (FilterType::HighPass, 1_000.0, q_bw, 0.0),
+        ];
+        // All probe frequencies divide 48_000 Hz into an exact integer number of cycles
+        // over 9_600 frames (0.2 s), keeping DFT/RMS spectral leakage negligible.
+        let probe_freqs = [60.0, 200.0, 500.0, 1_000.0, 2_000.0, 4_000.0, 8_000.0, 12_000.0];
+
+        for &(ft, f0, q, gain_db) in &configs {
+            let coeffs = BiquadCoeffs::design(ft, fs, f0, q, gain_db);
+            for &f in &probe_freqs {
+                let analytic = coeffs.magnitude_db(fs, f);
+                if analytic < -45.0 {
+                    // Below -45 dB finite-window settling residuals dominate; already covered by stopband test.
+                    continue;
+                }
+                let measured = measure_sine_gain_db(&coeffs, fs, f, 9_600, 9_600);
+                let tol = if analytic > -25.0 { 0.05 } else { 0.20 };
+                assert!(
+                    (measured - analytic).abs() <= tol,
+                    "RBJ mismatch for {ft:?} (f0={f0}, q={q:.3}, g={gain_db}) @ {f} Hz: measured={measured:.4} dB vs |H(e^jw)|={analytic:.4} dB"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl BiquadCoeffs {
+    /// Evaluates the exact analytic frequency response magnitude `20 * log10(|H(e^{jw})|)`
+    /// for normalized RBJ coefficients `(b0, b1, b2, a1, a2)`.
+    pub(crate) fn magnitude_db(&self, sample_rate: u32, freq_hz: f64) -> f64 {
+        let w = 2.0 * PI * freq_hz / (sample_rate as f64);
+        let c1 = w.cos();
+        let s1 = w.sin();
+        let c2 = (2.0 * w).cos();
+        let s2 = (2.0 * w).sin();
+
+        let num_re = self.b0 + self.b1 * c1 + self.b2 * c2;
+        let num_im = -(self.b1 * s1 + self.b2 * s2);
+        let den_re = 1.0 + self.a1 * c1 + self.a2 * c2;
+        let den_im = -(self.a1 * s1 + self.a2 * s2);
+
+        let num_sq = num_re * num_re + num_im * num_im;
+        let den_sq = (den_re * den_re + den_im * den_im).max(1.0e-30);
+        10.0 * (num_sq / den_sq).max(1.0e-30).log10()
+    }
 }

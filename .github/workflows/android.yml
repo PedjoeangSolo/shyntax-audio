@@ -98,7 +98,7 @@ jobs:
 
           echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
 
-      - name: Build Rust DSP native library (arm64-v8a)
+      - name: Build Rust DSP native libraries (arm64-v8a, armeabi-v7a, x86_64)
         shell: bash
         run: NDK_PATH="$ANDROID_HOME/ndk/26.1.10909125" bash scripts/build-rust-dsp.sh
 

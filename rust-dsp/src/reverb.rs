@@ -1475,4 +1475,67 @@ mod tests {
             assert_eq!(fa[1].to_bits(), fb[1].to_bits());
         }
     }
+
+    #[test]
+    fn impulse_tail_energy_decays_monotonically_across_coarse_windows() {
+        let fs = 48_000_u32;
+        // (decay knob, window_ms, start_ms, num_windows, min_total_drop_db)
+        // Window lengths are chosen coarse enough (100-300 ms) to average out comb echo
+        // density fluctuations while staying well above the denormal flush floor.
+        let cases = [
+            (0.20_f32, 80_usize, 80_usize, 5_usize, 30.0_f64),
+            (0.50_f32, 150_usize, 100_usize, 6_usize, 30.0_f64),
+            (0.85_f32, 300_usize, 150_usize, 6_usize, 18.0_f64),
+        ];
+
+        for &(decay, win_ms, start_ms, num_windows, min_drop_db) in &cases {
+            let mut rev = StereoReverb::new(fs);
+            rev.set_params(ReverbParams {
+                enabled: true,
+                damp: 0.25,
+                filter: 0.0,
+                decay,
+                pre_delay: 0.0,
+                pre_delay_mix: 0.0,
+                size: 0.5,
+                mix: 1.0,
+            });
+            rev.reset();
+
+            let start_frame = (fs as usize) * start_ms / 1_000;
+            let win_frames = (fs as usize) * win_ms / 1_000;
+            let total_frames = start_frame + win_frames * num_windows;
+
+            let mut win_sq = vec![0.0_f64; num_windows];
+            for n in 0..total_frames {
+                let dry = if n == 0 { 1.0_f32 } else { 0.0_f32 };
+                let mut f = [dry, dry];
+                rev.process_frame(&mut f);
+                let wl = (f[0] - dry) as f64;
+                let wr = (f[1] - dry) as f64;
+                assert!(wl.is_finite() && wr.is_finite());
+                if n >= start_frame {
+                    let w_idx = (n - start_frame) / win_frames;
+                    win_sq[w_idx] += 0.5 * (wl * wl + wr * wr);
+                }
+            }
+
+            let win_rms_db: Vec<f64> = win_sq
+                .iter()
+                .map(|&sq| 10.0 * (sq / (win_frames as f64)).max(1.0e-30).log10())
+                .collect();
+
+            for i in 1..win_rms_db.len() {
+                assert!(
+                    win_rms_db[i] < win_rms_db[i - 1],
+                    "Reverb tail energy was not monotonically decreasing for decay={decay}: windows={win_rms_db:?}"
+                );
+            }
+            let total_drop_db = win_rms_db[0] - win_rms_db[win_rms_db.len() - 1];
+            assert!(
+                total_drop_db >= min_drop_db,
+                "Reverb decay={decay} dropped only {total_drop_db:.2} dB (expected >= {min_drop_db} dB): {win_rms_db:?}"
+            );
+        }
+    }
 }

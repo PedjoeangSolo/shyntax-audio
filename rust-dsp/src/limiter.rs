@@ -214,4 +214,64 @@ mod tests {
         assert_eq!(g_clean, 1.0);
         assert_eq!(clean, [0.4_f32, -0.3_f32]);
     }
+
+    #[test]
+    fn ceiling_is_never_exceeded_across_loud_waveforms_and_sample_rates() {
+        let ceiling = DEFAULT_LIMITER_CEILING;
+        let tol = 1.0e-6_f32;
+
+        for &fs in &[44_100_u32, 48_000, 96_000, 192_000] {
+            let mut lim = PeakLimiter::new(fs);
+            lim.configure(true, ceiling, DEFAULT_LIMITER_RELEASE_MS);
+
+            // 1. +24 dBFS overdrive sine wave (peak 16.0).
+            for n in 0..4_096 {
+                let phase = 2.0 * std::f64::consts::PI * 997.0 * (n as f64) / (fs as f64);
+                let mut frame = [(16.0 * phase.sin()) as f32, (-12.0 * phase.cos()) as f32];
+                let g = lim.process_frame(&mut frame);
+                assert!(g.is_finite() && g > 0.0 && g <= 1.0);
+                assert!(
+                    frame[0].is_finite() && frame[0].abs() <= ceiling + tol,
+                    "fs={fs} sine L exceeded ceiling: {}",
+                    frame[0]
+                );
+                assert!(
+                    frame[1].is_finite() && frame[1].abs() <= ceiling + tol,
+                    "fs={fs} sine R exceeded ceiling: {}",
+                    frame[1]
+                );
+            }
+
+            // 2. Hard step, polarity reversals, and asymmetric spikes interleaved with quiet frames.
+            let stimuli: [[f32; 2]; 8] = [
+                [0.0, 0.0],
+                [8.0, -8.0],
+                [-10.0, 10.0],
+                [12.0, -0.25],
+                [0.1, -0.1],
+                [25.0, 0.0],
+                [-0.5, -30.0],
+                [0.05, 0.05],
+            ];
+            for rep in 0..256 {
+                let src = stimuli[rep % stimuli.len()];
+                let mut frame = src;
+                let g = lim.process_frame(&mut frame);
+                assert!(g.is_finite() && g > 0.0 && g <= 1.0);
+                assert!(
+                    frame[0].is_finite() && frame[0].abs() <= ceiling + tol,
+                    "fs={fs} stimulus L exceeded ceiling: {}",
+                    frame[0]
+                );
+                assert!(
+                    frame[1].is_finite() && frame[1].abs() <= ceiling + tol,
+                    "fs={fs} stimulus R exceeded ceiling: {}",
+                    frame[1]
+                );
+                // Stereo linking check: both channels are multiplied by identical gain g.
+                assert!((frame[0] - src[0] * g).abs() <= 1.0e-4);
+                assert!((frame[1] - src[1] * g).abs() <= 1.0e-4);
+            }
+        }
+    }
 }

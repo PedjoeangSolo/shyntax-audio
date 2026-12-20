@@ -1092,3 +1092,174 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod bench_dsp {
+    use std::f64::consts::PI;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    use crate::engine::{DspEngine, STATUS_OK};
+    use crate::params::{DspParams, EqMode, GRAPHIC_31_BAND_COUNT};
+    use crate::resampler::{Resampler, ResamplerQuality};
+    use crate::reverb::ReverbParams;
+
+    fn make_stereo_signal(sample_rate: u32, frames: usize) -> Vec<f32> {
+        let fs = sample_rate as f64;
+        let mut buf = Vec::with_capacity(frames * 2);
+        for n in 0..frames {
+            let t = (n as f64) / fs;
+            let l = (0.35 * (2.0 * PI * 110.0 * t).sin()
+                + 0.25 * (2.0 * PI * 1_000.0 * t).sin()
+                + 0.15 * (2.0 * PI * 7_500.0 * t).sin()) as f32;
+            let r = (0.35 * (2.0 * PI * 110.0 * t).cos()
+                + 0.25 * (2.0 * PI * 1_500.0 * t).sin()
+                + 0.15 * (2.0 * PI * 9_000.0 * t).cos()) as f32;
+            buf.push(l);
+            buf.push(r);
+        }
+        buf
+    }
+
+    #[test]
+    fn bench_full_dsp_chain_eq_effects_limiter_48k_stereo() {
+        let fs = 48_000_u32;
+        let block_frames = 1_024_usize;
+        let audio_secs = 2.0_f64;
+        let total_frames = (fs as usize) * 2; // 96_000 frames = 2.0 s
+
+        let mut params = DspParams::default();
+        params.enabled = true;
+        params.eq_enabled = true;
+        params.eq_mode = EqMode::Graphic31;
+        params.preamp_db = -1.5;
+        for i in 0..GRAPHIC_31_BAND_COUNT {
+            params.graphic_gains_db[i] = if i % 2 == 0 { 3.5 } else { -2.5 };
+        }
+        params.bass_boost = 0.6;
+        params.treble_db = 4.0;
+        params.loudness_mb = 500.0;
+        params.reverb = ReverbParams {
+            enabled: true,
+            damp: 0.35,
+            filter: 0.20,
+            decay: 0.55,
+            pre_delay: 0.15,
+            pre_delay_mix: 0.40,
+            size: 0.60,
+            mix: 0.35,
+        };
+        params.stereo_width = 0.4;
+        params.stereo_balance = 0.0;
+        params.limiter_enabled = true;
+
+        let mut engine = DspEngine::create(fs as i32, 2).expect("DspEngine::create failed");
+        assert_eq!(engine.apply_params(&params), STATUS_OK);
+        assert_eq!(engine.reset_state(), STATUS_OK);
+
+        // Warm-up (100 ms) so smoothing settles before measurement.
+        let mut warmup = make_stereo_signal(fs, 4_800);
+        assert_eq!(engine.process(&mut warmup), STATUS_OK);
+
+        let src_block = make_stereo_signal(fs, block_frames);
+        let mut work_block = vec![0.0_f32; block_frames * 2];
+        let mut processed_frames = 0_usize;
+        let mut checksum = 0.0_f32;
+
+        let start = Instant::now();
+        while processed_frames < total_frames {
+            let frames_now = (total_frames - processed_frames).min(block_frames);
+            let samples_now = frames_now * 2;
+            work_block[..samples_now].copy_from_slice(&src_block[..samples_now]);
+            assert_eq!(engine.process(black_box(&mut work_block[..samples_now])), STATUS_OK);
+            checksum += work_block[0];
+            processed_frames += frames_now;
+        }
+        let elapsed = start.elapsed();
+        black_box(checksum);
+
+        let elapsed_secs = elapsed.as_secs_f64().max(1e-9);
+        let ns_per_frame = (elapsed_secs * 1.0e9) / (processed_frames as f64);
+        let realtime_x = audio_secs / elapsed_secs;
+        let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
+
+        println!(
+            "[BENCH][DSP_FULL_CHAIN] 48kHz stereo (31-band EQ+Bass+Treble+Loudness+Reverb+Stereo+Limiter): {ns_per_frame:.1} ns/frame ({realtime_x:.1}x realtime, {:.2} ms for {audio_secs:.2}s audio, profile={profile})",
+            elapsed_secs * 1000.0
+        );
+
+        assert!(engine.meter_snapshot().peak_linear.is_finite());
+        // Loose anti-regression floor: >=10x realtime in release (host baseline ~32x with all
+        // 31 graphic bands + reverb active), >=0.5x in unoptimized debug so CI never flakes.
+        let min_realtime_x = if cfg!(debug_assertions) { 0.5 } else { 10.0 };
+        assert!(
+            realtime_x >= min_realtime_x,
+            "Full DSP chain regression ({profile}): {realtime_x:.2}x realtime ({ns_per_frame:.1} ns/frame), expected >= {min_realtime_x:.1}x"
+        );
+    }
+
+    #[test]
+    fn bench_resampler_high_44k1_to_96k_stereo() {
+        let in_rate = 44_100_u32;
+        let out_rate = 96_000_u32;
+        let block_in_frames = 1_024_usize;
+        let audio_secs = 2.0_f64;
+        let total_in_frames = (in_rate as usize) * 2; // 88_200 frames = 2.0 s
+
+        let mut resampler = Resampler::create(in_rate as i32, out_rate as i32, 2, ResamplerQuality::High)
+            .expect("Resampler::create failed");
+
+        // Warm-up (100 ms) so FIR history is populated.
+        let warmup_in = make_stereo_signal(in_rate, 4_410);
+        let mut warmup_out = vec![0.0_f32; (resampler.expected_output_frames(4_410) + 64) * 2];
+        resampler
+            .process(&warmup_in, &mut warmup_out)
+            .expect("Resampler warmup failed");
+
+        let max_out_per_block = resampler.expected_output_frames(block_in_frames) + 64;
+        let mut out_block = vec![0.0_f32; max_out_per_block * 2];
+
+        let src_block = make_stereo_signal(in_rate, block_in_frames);
+        let mut processed_in_frames = 0_usize;
+        let mut processed_out_frames = 0_usize;
+        let mut checksum = 0.0_f32;
+
+        let start = Instant::now();
+        while processed_in_frames < total_in_frames {
+            let frames_now = (total_in_frames - processed_in_frames).min(block_in_frames);
+            let written = resampler
+                .process(
+                    black_box(&src_block[..frames_now * 2]),
+                    black_box(&mut out_block),
+                )
+                .expect("Resampler process failed");
+            if written > 0 {
+                checksum += out_block[0];
+            }
+            processed_in_frames += frames_now;
+            processed_out_frames += written;
+        }
+        let elapsed = start.elapsed();
+        black_box(checksum);
+
+        let elapsed_secs = elapsed.as_secs_f64().max(1e-9);
+        let ns_per_in_frame = (elapsed_secs * 1.0e9) / (processed_in_frames as f64);
+        let ns_per_out_frame = (elapsed_secs * 1.0e9) / (processed_out_frames.max(1) as f64);
+        let realtime_x = audio_secs / elapsed_secs;
+        let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
+
+        println!(
+            "[BENCH][RESAMPLER_HIGH] 44.1kHz->96kHz stereo High (128-tap polyphase sinc): {ns_per_in_frame:.1} ns/in-frame, {ns_per_out_frame:.1} ns/out-frame ({realtime_x:.1}x realtime, {:.2} ms for {audio_secs:.2}s audio, profile={profile})",
+            elapsed_secs * 1000.0
+        );
+
+        assert!(processed_out_frames > 180_000);
+        // Loose anti-regression floor: >=20x realtime in release (host baseline ~100x),
+        // >=0.5x in unoptimized debug so CI never flakes.
+        let min_realtime_x = if cfg!(debug_assertions) { 0.5 } else { 20.0 };
+        assert!(
+            realtime_x >= min_realtime_x,
+            "Resampler High regression ({profile}): {realtime_x:.2}x realtime ({ns_per_out_frame:.1} ns/out-frame), expected >= {min_realtime_x:.1}x"
+        );
+    }
+}

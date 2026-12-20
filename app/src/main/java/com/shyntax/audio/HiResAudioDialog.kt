@@ -232,6 +232,11 @@ fun AudioDiagnosticsContent(
             ShyntaxInfoRow("Keadaan AudioTrack", output.audioTrack.stateLabel)
             ShyntaxInfoRow("Format diserahkan", output.audioTrack.formatLabel)
             ShyntaxInfoRow("Ukuran buffer", output.audioTrack.bufferLabel)
+            ShyntaxInfoRow(
+                label = "Underrun AudioTrack",
+                value = output.audioTrack.underrunLabel,
+                valueColor = if (output.audioTrack.hasObservedUnderruns) ShyntaxWarning else Color.White
+            )
 
             output.routedDeviceCapabilities?.let { caps ->
                 HorizontalDivider(color = ShyntaxBorder)

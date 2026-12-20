@@ -372,10 +372,14 @@ data class AudioTrackRuntimeSnapshot(
     val channelCount: Int = 0,
     val bufferSizeInFrames: Int = 0,
     val audioSessionId: Int = 0,
-    val routedDevice: AudioOutputDeviceSnapshot? = null
+    val routedDevice: AudioOutputDeviceSnapshot? = null,
+    val underrunCount: Int? = null
 ) {
     val isActivelyPlaying: Boolean
         get() = initialized && playState == AudioTrackPlayState.PLAYING
+
+    val hasObservedUnderruns: Boolean
+        get() = initialized && (underrunCount ?: 0) > 0
 
     val formatLabel: String
         get() {
@@ -395,6 +399,14 @@ data class AudioTrackRuntimeSnapshot(
             } else {
                 "$bufferSizeInFrames frame"
             }
+        }
+
+    val underrunLabel: String
+        get() = when {
+            !initialized -> "Tidak ada aliran aktif"
+            underrunCount == null || underrunCount < 0 -> "Tidak tersedia"
+            underrunCount == 0 -> "0 (sejak AudioTrack ini dibuat)"
+            else -> "$underrunCount kali (sejak AudioTrack ini dibuat)"
         }
 
     val stateLabel: String

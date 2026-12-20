@@ -2212,4 +2212,51 @@ mod tests {
         assert_eq!(snap_eng.params().loudness_mb, 750.0);
         assert_eq!(snap_eng.params().bass_boost, 0.7);
     }
+
+    #[test]
+    fn eq_engine_cascade_measured_response_matches_product_of_rbj_transfer_functions() {
+        let fs = 48_000_u32;
+        let q_bw = (1.0 / SQRT_2) as f32;
+        let bands = [
+            ParametricBandParams {
+                filter_type: FilterType::LowShelf,
+                freq_hz: 120.0,
+                gain_db: 4.5,
+                q: q_bw,
+            },
+            ParametricBandParams::peaking(800.0, -5.0, 1.8),
+            ParametricBandParams::peaking(3_500.0, 6.0, 2.5),
+            ParametricBandParams {
+                filter_type: FilterType::HighShelf,
+                freq_hz: 9_000.0,
+                gain_db: -3.5,
+                q: q_bw,
+            },
+            ParametricBandParams::peaking(16_000.0, 0.0, 1.0),
+        ];
+
+        let mut params = DspParams::default();
+        params.eq_enabled = true;
+        params.eq_mode = EqMode::Parametric;
+        params.preamp_db = -2.0;
+        params.parametric_bands = bands;
+
+        let coeffs: Vec<BiquadCoeffs> = bands
+            .iter()
+            .map(|b| BiquadCoeffs::design(b.filter_type, fs, b.freq_hz as f64, b.q as f64, b.gain_db as f64))
+            .collect();
+
+        // Exact integer cycle counts over 9_600 frames (0.2 s) at 48 kHz.
+        let probe_freqs = [60.0, 120.0, 400.0, 800.0, 1_800.0, 3_500.0, 9_000.0, 14_000.0];
+        for &f in &probe_freqs {
+            let expected_db: f64 = (params.preamp_db as f64)
+                + coeffs.iter().map(|c| c.magnitude_db(fs, f)).sum::<f64>();
+            let measured_db = measure_engine_sine_gain_db(&params, fs, f, 0.15, 9_600, 9_600);
+            // Honest 0.08 dB tolerance for f32 engine I/O + 5-stage cascade + finite window.
+            assert!(
+                (measured_db - expected_db).abs() <= 0.08,
+                "Cascaded parametric EQ @ {f} Hz: measured={measured_db:.4} dB vs analytic={expected_db:.4} dB"
+            );
+        }
+    }
 }

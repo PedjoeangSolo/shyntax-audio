@@ -105,4 +105,74 @@ class AudioEffectSettingsStoreTest {
                 .getInt(AudioEffectSettingsStore.KEY_AUDIO_SESSION_ID, -1)
         )
     }
+
+    @Test
+    fun upgradesLegacyEqAndDspPrefsWithoutParametricBandCountOrDspMode() {
+        val legacyLevels = List(31) { idx -> if (idx == 0) 4.0f else if (idx == 17) -3.5f else 0f }
+        // Simulate pre-2.0 prefs: only legacy graphic EQ + basic DSP keys, no band_count,
+        // no parametric_* keys, no reverb_* keys, and no dsp_mode key.
+        context.getSharedPreferences(AudioEffectSettingsStore.EQ_PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean("enabled", true)
+            .putFloat("preamp", -2.5f)
+            .putString("levels", legacyLevels.joinToString(","))
+            .commit()
+        context.getSharedPreferences(AudioEffectSettingsStore.DSP_PREFS, Context.MODE_PRIVATE).edit()
+            .putInt("bass", 55)
+            .putInt("treble", 3)
+            .putInt("width", 20)
+            .putInt("loudness", 300)
+            .commit()
+
+        val loaded = AudioEffectSettingsStore.load(context)
+        assertTrue(loaded.eqEnabled)
+        assertEquals(AudioEffectSettings.DEFAULT_EQ_BAND_COUNT, loaded.eqBandCount)
+        assertEquals(-2.5f, loaded.eqPreamp, 1e-5f)
+        assertEquals(legacyLevels, loaded.eqLevels)
+        assertFalse(loaded.eqParametricActive)
+        assertEquals(AudioEffectSettings.DEFAULT_PARAMETRIC_FREQUENCIES, loaded.parametricFrequencies)
+        assertEquals(AudioEffectSettings.DEFAULT_PARAMETRIC_GAINS, loaded.parametricGains)
+        assertEquals(AudioEffectSettings.DEFAULT_PARAMETRIC_QS, loaded.parametricQs)
+        assertEquals(55, loaded.bass)
+        assertEquals(3, loaded.treble)
+        assertEquals(20, loaded.width)
+        assertEquals(300, loaded.loudness)
+        assertEquals(ReverbSettings(), loaded.reverb)
+
+        // Native DSP remains opt-in on upgrade; limiter stays off by default.
+        assertEquals(DspProcessingMode.LEGACY, AudioEffectSettingsStore.loadDspMode(context))
+        assertFalse(AudioEffectSettingsStore.loadLimiterEnabled(context))
+    }
+
+    @Test
+    fun sanitizesCorruptAndOutOfRangeLegacyPrefsWithoutCrashing() {
+        context.getSharedPreferences(AudioEffectSettingsStore.EQ_PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean("enabled", true)
+            .putInt("band_count", 5) // invalid legacy/corrupt band count
+            .putFloat("preamp", Float.NaN)
+            .putString("levels", "1.0,not_a_number,3.0") // malformed short CSV
+            .putString("parametric_frequencies", "bad")
+            .putString("parametric_gains", "")
+            .putString("parametric_qs", "1.0,2.0")
+            .commit()
+        context.getSharedPreferences(AudioEffectSettingsStore.DSP_PREFS, Context.MODE_PRIVATE).edit()
+            .putInt("bass", 999)
+            .putInt("treble", -99)
+            .putInt("width", -10)
+            .putInt("loudness", 5000)
+            .putString(AudioEffectSettingsStore.KEY_DSP_MODE, "unknown_future_mode")
+            .commit()
+
+        val loaded = AudioEffectSettingsStore.load(context)
+        assertEquals(AudioEffectSettings.DEFAULT_EQ_BAND_COUNT, loaded.eqBandCount)
+        assertEquals(0f, loaded.eqPreamp, 1e-5f)
+        assertEquals(AudioEffectSettings.DEFAULT_EQ_LEVELS, loaded.eqLevels)
+        assertEquals(AudioEffectSettings.DEFAULT_PARAMETRIC_FREQUENCIES, loaded.parametricFrequencies)
+        assertEquals(AudioEffectSettings.DEFAULT_PARAMETRIC_GAINS, loaded.parametricGains)
+        assertEquals(AudioEffectSettings.DEFAULT_PARAMETRIC_QS, loaded.parametricQs)
+        assertEquals(100, loaded.bass)
+        assertEquals(-12, loaded.treble)
+        assertEquals(0, loaded.width)
+        assertEquals(1000, loaded.loudness)
+        assertEquals(DspProcessingMode.LEGACY, AudioEffectSettingsStore.loadDspMode(context))
+    }
 }

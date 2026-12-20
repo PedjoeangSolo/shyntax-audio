@@ -379,6 +379,9 @@ object AudioOutputMonitor {
         val channelCount = runCatching { track.channelCount }.getOrDefault(0)
         val bufferFrames = runCatching { track.bufferSizeInFrames }.getOrDefault(0)
         val sessionId = runCatching { track.audioSessionId }.getOrDefault(0)
+        // API 24+ (minSdk is 26): pure read-only counter of AudioTrack buffer underruns
+        // since this AudioTrack instance was created. Never alters playback or buffer size.
+        val underrunCount = runCatching { track.underrunCount }.getOrNull()?.takeIf { it >= 0 }
 
         // AudioRouting.getRoutedDevice() is only valid while playing; outside that it returns null.
         val routedInfo = if (playState == AudioTrackPlayState.PLAYING) {
@@ -396,7 +399,8 @@ object AudioOutputMonitor {
             channelCount = channelCount,
             bufferSizeInFrames = bufferFrames,
             audioSessionId = sessionId,
-            routedDevice = routedSnapshot
+            routedDevice = routedSnapshot,
+            underrunCount = underrunCount
         )
     }
 
