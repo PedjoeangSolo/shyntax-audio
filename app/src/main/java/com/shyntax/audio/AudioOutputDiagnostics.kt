@@ -743,7 +743,8 @@ data class AudioSourceLayer(
     val sourceBitDepth: Int? = null,
     val bitrateBps: Int? = null,
     val metadataOrigin: SourceMetadataOrigin = SourceMetadataOrigin.NONE,
-    val detailNote: String = "Pilih dan putar file audio untuk membaca metadata."
+    val detailNote: String = "Pilih dan putar file audio untuk membaca metadata.",
+    val trackMetadataSourceLabel: String? = null
 ) {
     /**
      * Source-only Hi-Res classification: strictly based on source sample rate > 48 kHz

@@ -94,6 +94,9 @@ fun AudioDiagnosticsContent(
             ShyntaxInfoRow("Kedalaman bit sumber", source.bitDepthLabel)
             ShyntaxInfoRow("Bitrate sumber", source.bitrateLabel)
             ShyntaxInfoRow("Asal metadata", source.metadataOrigin.label)
+            source.trackMetadataSourceLabel?.takeIf { it.isNotBlank() }?.let { metaSource ->
+                ShyntaxInfoRow("Sumber tag lagu", metaSource)
+            }
             if (source.detailNote.isNotBlank()) {
                 Text(source.detailNote, fontSize = 12.sp, color = ShyntaxMuted)
             }

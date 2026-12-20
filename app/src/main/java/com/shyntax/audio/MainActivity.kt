@@ -101,7 +101,13 @@ data class Track(
     val genre: String = "",
     val year: String = "",
     val composer: String = "",
-    val albumArtist: String = ""
+    val albumArtist: String = "",
+    val titleSource: MetadataSource = MetadataSource.NONE,
+    val artistSource: MetadataSource = MetadataSource.NONE,
+    val albumSource: MetadataSource = MetadataSource.NONE,
+    val artworkSource: MetadataSource = MetadataSource.NONE,
+    val onlineLookupStatus: OnlineLookupStatus = OnlineLookupStatus.NONE,
+    val onlineReleaseMbid: String = ""
 )
 
 /** Folder (path + display name) containing the file at [filePath]; "" to "" when unknown. */
@@ -198,6 +204,14 @@ class MainActivity : ComponentActivity() {
     private var sourceProbeJob: Job? = null
     private var currentArtwork by mutableStateOf<Bitmap?>(null)
     private var scanStatus by mutableStateOf("Menyiapkan pemindaian musik…")
+    private var onlineMetadataEnabled by mutableStateOf(OnlineMetadataSettings.DEFAULT_ENABLED)
+    private val onlineMetadataClient by lazy { MusicBrainzHttpClient(versionName = BuildConfig.VERSION_NAME) }
+    private val onlineEnricher by lazy { OnlineMetadataEnricher(onlineMetadataClient) }
+    private var onlineEnrichmentJob: Job? = null
+    private val sessionAttemptedOnlineUris = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    private var metadataDialogTrackUri by mutableStateOf<String?>(null)
+    private var metadataDialogOnlineBusy by mutableStateOf(false)
+    private var metadataDialogOnlineStatus by mutableStateOf("")
     private val musicFolderPicker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
             runCatching { contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }
@@ -255,11 +269,13 @@ class MainActivity : ComponentActivity() {
             if (tracks.none { it.uri == uri }) tracks.add(readTrack(uri))
         }
         saveLibrary()
+        scheduleOnlineEnrichment()
         if (tracks.isNotEmpty() && controller?.mediaItemCount == 0) playTrack(0)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        onlineMetadataEnabled = OnlineMetadataSettings.isEnabled(this)
         restoreLibrary()
         restorePlayHistory()
         limiterEnabled = AudioEffectSettingsStore.loadLimiterEnabled(this)
@@ -351,7 +367,8 @@ class MainActivity : ComponentActivity() {
                 secondaryContainer = ShyntaxSelectedFill, onSecondaryContainer = Ice,
                 surfaceVariant = PanelRaised, onSurfaceVariant = MutedText
             )) {
-                val displayedUri = tracks.getOrNull(currentTrackIndex)?.uri?.toString()
+                val activeTrackForDiagnostics = tracks.getOrNull(currentTrackIndex)
+                val displayedUri = activeTrackForDiagnostics?.uri?.toString()
                 val matchingProbe = sourceFallbackProbe?.takeIf { it.uri == displayedUri }
                 val resolvedSource = AudioSourceMetadataResolver.resolve(
                     displayedTrackUri = displayedUri,
@@ -359,6 +376,14 @@ class MainActivity : ComponentActivity() {
                     aiffHeader = matchingProbe?.aiffHeader,
                     extractorFallback = matchingProbe?.extractorFallback,
                     extractorErrorDetail = matchingProbe?.errorDetail
+                ).copy(
+                    trackMetadataSourceLabel = activeTrackForDiagnostics?.let { track ->
+                        MetadataPrecedence.summarizeSources(
+                            titleSource = track.titleSource,
+                            artistSource = track.artistSource,
+                            albumSource = track.albumSource
+                        )
+                    }
                 )
                 // AudioAnalysisState updates on every audio buffer while playing; keep it out of
                 // the root composition so AudioHome does not recompose continuously during playback.
@@ -505,6 +530,30 @@ class MainActivity : ComponentActivity() {
                         parametricQs = qs.toList()
                         eqEnabled = true
                         persistAndDispatchAudioEffects(saveEq = true)
+                    },
+                    onlineMetadataEnabled = onlineMetadataEnabled,
+                    onOnlineMetadataEnabledChange = { enabled -> setOnlineMetadataEnabled(enabled) },
+                    metadataDialogTrack = metadataDialogTrackUri?.let { uriKey ->
+                        tracks.firstOrNull { it.uri.toString() == uriKey }
+                    },
+                    metadataDialogOnlineBusy = metadataDialogOnlineBusy,
+                    metadataDialogOnlineStatus = metadataDialogOnlineStatus,
+                    onOpenTrackMetadata = { track ->
+                        metadataDialogOnlineStatus = ""
+                        metadataDialogOnlineBusy = false
+                        metadataDialogTrackUri = track.uri.toString()
+                    },
+                    onDismissTrackMetadata = {
+                        metadataDialogTrackUri = null
+                        metadataDialogOnlineStatus = ""
+                    },
+                    onSaveManualTrackMetadata = { uriKey, newTitle, newArtist, newAlbum ->
+                        saveManualTrackMetadata(uriKey, newTitle, newArtist, newAlbum)
+                        metadataDialogTrackUri = null
+                        metadataDialogOnlineStatus = ""
+                    },
+                    onForceOnlineLookupForTrack = { uriKey ->
+                        forceOnlineLookupForTrack(uriKey)
                     }
                 )
             }
@@ -579,17 +628,27 @@ class MainActivity : ComponentActivity() {
                             val unchanged = metadataAvailable && previous != null && cachedTrack != null &&
                                 previous.optLong("size", -1L) == size &&
                                 previous.optLong("modified", -1L) == modified
+                            val folder = relative.ifBlank { root.name ?: "Musik" }
                             val track = if (unchanged) {
                                 reusedCount++
                                 cachedTrack!!
                             } else {
                                 readCount++
-                                runCatching { readTrack(uri) }.getOrNull()
+                                val fresh = runCatching {
+                                    readTrack(uri, displayNameHint = name, folderPathHint = folder)
+                                }.getOrNull()
+                                if (fresh != null && cachedTrack != null) {
+                                    MetadataPrecedence.mergeTrack(
+                                        existing = cachedTrack.toCachedTrack(),
+                                        fresh = fresh.toCachedTrack()
+                                    ).toTrack() ?: fresh
+                                } else {
+                                    fresh
+                                }
                             } ?: return@forEach
                             if (metadataAvailable) {
                                 newIndex.put(key, JSONObject().put("size", size).put("modified", modified))
                             }
-                            val folder = relative.ifBlank { root.name ?: "Musik" }
                             result.add(track.copy(folderPath = folder, folderName = folder.substringAfterLast('/')))
                         }
                     }
@@ -628,6 +687,7 @@ class MainActivity : ComponentActivity() {
                 .putString("scanned_tree_uri", treeUri.toString())
                 .apply()
             saveLibrary()
+            scheduleOnlineEnrichment()
             val (reused, reread) = scanResult.third
             scanStatus = if (discovered.isEmpty()) {
                 "Folder dipindai: tidak ada file audio yang didukung."
@@ -870,7 +930,8 @@ class MainActivity : ComponentActivity() {
                 loadLyricsForCurrentTrack()
                 tracks.getOrNull(currentTrackIndex)?.let { track ->
                     refreshSourceMetadata(track.uri)
-                    loadArtwork(track.uri, track.album, track.artist)
+                    loadArtwork(track)
+                    scheduleOnlineEnrichment(priorityUri = track.uri.toString())
                 }
             }
         })
@@ -989,7 +1050,7 @@ class MainActivity : ComponentActivity() {
                 saved.uri == uri || saved.uri.toString() == uriText
             }.coerceAtLeast(0)
             loadLyricsForCurrentTrack()
-            loadArtwork(it.uri, it.album, it.artist)
+            loadArtwork(it)
             refreshSourceMetadata(it.uri)
         }
         player.prepare()
@@ -1020,6 +1081,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun reloadUiPreferencesAfterRestore() {
+        onlineMetadataEnabled = OnlineMetadataSettings.isEnabled(this)
+        if (!onlineMetadataEnabled) {
+            onlineEnrichmentJob?.cancel()
+            onlineEnrichmentJob = null
+        }
         limiterEnabled = AudioEffectSettingsStore.loadLimiterEnabled(this)
         loadAudioEffectSettings()
         val visualPrefs = getSharedPreferences("shyntax_visualizer", MODE_PRIVATE)
@@ -1075,7 +1141,28 @@ class MainActivity : ComponentActivity() {
         AudioEffectsBridge.dispatchSettings(snapshot)
     }
 
-    private fun loadArtwork(uri: Uri, album: String, artist: String) {
+    private fun decodeScaledBitmap(bytes: ByteArray): Bitmap? {
+        if (bytes.isEmpty()) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (maxOf(bounds.outWidth / sample, bounds.outHeight / sample) > 512) sample *= 2
+        return BitmapFactory.decodeByteArray(
+            bytes,
+            0,
+            bytes.size,
+            BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+        )
+    }
+
+    private fun loadArtwork(track: Track) {
+        val uri = track.uri
+        val releaseMbid = track.onlineReleaseMbid
+        val allowOnline = onlineMetadataEnabled
         currentArtwork = null
         lifecycleScope.launch {
             val bitmap = withContext(Dispatchers.IO) {
@@ -1085,30 +1172,21 @@ class MainActivity : ComponentActivity() {
                 val cached = File(folder, "${key.hashCode()}.jpg")
                 if (cached.isFile) {
                     val cachedBytes = runCatching { cached.readBytes() }.getOrDefault(byteArrayOf())
-                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    BitmapFactory.decodeByteArray(cachedBytes, 0, cachedBytes.size, bounds)
-                    if (bounds.outWidth > 0 && bounds.outHeight > 0) {
-                        var sample = 1
-                        while (maxOf(bounds.outWidth / sample, bounds.outHeight / sample) > 512) sample *= 2
-                        val decoded = BitmapFactory.decodeByteArray(cachedBytes, 0, cachedBytes.size, BitmapFactory.Options().apply { inSampleSize = sample; inPreferredConfig = Bitmap.Config.RGB_565 })
-                        if (decoded != null) { artworkBitmapCache.put(key, decoded); return@withContext decoded }
+                    decodeScaledBitmap(cachedBytes)?.let { decoded ->
+                        artworkBitmapCache.put(key, decoded)
+                        return@withContext decoded
                     }
                 }
 
+                // 1. Embedded picture from MediaMetadataRetriever (highest priority)
                 val embedded = runCatching {
                     MediaMetadataRetriever().let { retriever ->
                         try {
                             retriever.setDataSource(this@MainActivity, uri)
-                            retriever.embeddedPicture?.let { bytes ->
-                                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-                                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) null else {
-                                    var sample = 1
-                                    while (maxOf(bounds.outWidth / sample, bounds.outHeight / sample) > 512) sample *= 2
-                                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample; inPreferredConfig = Bitmap.Config.RGB_565 })
-                                }
-                            }
-                        } finally { retriever.release() }
+                            retriever.embeddedPicture?.let { bytes -> decodeScaledBitmap(bytes) }
+                        } finally {
+                            retriever.release()
+                        }
                     }
                 }.getOrNull()
                 if (embedded != null) {
@@ -1116,93 +1194,412 @@ class MainActivity : ComponentActivity() {
                     return@withContext embedded
                 }
 
+                // 2. Embedded APIC picture from RIFF/WAVE embedded ID3v2 chunk
+                val riffEmbedded = runCatching {
+                    RiffMetadataReader.readArtwork(contentResolver, uri)?.let { bytes ->
+                        decodeScaledBitmap(bytes)
+                    }
+                }.getOrNull()
+                if (riffEmbedded != null) {
+                    runCatching { cached.outputStream().use { riffEmbedded.compress(Bitmap.CompressFormat.JPEG, 92, it) } }
+                    return@withContext riffEmbedded
+                }
+
+                // 3. Local folder artwork next to audio file (read-only)
                 val localCover = runCatching {
                     val path = contentResolver.query(uri, arrayOf(MediaStore.Audio.Media.DATA), null, null, null)
                         ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
                     val parent = path?.let { File(it).parentFile }
                     val names = listOf("cover.jpg", "folder.jpg", "album.jpg", "front.jpg", "cover.png", "folder.png")
                     names.firstNotNullOfOrNull { name ->
-                        parent?.let { File(it, name) }?.takeIf { it.isFile }?.let { BitmapFactory.decodeFile(it.absolutePath) }
+                        parent?.let { File(it, name) }?.takeIf { it.isFile }?.let {
+                            decodeScaledBitmap(it.readBytes())
+                        }
                     }
                 }.getOrNull()
                 if (localCover != null) {
                     runCatching { cached.outputStream().use { localCover.compress(Bitmap.CompressFormat.JPEG, 92, it) } }
                     return@withContext localCover
                 }
-                if (cached.exists()) BitmapFactory.decodeFile(cached.absolutePath)?.let { artworkBitmapCache.put(key, it); return@withContext it }
 
-                if (album.isBlank() || album == "Album tidak diketahui" ||
-                    artist.isBlank() || artist == "Artis tidak diketahui") return@withContext null
+                // 4. App-internal Cover Art Archive cache (offline once downloaded)
+                if (MusicBrainzMatcher.isValidMbid(releaseMbid)) {
+                    OnlineArtworkCache.readBytes(this@MainActivity, releaseMbid)?.let { bytes ->
+                        decodeScaledBitmap(bytes)?.let { decoded ->
+                            return@withContext decoded
+                        }
+                    }
+                }
+
+                // 5. Online Cover Art Archive ONLY when toggle is ON and a verified release MBID exists.
+                // Toggle OFF guarantees zero network requests.
+                if (!allowOnline || !MusicBrainzMatcher.isValidMbid(releaseMbid)) {
+                    return@withContext null
+                }
+                val fetchedBytes = onlineMetadataClient.fetchCoverArt(releaseMbid) ?: return@withContext null
+                OnlineArtworkCache.save(this@MainActivity, releaseMbid, fetchedBytes)
+                decodeScaledBitmap(fetchedBytes)
+            }
+            if (bitmap != null) {
+                artworkBitmapCache.put(uri.toString(), bitmap)
                 runCatching {
-                    val query = "release:" + "\"" + album + "\"" + " AND artist:" + "\"" + artist + "\""
-                    val encoded = URLEncoder.encode(query, "UTF-8")
-                    val search = URL("https://musicbrainz.org/ws/2/release/?query=$encoded&fmt=json&limit=1")
-                    val connection = (search.openConnection() as HttpURLConnection).apply {
-                        connectTimeout = 7000
-                        readTimeout = 7000
-                        setRequestProperty("User-Agent", "SHYNTAX-AUDIO/1.0 (Android music player)")
-                        setRequestProperty("Accept", "application/json")
+                    File(cacheDir, "album_art").listFiles()?.filter { it.isFile }?.let { files ->
+                        var total = files.sumOf { it.length() }
+                        for (file in files.sortedBy { it.lastModified() }) {
+                            if (total <= 64L * 1024L * 1024L) break
+                            val length = file.length()
+                            if (file.delete()) total -= length
+                        }
                     }
-                    val releaseId = try {
-                        val json = JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
-                        json.optJSONArray("releases")?.optJSONObject(0)?.optString("id")?.takeIf { it.isNotBlank() }
-                    } finally { connection.disconnect() }
-                    if (releaseId == null) return@runCatching null
-                    val artUrl = URL("https://coverartarchive.org/release/$releaseId/front-500")
-                    val artConnection = (artUrl.openConnection() as HttpURLConnection).apply {
-                        connectTimeout = 7000
-                        readTimeout = 10000
-                        instanceFollowRedirects = true
-                        setRequestProperty("User-Agent", "SHYNTAX-AUDIO/1.0 (Android music player)")
-                    }
-                    try { artConnection.inputStream.use { BitmapFactory.decodeStream(it) } }
-                    finally { artConnection.disconnect() }
-                }.getOrNull()?.also { image ->
-                    runCatching { cached.outputStream().use { image.compress(Bitmap.CompressFormat.JPEG, 92, it) } }
                 }
             }
-            if (bitmap != null) { artworkBitmapCache.put(uri.toString(), bitmap); runCatching { File(cacheDir, "album_art").listFiles()?.filter { it.isFile }?.let { files -> var total = files.sumOf { it.length() }; for (file in files.sortedBy { it.lastModified() }) { if (total <= 64L * 1024L * 1024L) break; val length = file.length(); if (file.delete()) total -= length } } } }
             if (tracks.getOrNull(currentTrackIndex)?.uri == uri) currentArtwork = bitmap
         }
     }
 
-    private fun readTrack(uri: Uri): Track {
-        val fileName = runCatching {
-            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
-        }.getOrNull()?.substringBeforeLast('.', missingDelimiterValue = "")
-            ?.takeIf { it.isNotBlank() } ?: "Audio"
-        // Best effort: MediaStore URIs expose DATA; SAF document URIs often do not,
-        // in which case the track simply lands in the "Tidak diketahui" folder group.
-        val folder = folderOf(runCatching {
+    private fun readTrack(
+        uri: Uri,
+        displayNameHint: String? = null,
+        folderPathHint: String? = null
+    ): Track {
+        val rawDisplayName = displayNameHint?.takeIf { it.isNotBlank() }
+            ?: runCatching {
+                contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                    ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+            }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+
+        // Best effort: MediaStore URIs expose DATA; SAF document URIs often provide folderPathHint
+        // during folder scans instead.
+        val mediaStoreFolder = folderOf(runCatching {
             contentResolver.query(uri, arrayOf(MediaStore.Audio.Media.DATA), null, null, null)
                 ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
         }.getOrNull())
+        val effectiveFolderPath = folderPathHint?.takeIf { it.isNotBlank() } ?: mediaStoreFolder.first
+        val effectiveFolderName = effectiveFolderPath.substringAfterLast('/').ifBlank { mediaStoreFolder.second }
+
+        var mmrTitle: String? = null
+        var mmrArtist: String? = null
+        var mmrAlbum: String? = null
+        var mmrDurationMs = 0L
+        var mmrGenre: String? = null
+        var mmrYear: String? = null
+        var mmrComposer: String? = null
+        var mmrAlbumArtist: String? = null
+        var mmrHasArtwork = false
+
         val retriever = MediaMetadataRetriever()
-        return try {
+        try {
             retriever.setDataSource(this, uri)
-            val title = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
-                ?.takeIf { it.isNotBlank() } ?: fileName
-            val artist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
-                ?.takeIf { it.isNotBlank() } ?: "Artis tidak diketahui"
-            val album = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
-                ?.takeIf { it.isNotBlank() } ?: "Album tidak diketahui"
-            val length = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-            val genre = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_GENRE)
-                ?.takeIf { it.isNotBlank() } ?: ""
+            mmrTitle = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
+                ?.trim()?.takeIf { it.isNotBlank() }
+            mmrArtist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
+                ?.trim()?.takeIf { it.isNotBlank() }
+            mmrAlbum = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
+                ?.trim()?.takeIf { it.isNotBlank() }
+            mmrDurationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+            mmrGenre = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_GENRE)
+                ?.trim()?.takeIf { it.isNotBlank() }
             val yearRaw = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_YEAR)
                 ?: retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DATE)
-            val year = yearRaw?.trim()?.take(4)?.takeIf { it.length == 4 && it.all { c -> c.isDigit() } } ?: ""
-            val composer = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_COMPOSER)
-                ?.takeIf { it.isNotBlank() } ?: ""
-            val albumArtist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST)
-                ?.takeIf { it.isNotBlank() } ?: ""
-            Track(uri, title, artist, album, length, folderPath = folder.first, folderName = folder.second,
-                genre = genre, year = year, composer = composer, albumArtist = albumArtist)
+            mmrYear = yearRaw?.trim()?.take(4)
+                ?.takeIf { it.length == 4 && it.all { c -> c.isDigit() } }
+            mmrComposer = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_COMPOSER)
+                ?.trim()?.takeIf { it.isNotBlank() }
+            mmrAlbumArtist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST)
+                ?.trim()?.takeIf { it.isNotBlank() }
+            mmrHasArtwork = retriever.embeddedPicture != null
         } catch (_: Exception) {
-            Track(uri, fileName, "Artis tidak diketahui", "Album tidak diketahui", 0L, folderPath = folder.first, folderName = folder.second)
+            // Fall through cleanly to RIFF tag reader and local filename/folder heuristics.
         } finally {
             runCatching { retriever.release() }
+        }
+
+        // Layer 1 (deeper tags): Read RIFF LIST INFO + embedded ID3v2 when MediaMetadataRetriever
+        // leaves core fields or artwork empty (especially WAV files). Safe and bounded; returns null
+        // immediately on non-RIFF files.
+        val missingAnyCoreTag = mmrTitle == null || mmrArtist == null || mmrAlbum == null ||
+            mmrDurationMs <= 0L || !mmrHasArtwork
+        val lowerName = (rawDisplayName ?: uri.lastPathSegment).orEmpty().lowercase()
+        val couldBeRiff = lowerName.isBlank() ||
+            lowerName.endsWith(".wav") ||
+            lowerName.endsWith(".wave") ||
+            lowerName.endsWith(".riff") ||
+            !lowerName.contains('.')
+        val riffTags = if (missingAnyCoreTag && couldBeRiff) {
+            RiffMetadataReader.read(contentResolver, uri)
+        } else {
+            null
+        }
+
+        val tagTitle = mmrTitle ?: riffTags?.title?.takeIf { it.isNotBlank() }
+        val tagArtist = mmrArtist ?: riffTags?.artist?.takeIf { it.isNotBlank() }
+        val tagAlbum = mmrAlbum ?: riffTags?.album?.takeIf { it.isNotBlank() }
+        val durationMs = if (mmrDurationMs > 0L) mmrDurationMs else (riffTags?.durationMs ?: 0L)
+        val genre = mmrGenre ?: riffTags?.genre.orEmpty()
+        val year = mmrYear ?: riffTags?.year.orEmpty()
+        val composer = mmrComposer ?: riffTags?.composer.orEmpty()
+        val albumArtist = mmrAlbumArtist ?: riffTags?.albumArtist.orEmpty()
+        val artworkSource = if (mmrHasArtwork || riffTags?.hasEmbeddedArtwork == true) {
+            MetadataSource.EMBEDDED_TAG
+        } else {
+            MetadataSource.NONE
+        }
+
+        // Layer 2 (local guess): Parse filename and non-generic parent/grandparent folders ONLY
+        // for fields that had no real embedded tag. Explicitly marked LOCAL_GUESS.
+        val localGuess = LocalMetadataGuesser.guess(
+            fileName = rawDisplayName,
+            folderPath = effectiveFolderPath
+        )
+
+        val resolvedTitle: String
+        val titleSource: MetadataSource
+        when {
+            tagTitle != null -> {
+                resolvedTitle = tagTitle
+                titleSource = MetadataSource.EMBEDDED_TAG
+            }
+            !localGuess.title.isNullOrBlank() -> {
+                resolvedTitle = localGuess.title
+                titleSource = MetadataSource.LOCAL_GUESS
+            }
+            else -> {
+                resolvedTitle = MetadataPrecedence.DEFAULT_TITLE
+                titleSource = MetadataSource.NONE
+            }
+        }
+
+        val resolvedArtist: String
+        val artistSource: MetadataSource
+        when {
+            tagArtist != null -> {
+                resolvedArtist = tagArtist
+                artistSource = MetadataSource.EMBEDDED_TAG
+            }
+            !localGuess.artist.isNullOrBlank() -> {
+                resolvedArtist = localGuess.artist
+                artistSource = MetadataSource.LOCAL_GUESS
+            }
+            else -> {
+                resolvedArtist = MetadataPrecedence.UNKNOWN_ARTIST
+                artistSource = MetadataSource.NONE
+            }
+        }
+
+        val resolvedAlbum: String
+        val albumSource: MetadataSource
+        when {
+            tagAlbum != null -> {
+                resolvedAlbum = tagAlbum
+                albumSource = MetadataSource.EMBEDDED_TAG
+            }
+            !localGuess.album.isNullOrBlank() -> {
+                resolvedAlbum = localGuess.album
+                albumSource = MetadataSource.LOCAL_GUESS
+            }
+            else -> {
+                resolvedAlbum = MetadataPrecedence.UNKNOWN_ALBUM
+                albumSource = MetadataSource.NONE
+            }
+        }
+
+        return Track(
+            uri = uri,
+            title = resolvedTitle,
+            artist = resolvedArtist,
+            album = resolvedAlbum,
+            durationMs = durationMs.coerceAtLeast(0L),
+            folderPath = effectiveFolderPath,
+            folderName = effectiveFolderName,
+            genre = genre,
+            year = year,
+            composer = composer,
+            albumArtist = albumArtist,
+            titleSource = titleSource,
+            artistSource = artistSource,
+            albumSource = albumSource,
+            artworkSource = artworkSource
+        )
+    }
+
+    private fun setOnlineMetadataEnabled(enabled: Boolean) {
+        onlineMetadataEnabled = enabled
+        OnlineMetadataSettings.setEnabled(this, enabled)
+        if (!enabled) {
+            onlineEnrichmentJob?.cancel()
+            onlineEnrichmentJob = null
+        } else {
+            sessionAttemptedOnlineUris.clear()
+            scheduleOnlineEnrichment(priorityUri = tracks.getOrNull(currentTrackIndex)?.uri?.toString())
+        }
+    }
+
+    /**
+     * Enriches eligible tracks in the background (strictly non-blocking, bounded batch,
+     * 1 req/s rate limit enforced by [MusicBrainzHttpClient], silent failure, zero greedy retries).
+     * When [onlineMetadataEnabled] is OFF, cancels any pending job and performs ZERO network calls.
+     */
+    private fun scheduleOnlineEnrichment(priorityUri: String? = null) {
+        if (!onlineMetadataEnabled) {
+            onlineEnrichmentJob?.cancel()
+            onlineEnrichmentJob = null
+            return
+        }
+        val snapshot = tracks.toList()
+        if (snapshot.isEmpty()) return
+
+        val ordered = if (!priorityUri.isNullOrBlank()) {
+            val prioritized = snapshot.firstOrNull { it.uri.toString() == priorityUri }
+            if (prioritized != null) {
+                listOf(prioritized) + snapshot.filter { it.uri.toString() != priorityUri }
+            } else {
+                snapshot
+            }
+        } else {
+            snapshot
+        }
+
+        val queue = ordered
+            .asSequence()
+            .filter { it.uri.toString() !in sessionAttemptedOnlineUris }
+            .filter { onlineEnricher.needsEnrichment(it.toCachedTrack(), force = false) }
+            .take(OnlineMetadataEnricher.MAX_BACKGROUND_BATCH)
+            .toList()
+
+        if (queue.isEmpty()) return
+        if (onlineEnrichmentJob?.isActive == true && priorityUri == null) return
+
+        onlineEnrichmentJob?.cancel()
+        onlineEnrichmentJob = lifecycleScope.launch(Dispatchers.IO) {
+            for (candidate in queue) {
+                if (!isActive || !onlineMetadataEnabled) break
+                val uriKey = candidate.uri.toString()
+                if (!sessionAttemptedOnlineUris.add(uriKey)) continue
+
+                val outcome = runCatching {
+                    onlineEnricher.enrich(
+                        track = candidate.toCachedTrack(),
+                        onlineEnabled = onlineMetadataEnabled,
+                        force = false
+                    )
+                }.getOrNull() ?: continue
+
+                if (outcome.networkError) continue
+
+                val mbid = outcome.updatedTrack.onlineReleaseMbid
+                if (outcome.artworkBytes != null && MusicBrainzMatcher.isValidMbid(mbid)) {
+                    OnlineArtworkCache.save(this@MainActivity, mbid, outcome.artworkBytes)
+                }
+
+                withContext(Dispatchers.Main) {
+                    val idx = tracks.indexOfFirst { it.uri.toString() == uriKey }
+                    if (idx in tracks.indices) {
+                        // Re-merge against live state so any manual edit made while the request
+                        // was in flight still wins over everything.
+                        val merged = MetadataPrecedence.mergeTrack(
+                            existing = tracks[idx].toCachedTrack(),
+                            fresh = outcome.updatedTrack
+                        ).toTrack()
+                        if (merged != null) {
+                            tracks[idx] = merged
+                            saveLibrary()
+                            if (idx == currentTrackIndex) {
+                                currentTitle = merged.title
+                                if (outcome.artworkBytes != null) {
+                                    artworkBitmapCache.remove(uriKey)
+                                    loadArtwork(merged)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun saveManualTrackMetadata(
+        uriKey: String,
+        newTitle: String,
+        newArtist: String,
+        newAlbum: String
+    ) {
+        val idx = tracks.indexOfFirst { it.uri.toString() == uriKey }
+        if (idx !in tracks.indices) return
+        val edited = MetadataPrecedence.applyManualEdit(
+            track = tracks[idx].toCachedTrack(),
+            title = newTitle,
+            artist = newArtist,
+            album = newAlbum
+        ).toTrack() ?: return
+        tracks[idx] = edited
+        saveLibrary()
+        if (idx == currentTrackIndex) {
+            currentTitle = edited.title
+        }
+    }
+
+    private fun forceOnlineLookupForTrack(uriKey: String) {
+        if (!onlineMetadataEnabled) {
+            metadataDialogOnlineStatus = "Aktifkan \"Cari metadata online (MusicBrainz)\" di Pengaturan terlebih dahulu."
+            return
+        }
+        val idx = tracks.indexOfFirst { it.uri.toString() == uriKey }
+        if (idx !in tracks.indices) return
+        val target = tracks[idx]
+        if (target.durationMs <= 0L) {
+            metadataDialogOnlineStatus = "Durasi lagu belum terbaca; pencarian MusicBrainz membutuhkan judul dan durasi."
+            return
+        }
+        metadataDialogOnlineBusy = true
+        metadataDialogOnlineStatus = "Mencari di MusicBrainz…"
+        sessionAttemptedOnlineUris.remove(uriKey)
+        lifecycleScope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching {
+                    onlineEnricher.enrich(
+                        track = target.toCachedTrack().copy(onlineLookupStatus = OnlineLookupStatus.NONE),
+                        onlineEnabled = onlineMetadataEnabled,
+                        force = true
+                    )
+                }.getOrNull()
+            }
+            if (outcome != null && !outcome.networkError) {
+                val mbid = outcome.updatedTrack.onlineReleaseMbid
+                if (outcome.artworkBytes != null && MusicBrainzMatcher.isValidMbid(mbid)) {
+                    withContext(Dispatchers.IO) {
+                        OnlineArtworkCache.save(this@MainActivity, mbid, outcome.artworkBytes)
+                    }
+                }
+                val liveIdx = tracks.indexOfFirst { it.uri.toString() == uriKey }
+                if (liveIdx in tracks.indices) {
+                    val merged = MetadataPrecedence.mergeTrack(
+                        existing = tracks[liveIdx].toCachedTrack(),
+                        fresh = outcome.updatedTrack
+                    ).toTrack()
+                    if (merged != null) {
+                        tracks[liveIdx] = merged
+                        saveLibrary()
+                        if (liveIdx == currentTrackIndex) {
+                            currentTitle = merged.title
+                            if (outcome.artworkBytes != null) {
+                                artworkBitmapCache.remove(uriKey)
+                                loadArtwork(merged)
+                            }
+                        }
+                    }
+                }
+            }
+            metadataDialogOnlineBusy = false
+            metadataDialogOnlineStatus = when {
+                outcome == null || outcome.networkError ->
+                    "Gagal menghubungi MusicBrainz. Periksa koneksi internet lalu coba lagi."
+                outcome.updatedTrack.onlineLookupStatus == OnlineLookupStatus.FOUND ->
+                    "Kecocokan kuat ditemukan di MusicBrainz (edit manual & tag asli tetap dipertahankan)."
+                else ->
+                    "Tidak ditemukan kecocokan kuat (judul + durasi ±5 detik) di MusicBrainz."
+            }
         }
     }
 
@@ -1284,6 +1681,9 @@ class MainActivity : ComponentActivity() {
                 // Ignore stale completion if a newer restoreLibrary() replaced this job.
                 if (generation == libraryRestoreGeneration) {
                     libraryRestoreFinished = true
+                    if (tracks.isNotEmpty()) {
+                        scheduleOnlineEnrichment(priorityUri = tracks.getOrNull(currentTrackIndex)?.uri?.toString())
+                    }
                 }
             }
         }
@@ -1339,7 +1739,8 @@ class MainActivity : ComponentActivity() {
         val startTrack = queue[startIndex]
         recordPlayedTrack(startTrack.uri)
         loadLyricsForCurrentTrack()
-        loadArtwork(startTrack.uri, startTrack.album, startTrack.artist)
+        loadArtwork(startTrack)
+        scheduleOnlineEnrichment(priorityUri = startTrack.uri.toString())
         val items = queue.map { track ->
             MediaItem.Builder().setUri(track.uri)
                 .setMediaMetadata(MediaMetadata.Builder()
@@ -1360,6 +1761,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         controller?.let { persistLastPlayback(it) }
+        onlineEnrichmentJob?.cancel()
         sourceProbeJob?.cancel()
         AudioOutputMonitor.stop()
         // EQ/DSP engines are owned by PlaybackService so they stay alive during background playback.
@@ -1456,7 +1858,16 @@ private fun AudioHome(
     onEqCustomPresetApply: (List<Float>) -> Unit,
     onEqChange: (Int, Float) -> Unit, onEqPreset: (String) -> Unit,
     parametricFrequencies: List<Float>, parametricGains: List<Float>, parametricQs: List<Float>,
-    onParametricApply: (List<Float>, List<Float>, List<Float>) -> Unit
+    onParametricApply: (List<Float>, List<Float>, List<Float>) -> Unit,
+    onlineMetadataEnabled: Boolean,
+    onOnlineMetadataEnabledChange: (Boolean) -> Unit,
+    metadataDialogTrack: Track?,
+    metadataDialogOnlineBusy: Boolean,
+    metadataDialogOnlineStatus: String,
+    onOpenTrackMetadata: (Track) -> Unit,
+    onDismissTrackMetadata: () -> Unit,
+    onSaveManualTrackMetadata: (String, String, String, String) -> Unit,
+    onForceOnlineLookupForTrack: (String) -> Unit
 ) {
     val screenHeightDp = LocalConfiguration.current.screenHeightDp
     val compactLayout = screenHeightDp < 760
@@ -1680,9 +2091,31 @@ private fun AudioHome(
             parametricQs = parametricQs
         )
     }
+    if (metadataDialogTrack != null) {
+        TrackMetadataDialog(
+            track = metadataDialogTrack,
+            onlineMetadataEnabled = onlineMetadataEnabled,
+            onlineLookupBusy = metadataDialogOnlineBusy,
+            onlineLookupStatusMessage = metadataDialogOnlineStatus,
+            onSaveManual = { newTitle, newArtist, newAlbum ->
+                onSaveManualTrackMetadata(
+                    metadataDialogTrack.uri.toString(),
+                    newTitle,
+                    newArtist,
+                    newAlbum
+                )
+            },
+            onForceOnlineLookup = {
+                onForceOnlineLookupForTrack(metadataDialogTrack.uri.toString())
+            },
+            onDismiss = onDismissTrackMetadata
+        )
+    }
     if (showSettings) {
         ShyntaxSettingsDialog(
             versionName = BuildConfig.VERSION_NAME,
+            onlineMetadataEnabled = onlineMetadataEnabled,
+            onOnlineMetadataEnabledChange = onOnlineMetadataEnabledChange,
             onDismiss = { showSettings = false },
             onOpenLibrary = { showSettings = false; showSoundEngine = false; showLibraryChoice = true },
             onSleepTimer = { showSettings = false; showSleepTimer = true },
@@ -1975,7 +2408,7 @@ private fun AudioHome(
                             val added = playlists[currentPlaylist].orEmpty().contains(track.uri.toString())
                             Surface(color = Color(0xFF0A0D11), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
                                 Row(Modifier.padding(start = 8.dp, end = 2.dp, top = 7.dp, bottom = 7.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    TrackArtwork(track.uri, Modifier.size(48.dp))
+                                    TrackArtwork(track.uri, Modifier.size(48.dp), releaseMbid = track.onlineReleaseMbid)
                                     Spacer(Modifier.width(11.dp))
                                     Column(Modifier.weight(1f)) {
                                         Text(track.title, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1)
@@ -2006,7 +2439,7 @@ private fun AudioHome(
                         items(playlistTracks, key = { it.uri.toString() }) { track ->
                             Surface(color = Color(0xFF0A0D11), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
                                 Row(Modifier.padding(start = 8.dp, end = 2.dp, top = 7.dp, bottom = 7.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    TrackArtwork(track.uri, Modifier.size(48.dp))
+                                    TrackArtwork(track.uri, Modifier.size(48.dp), releaseMbid = track.onlineReleaseMbid)
                                     Spacer(Modifier.width(11.dp))
                                     Column(Modifier.weight(1f).clickable {
                                         val idx = playlistTracks.indexOfFirst { it.uri == track.uri }
@@ -2147,9 +2580,9 @@ private fun AudioHome(
                             Surface(color = Color(0xFF10151C), shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier.weight(1f).clickable { groupFilter = name }) {
                                 Column(Modifier.padding(10.dp)) {
-                                    val coverUri = groupTracks.firstOrNull()?.uri
-                                    if (coverUri != null && tab == "Album") {
-                                        TrackArtwork(coverUri, Modifier.fillMaxWidth().aspectRatio(1f))
+                                    val coverTrack = groupTracks.firstOrNull()
+                                    if (coverTrack != null && tab == "Album") {
+                                        TrackArtwork(coverTrack.uri, Modifier.fillMaxWidth().aspectRatio(1f), releaseMbid = coverTrack.onlineReleaseMbid)
                                     } else {
                                         Box(Modifier.fillMaxWidth().aspectRatio(1f).background(
                                             androidx.compose.ui.graphics.Brush.linearGradient(listOf(Color(0xFF14425C), Color(0xFF0A0D11), Color(0xFF123240))),
@@ -2196,7 +2629,7 @@ private fun AudioHome(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Row(Modifier.padding(start = 8.dp, end = 2.dp, top = 7.dp, bottom = 7.dp), verticalAlignment = Alignment.CenterVertically) {
-                            TrackArtwork(track.uri, Modifier.size(48.dp))
+                            TrackArtwork(track.uri, Modifier.size(48.dp), releaseMbid = track.onlineReleaseMbid)
                             Spacer(Modifier.width(11.dp))
                             Column(Modifier.weight(1f).clickable { playIndexed(indexed) }.padding(vertical = 5.dp)) {
                                 Text(
@@ -2218,6 +2651,9 @@ private fun AudioHome(
                             if (isActiveTrack) {
                                 Icon(Icons.Default.GraphicEq, "Sedang diputar", tint = Ice, modifier = Modifier.size(19.dp))
                                 Spacer(Modifier.width(2.dp))
+                            }
+                            IconButton(onClick = { onOpenTrackMetadata(track) }) {
+                                Icon(Icons.Default.Edit, "Detail & Edit Metadata", tint = MutedText, modifier = Modifier.size(19.dp))
                             }
                             IconButton(onClick = { onFavorite(indexed.index) }) {
                                 Icon(if (track.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder, "Favorit", tint = if (track.isFavorite) Ice else MutedText)
@@ -2395,6 +2831,12 @@ private fun AudioHome(
                                 Icon(Icons.Default.MoreVert, "Menu", tint = Color.White)
                             }
                             DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                                if (activeTrack != null) {
+                                    DropdownMenuItem(
+                                        text = { Text("Detail & Edit Metadata") },
+                                        onClick = { menuExpanded = false; onOpenTrackMetadata(activeTrack) }
+                                    )
+                                }
                                 DropdownMenuItem(text = { Text("Pustaka Musik") }, onClick = { menuExpanded = false; showLibraryChoice = true })
                                 DropdownMenuItem(text = { Text("Mesin Suara") }, onClick = { menuExpanded = false; openSoundEngine(0) })
                                 DropdownMenuItem(text = { Text("Diagnostik Audio") }, onClick = { menuExpanded = false; openSoundEngine(1) })
@@ -2440,7 +2882,11 @@ private fun AudioHome(
                         color = Color(0xB30A0D11),
                         shape = RoundedCornerShape(14.dp),
                         border = BorderStroke(1.dp, ShyntaxBorder),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .let { mod ->
+                                if (activeTrack != null) mod.clickable { onOpenTrackMetadata(activeTrack) } else mod
+                            }
                     ) {
                         Row(
                             modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
@@ -2929,6 +3375,8 @@ private fun NowPlayingActionButton(
 @Composable
 private fun ShyntaxSettingsDialog(
     versionName: String,
+    onlineMetadataEnabled: Boolean,
+    onOnlineMetadataEnabledChange: (Boolean) -> Unit,
     onDismiss: () -> Unit,
     onOpenLibrary: () -> Unit,
     onSleepTimer: () -> Unit,
@@ -2975,6 +3423,42 @@ private fun ShyntaxSettingsDialog(
                     ShyntaxActionRow(Icons.Default.FolderOpen, "Pilih Folder Musik", "Tentukan folder dan subfolder yang boleh dipindai", onChooseMusicFolder)
                     ShyntaxActionRow(Icons.Default.Refresh, "Pindai Ulang", "Pindai ulang folder musik yang dipilih", onScan)
                     ShyntaxActionRow(Icons.Default.Add, "Tambah Lagu", "Impor file audio secara manual", onImport)
+                    Surface(
+                        color = PanelRaised,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, ShyntaxBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Text(
+                                    text = "Cari metadata online (MusicBrainz)",
+                                    color = Color.White,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = "Mengirim judul bersih & durasi saja ke MusicBrainz saat tag kosong (artis/album/sampul). Nonaktif = nol permintaan jaringan.",
+                                    color = MutedText,
+                                    fontSize = 12.sp
+                                )
+                            }
+                            Switch(
+                                checked = onlineMetadataEnabled,
+                                onCheckedChange = onOnlineMetadataEnabledChange
+                            )
+                        }
+                    }
                 }
                 SettingsSection("LIRIK") {
                     ShyntaxActionRow(Icons.Default.Lyrics, "Lirik", "Tampilan lirik tersinkron layar penuh", onOpenLyrics)
@@ -3010,25 +3494,58 @@ private fun SettingsSection(title: String, content: @Composable ColumnScope.() -
 }
 
 @Composable
-private fun TrackArtwork(uri: Uri, modifier: Modifier = Modifier) {
+private fun TrackArtwork(uri: Uri, modifier: Modifier = Modifier, releaseMbid: String = "") {
     val context = LocalContext.current
-    val bitmap by produceState<Bitmap?>(initialValue = null, key1 = uri) {
+    val bitmap by produceState<Bitmap?>(initialValue = null, key1 = uri, key2 = releaseMbid) {
         value = withContext(Dispatchers.IO) {
-            val retriever = MediaMetadataRetriever()
-            try {
-                retriever.setDataSource(context, uri)
-                retriever.embeddedPicture?.let { bytes ->
-                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-                    val sampleSize = maxOf(1, maxOf(bounds.outWidth / 512, bounds.outHeight / 512))
-                    val options = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)?.also { artworkBitmapCache.put(uri.toString(), it) }
+            val key = uri.toString()
+            artworkBitmapCache.get(key)?.let { return@withContext it }
+            val fromRetriever = runCatching {
+                val retriever = MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(context, uri)
+                    retriever.embeddedPicture?.let { bytes ->
+                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) null else {
+                            val sampleSize = maxOf(1, maxOf(bounds.outWidth / 512, bounds.outHeight / 512))
+                            val options = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+                        }
+                    }
+                } finally {
+                    runCatching { retriever.release() }
                 }
-            } catch (_: Exception) {
-                null
-            } finally {
-                runCatching { retriever.release() }
-            }
+            }.getOrNull()
+            val resolved = fromRetriever
+                ?: runCatching {
+                    val lower = uri.lastPathSegment.orEmpty().lowercase()
+                    if (lower.endsWith(".wav") || lower.endsWith(".wave") || lower.endsWith(".riff")) {
+                        RiffMetadataReader.readArtwork(context.contentResolver, uri)?.let { bytes ->
+                            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) null else {
+                                val sampleSize = maxOf(1, maxOf(bounds.outWidth / 512, bounds.outHeight / 512))
+                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sampleSize })
+                            }
+                        }
+                    } else {
+                        null
+                    }
+                }.getOrNull()
+                ?: if (MusicBrainzMatcher.isValidMbid(releaseMbid)) {
+                    OnlineArtworkCache.readBytes(context, releaseMbid)?.let { bytes ->
+                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) null else {
+                            val sampleSize = maxOf(1, maxOf(bounds.outWidth / 512, bounds.outHeight / 512))
+                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sampleSize })
+                        }
+                    }
+                } else {
+                    null
+                }
+            resolved?.also { artworkBitmapCache.put(key, it) }
         }
     }
     Surface(modifier = modifier, color = Color(0xFF12181F), shape = RoundedCornerShape(9.dp)) {
