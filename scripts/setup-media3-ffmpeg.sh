@@ -68,6 +68,73 @@ GRADLE
   fi
 }
 
+# Media3 1.5.1 DefaultAudioSink drops the app AudioProcessorChain whenever a
+# high-resolution source (24/32-bit int or Float32) goes out as float PCM, so
+# the resampler, Rust DSP, limiter, and analyzer never saw those streams. The
+# app's ShyntaxAudioProcessorChain guards Sonic/SilenceSkipping (the reason
+# upstream excludes the chain), so append the chain after ToFloat too.
+# Idempotent via the marker, runs on cache hits and fresh clones alike, and
+# fails the build if the anchor is not found: a patch that silently does not
+# apply would ship an app whose DSP is quietly skipped for hi-res audio.
+DEFAULT_AUDIO_SINK_FLOAT_CHAIN_MARKER="// SHYNTAX: app AudioProcessorChain also runs on the float output path"
+
+patch_default_audio_sink_float_chain() {
+  local sink_file="${MEDIA3_SOURCE_DIR}/libraries/exoplayer/src/main/java/androidx/media3/exoplayer/audio/DefaultAudioSink.java"
+  if [ ! -f "${sink_file}" ]; then
+    echo "::error::DefaultAudioSink.java not found: ${sink_file}" >&2
+    exit 1
+  fi
+  if grep -Fq "${DEFAULT_AUDIO_SINK_FLOAT_CHAIN_MARKER}" "${sink_file}"; then
+    echo "DefaultAudioSink float chain patch already applied"
+    return 0
+  fi
+  if ! SINK_FILE="${sink_file}" MARKER="${DEFAULT_AUDIO_SINK_FLOAT_CHAIN_MARKER}" python3 - <<'PY'
+import os
+import sys
+
+path = os.environ["SINK_FILE"]
+marker = os.environ["MARKER"]
+anchor = (
+    "      if (shouldUseFloatOutput(inputFormat.pcmEncoding)) {\n"
+    "        pipelineProcessors.addAll(toFloatPcmAvailableAudioProcessors);\n"
+    "      } else {\n"
+    "        pipelineProcessors.addAll(toIntPcmAvailableAudioProcessors);\n"
+    "        pipelineProcessors.add(audioProcessorChain.getAudioProcessors());\n"
+    "      }\n"
+)
+replacement = (
+    "      if (shouldUseFloatOutput(inputFormat.pcmEncoding)) {\n"
+    "        pipelineProcessors.addAll(toFloatPcmAvailableAudioProcessors);\n"
+    "        " + marker + ".\n"
+    "        // Safe because the app chain wraps Sonic and SilenceSkipping in a PCM16-only guard;\n"
+    "        // its own processors accept Float32. Speed/pitch stay off on this path as upstream.\n"
+    "        pipelineProcessors.add(audioProcessorChain.getAudioProcessors());\n"
+    "      } else {\n"
+    "        pipelineProcessors.addAll(toIntPcmAvailableAudioProcessors);\n"
+    "        pipelineProcessors.add(audioProcessorChain.getAudioProcessors());\n"
+    "      }\n"
+)
+
+with open(path, "r", encoding="utf-8", newline="") as handle:
+    source = handle.read()
+count = source.count(anchor)
+if count != 1:
+    sys.stderr.write("anchor found %d times (expected exactly 1)\n" % count)
+    sys.exit(1)
+with open(path, "w", encoding="utf-8", newline="") as handle:
+    handle.write(source.replace(anchor, replacement, 1))
+PY
+  then
+    echo "::error::Could not patch DefaultAudioSink float path; the Media3 1.5.1 anchor block was not found exactly once in ${sink_file}" >&2
+    exit 1
+  fi
+  if ! grep -Fq "${DEFAULT_AUDIO_SINK_FLOAT_CHAIN_MARKER}" "${sink_file}"; then
+    echo "::error::DefaultAudioSink float chain patch marker missing after patching ${sink_file}" >&2
+    exit 1
+  fi
+  echo "Patched DefaultAudioSink: app AudioProcessorChain now runs on the float output path"
+}
+
 # The marker is only written after build_ffmpeg.sh succeeds and the cache is
 # only saved after this script succeeds, so a hit with the marker and key paths
 # in place means the whole tree is ready. Anything else rebuilds from scratch.
@@ -76,9 +143,11 @@ if [ "${CACHE_HIT}" = "true" ] && [ -f "${BUILT_MARKER}" ] \
     && [ -d "${MEDIA3_SOURCE_DIR}/libraries/decoder_ffmpeg/src/main/jni/ffmpeg" ]; then
   echo "Media3 FFmpeg cache hit; skipping clones and FFmpeg build"
   patch_decoder_ffmpeg_min_sdk
+  patch_default_audio_sink_float_chain
 else
   clone_with_retry "${MEDIA3_BRANCH}" https://github.com/androidx/media.git "${MEDIA3_SOURCE_DIR}"
   patch_decoder_ffmpeg_min_sdk
+  patch_default_audio_sink_float_chain
 
   FFMPEG_DIR="${MEDIA3_SOURCE_DIR}/libraries/decoder_ffmpeg/src/main/jni/ffmpeg"
   clone_with_retry "${FFMPEG_BRANCH}" https://github.com/FFmpeg/FFmpeg.git "${FFMPEG_DIR}"

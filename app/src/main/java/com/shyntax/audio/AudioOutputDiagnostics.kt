@@ -937,11 +937,27 @@ object AudioDiagnosticsBuilder {
             else -> "Aktif (Kotlin Limiter -1 dBFS)"
         }
 
+        // Sonic only handles PCM16; Media3 forces speed/pitch back to 1.0 for float output, so
+        // a Float32/hi-res stream must not be credited with tempo/pitch processing.
+        val activeStreamEncoding = when {
+            dspStatus.streamConfigured && dspStatus.pcmEncoding != DspRuntimeStatus.ENCODING_NONE ->
+                dspStatus.pcmEncoding
+            resampler.configured && resampler.activePcmEncoding != DspRuntimeStatus.ENCODING_NONE ->
+                resampler.activePcmEncoding
+            else -> null
+        }
+        val sonicSkipsStream = activeStreamEncoding != null &&
+            activeStreamEncoding != AndroidAudioEncodings.ENCODING_PCM_16BIT
+
         val speedPitchLabel = if (!speedOrPitchModified) {
             "1,00x • 0 semitone (tanpa proses Sonic)"
         } else {
             val pitchSign = if (safePitch > 0) "+$safePitch" else "$safePitch"
-            "${formatTwoDecimals(safeSpeed)}x • $pitchSign semitone (diproses Media3 Sonic)"
+            if (sonicSkipsStream) {
+                "${formatTwoDecimals(safeSpeed)}x • $pitchSign semitone (tidak diterapkan: Sonic Media3 tidak memproses Float32/hi-res)"
+            } else {
+                "${formatTwoDecimals(safeSpeed)}x • $pitchSign semitone (diproses Media3 Sonic)"
+            }
         }
 
         val bypassNote = if (dspStatus.effectiveMode == EffectiveDspMode.BYPASS) {
@@ -950,6 +966,7 @@ object AudioDiagnosticsBuilder {
                 resamplerActive = resamplerActive,
                 resampler = resampler,
                 speedOrPitchModified = speedOrPitchModified,
+                sonicSkipsStream = sonicSkipsStream,
                 safeSpeed = safeSpeed,
                 safePitch = safePitch
             )
@@ -981,6 +998,7 @@ object AudioDiagnosticsBuilder {
         resamplerActive: Boolean,
         resampler: ResamplerRuntimeStatus,
         speedOrPitchModified: Boolean,
+        sonicSkipsStream: Boolean,
         safeSpeed: Float,
         safePitch: Int
     ): String {
@@ -989,10 +1007,18 @@ object AudioDiagnosticsBuilder {
         return when {
             resamplerActive && speedOrPitchModified -> {
                 val pitchSign = if (safePitch > 0) "+$safePitch" else "$safePitch"
-                "Bypass parsial: EQ, DSP, dan limiter aplikasi dilewati, tetapi resampler (${resampler.activeEngine.label}, ${resampler.rateTransitionLabel}) masih aktif sampai rekonfigurasi berikutnya dan Media3 Sonic memproses tempo/pitch (${formatTwoDecimals(safeSpeed)}x, $pitchSign st). $androidPathDisclaimer"
+                if (sonicSkipsStream) {
+                    "Bypass parsial: EQ, DSP, dan limiter aplikasi dilewati, tetapi resampler (${resampler.activeEngine.label}, ${resampler.rateTransitionLabel}) masih aktif sampai rekonfigurasi berikutnya; tempo/pitch (${formatTwoDecimals(safeSpeed)}x, $pitchSign st) tidak diterapkan karena Media3 Sonic tidak memproses Float32/hi-res. $androidPathDisclaimer"
+                } else {
+                    "Bypass parsial: EQ, DSP, dan limiter aplikasi dilewati, tetapi resampler (${resampler.activeEngine.label}, ${resampler.rateTransitionLabel}) masih aktif sampai rekonfigurasi berikutnya dan Media3 Sonic memproses tempo/pitch (${formatTwoDecimals(safeSpeed)}x, $pitchSign st). $androidPathDisclaimer"
+                }
             }
             resamplerActive -> {
                 "Bypass parsial: EQ, DSP, dan limiter aplikasi dilewati, tetapi resampler (${resampler.activeEngine.label}, ${resampler.rateTransitionLabel}) masih berjalan sampai track atau rekonfigurasi audio berikutnya. $androidPathDisclaimer"
+            }
+            speedOrPitchModified && sonicSkipsStream -> {
+                val pitchSign = if (safePitch > 0) "+$safePitch" else "$safePitch"
+                "Bypass bersih di dalam aplikasi: EQ, DSP, limiter, dan resampler dilewati; tempo/pitch (${formatTwoDecimals(safeSpeed)}x, $pitchSign st) tidak diterapkan karena Media3 Sonic tidak memproses Float32/hi-res. $androidPathDisclaimer"
             }
             speedOrPitchModified -> {
                 val pitchSign = if (safePitch > 0) "+$safePitch" else "$safePitch"

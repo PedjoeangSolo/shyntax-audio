@@ -68,12 +68,17 @@ class PlaybackService : MediaSessionService() {
                 return DefaultAudioSink.Builder(context)
                     .setEnableFloatOutput(enableFloatOutput)
                     .setAudioTrackProvider(ObservingAudioTrackProvider())
-                    .setAudioProcessors(
-                        arrayOf(
-                            resampler,
-                            rustProcessor,
-                            ShyntaxLimiterProcessor(context) { coordinator.shouldRunLegacyLimiter() },
-                            ShyntaxAnalyzerProcessor()
+                    // setAudioProcessors() would wrap these in DefaultAudioProcessorChain, whose
+                    // raw Sonic/SilenceSkipping throw on Float32. The app chain guards them so the
+                    // patched DefaultAudioSink can run this chain for high-res float streams too.
+                    .setAudioProcessorChain(
+                        ShyntaxAudioProcessorChain(
+                            listOf(
+                                resampler,
+                                rustProcessor,
+                                ShyntaxLimiterProcessor(context) { coordinator.shouldRunLegacyLimiter() },
+                                ShyntaxAnalyzerProcessor()
+                            )
                         )
                     )
                     .build()

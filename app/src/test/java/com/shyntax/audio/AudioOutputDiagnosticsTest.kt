@@ -618,9 +618,16 @@ class AudioOutputDiagnosticsTest {
         assertTrue(withResampler.bypassStatusNote!!.contains("resampler", ignoreCase = true))
         assertTrue(withResampler.resamplerActive)
 
-        // 3) Bypass with speed/pitch != 1.0 (Media3 Sonic still processes).
+        // 3) Bypass with speed/pitch != 1.0 on PCM16 (Media3 Sonic still processes -> Bypass parsial).
+        val pcm16BypassDsp = activeBypassDsp.copy(
+            pcmEncoding = AndroidAudioEncodings.ENCODING_PCM_16BIT,
+            formatLabel = "48000 Hz • 2 ch • 16-bit PCM (didukung native)",
+            resampler = activeBypassDsp.resampler.copy(
+                activePcmEncoding = AndroidAudioEncodings.ENCODING_PCM_16BIT
+            )
+        )
         val withSpeedPitch = AudioDiagnosticsBuilder.buildProcessLayer(
-            dspStatus = activeBypassDsp,
+            dspStatus = pcm16BypassDsp,
             limiterEnabled = false,
             playbackSpeed = 1.25f,
             pitchSemitones = 2,
@@ -631,10 +638,139 @@ class AudioOutputDiagnosticsTest {
         assertTrue(withSpeedPitch.bypassStatusNote!!.contains("Sonic"))
         assertTrue(withSpeedPitch.speedOrPitchModified)
 
-        // All three wordings must be genuinely distinct.
+        // 4) Bypass with speed/pitch != 1.0 on Float32: Sonic skips Float32, so nothing in the
+        //    app is processing the audio -> clean bypass with an explicit note that tempo/pitch
+        //    was not applied.
+        val withFloatSpeedPitch = AudioDiagnosticsBuilder.buildProcessLayer(
+            dspStatus = activeBypassDsp,
+            limiterEnabled = false,
+            playbackSpeed = 1.25f,
+            pitchSemitones = 2,
+            analysis = AudioAnalysisSnapshot()
+        )
+        assertNotNull(withFloatSpeedPitch.bypassStatusNote)
+        assertTrue(withFloatSpeedPitch.bypassStatusNote!!.contains("Bypass bersih"))
+        assertFalse(withFloatSpeedPitch.bypassStatusNote!!.contains("Bypass parsial"))
+        assertTrue(withFloatSpeedPitch.bypassStatusNote!!.contains("tidak diterapkan"))
+        assertTrue(withFloatSpeedPitch.bypassStatusNote!!.contains("Sonic"))
+        assertTrue(withFloatSpeedPitch.speedOrPitchModified)
+
+        // All four wordings must be genuinely distinct.
         assertFalse(clean.bypassStatusNote == withResampler.bypassStatusNote)
         assertFalse(clean.bypassStatusNote == withSpeedPitch.bypassStatusNote)
         assertFalse(withResampler.bypassStatusNote == withSpeedPitch.bypassStatusNote)
+        assertFalse(clean.bypassStatusNote == withFloatSpeedPitch.bypassStatusNote)
+        assertFalse(withSpeedPitch.bypassStatusNote == withFloatSpeedPitch.bypassStatusNote)
+    }
+
+    @Test
+    fun float32StreamThroughAppChainShowsRealFormatAndNeverCreditsSonicForTempoPitch() {
+        // What the patched sink now reports for a 96 kHz ALAC decoded to Float32.
+        val floatNative = DspRuntimeStatus(
+            requestedMode = DspProcessingMode.NATIVE,
+            effectiveMode = EffectiveDspMode.NATIVE,
+            nativeLibraryStatus = NativeLoadStatus.Available,
+            streamConfigured = true,
+            sampleRate = 96_000,
+            channelCount = 2,
+            pcmEncoding = AndroidAudioEncodings.ENCODING_PCM_FLOAT,
+            formatSupported = true,
+            formatLabel = "96000 Hz • 2 ch • 32-bit Float PCM (didukung native)",
+            resampler = ResamplerRuntimeStatus(
+                configured = true,
+                activeEngine = ActiveResamplerEngine.NONE,
+                inputSampleRate = 96_000,
+                outputSampleRate = 96_000,
+                activePcmEncoding = AndroidAudioEncodings.ENCODING_PCM_FLOAT
+            )
+        )
+
+        val unmodified = AudioDiagnosticsBuilder.buildProcessLayer(
+            dspStatus = floatNative,
+            limiterEnabled = false,
+            playbackSpeed = 1.0f,
+            pitchSemitones = 0
+        )
+        assertTrue(unmodified.hasActivePcmStream)
+        assertFalse(unmodified.decoderPcmFormatLabel.contains("Belum ada aliran"))
+        assertTrue(unmodified.decoderPcmFormatLabel.contains("96 kHz"))
+        assertTrue(unmodified.decoderPcmFormatLabel.contains("Float"))
+        assertEquals("1,00x • 0 semitone (tanpa proses Sonic)", unmodified.speedPitchLabel)
+
+        val modified = AudioDiagnosticsBuilder.buildProcessLayer(
+            dspStatus = floatNative,
+            limiterEnabled = false,
+            playbackSpeed = 1.25f,
+            pitchSemitones = -2
+        )
+        assertTrue(modified.speedOrPitchModified)
+        assertFalse(modified.speedPitchLabel.contains("diproses Media3 Sonic"))
+        assertTrue(modified.speedPitchLabel.contains("tidak memproses Float32"))
+        assertTrue(modified.speedPitchLabel.startsWith("1,25x • -2 semitone"))
+
+        // Resampler-only knowledge of the encoding (Rust stage not configured yet) still counts.
+        val resamplerOnly = AudioDiagnosticsBuilder.buildProcessLayer(
+            dspStatus = floatNative.copy(streamConfigured = false, pcmEncoding = DspRuntimeStatus.ENCODING_NONE),
+            limiterEnabled = false,
+            playbackSpeed = 0.9f,
+            pitchSemitones = 0
+        )
+        assertFalse(resamplerOnly.speedPitchLabel.contains("diproses Media3 Sonic"))
+
+        // PCM16 keeps crediting Sonic exactly as before.
+        val pcm16 = floatNative.copy(
+            sampleRate = 44_100,
+            pcmEncoding = AndroidAudioEncodings.ENCODING_PCM_16BIT,
+            resampler = floatNative.resampler.copy(
+                inputSampleRate = 44_100,
+                outputSampleRate = 44_100,
+                activePcmEncoding = AndroidAudioEncodings.ENCODING_PCM_16BIT
+            )
+        )
+        val pcm16Modified = AudioDiagnosticsBuilder.buildProcessLayer(
+            dspStatus = pcm16,
+            limiterEnabled = false,
+            playbackSpeed = 1.25f,
+            pitchSemitones = -2
+        )
+        assertEquals("1,25x • -2 semitone (diproses Media3 Sonic)", pcm16Modified.speedPitchLabel)
+
+        // Bypass on Float32 with resampler off: Sonic does not touch Float32, so this is a clean
+        // bypass with a note explaining that tempo/pitch is not applied.
+        val bypassFloat = floatNative.copy(
+            requestedMode = DspProcessingMode.BYPASS,
+            effectiveMode = EffectiveDspMode.BYPASS
+        )
+        val bypassNote = AudioDiagnosticsBuilder.buildProcessLayer(
+            dspStatus = bypassFloat,
+            limiterEnabled = false,
+            playbackSpeed = 1.25f,
+            pitchSemitones = 0
+        ).bypassStatusNote!!
+        assertTrue(bypassNote.contains("Bypass bersih"))
+        assertFalse(bypassNote.contains("Bypass parsial"))
+        assertTrue(bypassNote.contains("tidak diterapkan"))
+        assertFalse(bypassNote.contains("Sonic tetap memproses"))
+
+        // Bypass on Float32 while a manual resampler is still draining stays Bypass parsial,
+        // while still refusing to credit Sonic.
+        val bypassFloatWithResampler = bypassFloat.copy(
+            resampler = bypassFloat.resampler.copy(
+                activeEngine = ActiveResamplerEngine.RUST,
+                outputSampleRate = 48_000,
+                activeQuality = RustResamplerQuality.HIGH
+            )
+        )
+        val bypassWithResamplerNote = AudioDiagnosticsBuilder.buildProcessLayer(
+            dspStatus = bypassFloatWithResampler,
+            limiterEnabled = false,
+            playbackSpeed = 1.25f,
+            pitchSemitones = 0
+        ).bypassStatusNote!!
+        assertTrue(bypassWithResamplerNote.contains("Bypass parsial"))
+        assertTrue(bypassWithResamplerNote.contains("resampler", ignoreCase = true))
+        assertTrue(bypassWithResamplerNote.contains("tidak diterapkan"))
+        assertFalse(bypassWithResamplerNote.contains("Media3 Sonic memproses"))
     }
 
     @Test
