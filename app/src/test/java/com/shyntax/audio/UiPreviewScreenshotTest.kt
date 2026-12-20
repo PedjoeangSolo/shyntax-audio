@@ -94,11 +94,11 @@ class UiPreviewScreenshotTest {
 
         // 2. Equalizer dialog (best-effort top window capture)
         composeRule.onNodeWithText("EQ").performScrollTo().performClick()
-        composeRule.waitForIdle()
+        composeRule.mainClock.advanceTimeBy(2_000)
         composeRule.onNodeWithText("Equalizer").assertIsDisplayed()
         captureTopDialogWindowOrLog("phone_411dp_equalizer.png")
         composeRule.onNodeWithText("SELESAI").performClick()
-        composeRule.waitForIdle()
+        composeRule.mainClock.advanceTimeBy(2_000)
         composeRule.onNodeWithTag(ShyntaxTestTags.NOW_PLAYING_SCREEN).assertIsDisplayed()
     }
 
@@ -115,13 +115,13 @@ class UiPreviewScreenshotTest {
 
         // 3. Sound Engine — Mesin tab
         composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_AUDIO).performClick()
-        composeRule.waitForIdle()
+        composeRule.mainClock.advanceTimeBy(2_000)
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_PANEL_ENGINE).assertIsDisplayed()
         captureActivityView(activity, "phone_411dp_sound_engine_mesin.png")
 
         // 4. Sound Engine — Diagnostik tab
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_TAB_DIAGNOSTICS).performClick()
-        composeRule.waitForIdle()
+        composeRule.mainClock.advanceTimeBy(2_000)
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_PANEL_DIAGNOSTICS).assertIsDisplayed()
         captureActivityView(activity, "phone_411dp_sound_engine_diagnostik.png")
 
@@ -145,7 +145,7 @@ class UiPreviewScreenshotTest {
 
         // 2. Sound Engine — Mesin tab on compact 360x640dp screen
         composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_AUDIO).performClick()
-        composeRule.waitForIdle()
+        composeRule.mainClock.advanceTimeBy(2_000)
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_PANEL_ENGINE).assertIsDisplayed()
         captureActivityView(activity, "compact_360dp_sound_engine_mesin.png")
 

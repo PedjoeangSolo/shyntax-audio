@@ -88,7 +88,7 @@ class SoundEngineNavigationTest {
         launchSeededNowPlaying()
 
         composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_AUDIO).performClick()
-        composeRule.waitForIdle()
+        composeRule.mainClock.advanceTimeBy(2_000)
 
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_SCREEN).assertIsDisplayed()
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_PANEL_ENGINE).assertIsDisplayed()
@@ -102,9 +102,9 @@ class SoundEngineNavigationTest {
         launchSeededNowPlaying()
 
         composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_AUDIO).performClick()
-        composeRule.waitForIdle()
+        composeRule.mainClock.advanceTimeBy(2_000)
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_TAB_DIAGNOSTICS).performClick()
-        composeRule.waitForIdle()
+        composeRule.mainClock.advanceTimeBy(2_000)
 
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_PANEL_DIAGNOSTICS).assertIsDisplayed()
         composeRule.onNodeWithTag(ShyntaxTestTags.DIAGNOSTICS_LAYER_SOURCE).performScrollTo().assertIsDisplayed()
@@ -117,7 +117,7 @@ class SoundEngineNavigationTest {
         val activity = launchSeededNowPlaying()
 
         composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_AUDIO).performClick()
-        composeRule.waitForIdle()
+        composeRule.mainClock.advanceTimeBy(2_000)
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_SCREEN).assertIsDisplayed()
 
         pressBack(activity)
@@ -137,7 +137,7 @@ class SoundEngineNavigationTest {
         }
         composeRule.onNodeWithTag(ShyntaxTestTags.LIBRARY_SCREEN).assertIsDisplayed()
         composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_AUDIO).performClick()
-        composeRule.waitForIdle()
+        composeRule.mainClock.advanceTimeBy(2_000)
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_SCREEN).assertIsDisplayed()
 
         pressBack(activity)
@@ -154,7 +154,7 @@ class SoundEngineNavigationTest {
         composeRule.onNodeWithTag(ShyntaxTestTags.NOW_PLAYING_STATUS_CARD)
             .performScrollTo()
             .performClick()
-        composeRule.waitForIdle()
+        composeRule.mainClock.advanceTimeBy(2_000)
 
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_SCREEN).assertIsDisplayed()
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_PANEL_DIAGNOSTICS).assertIsDisplayed()
@@ -171,12 +171,12 @@ class SoundEngineNavigationTest {
         val activity = launchSeededNowPlaying()
 
         composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_AUDIO).performClick()
-        composeRule.waitForIdle()
+        composeRule.mainClock.advanceTimeBy(2_000)
 
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_MODE_BYPASS)
             .performScrollTo()
             .performClick()
-        composeRule.waitForIdle()
+        composeRule.mainClock.advanceTimeBy(2_000)
 
         assertEquals(DspProcessingMode.BYPASS, AudioEffectSettingsStore.loadDspMode(activity))
         assertEquals(DspProcessingMode.BYPASS, DspRuntimeState.uiStatus.requestedMode)
