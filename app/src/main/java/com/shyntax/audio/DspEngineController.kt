@@ -282,7 +282,7 @@ object ResamplerPendingEvaluator {
 enum class EffectiveDspMode(val label: String) {
     LEGACY("Legacy (Kotlin/Android)"),
     NATIVE("Native (Rust DSP)"),
-    BYPASS("Bypass (Direct)")
+    BYPASS("Bypass (lewati EQ/DSP/limiter)")
 }
 
 /**
@@ -340,7 +340,7 @@ object DspRoutingDecision {
                 attachLegacyEq = false,
                 attachLegacyDsp = false,
                 fallbackActive = false,
-                reason = "Mode Bypass aktif (semua EQ/DSP/limiter dilewati bit-exact)"
+                reason = "Mode Bypass aktif (EQ/DSP/limiter aplikasi dilewati)"
             )
 
             DspProcessingMode.LEGACY -> DspRoutingPolicy(

@@ -1,17 +1,20 @@
 package com.shyntax.audio
 
+import android.content.Context
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
-import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.common.Tracks
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.ExtractorsFactory
-import androidx.media3.exoplayer.audio.AudioSink
-import androidx.media3.exoplayer.audio.DefaultAudioSink
-import android.content.Context
-import androidx.media3.common.util.UnstableApi
-import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 
@@ -25,6 +28,7 @@ class PlaybackService : MediaSessionService() {
 
     override fun onCreate() {
         super.onCreate()
+        AudioOutputMonitor.start(this)
         val initialSettings = AudioEffectSettingsStore.load(this)
         val initialLimiter = AudioEffectSettingsStore.loadLimiterEnabled(this)
         val initialMode = AudioEffectSettingsStore.loadDspMode(this)
@@ -63,6 +67,7 @@ class PlaybackService : MediaSessionService() {
             ): AudioSink {
                 return DefaultAudioSink.Builder(context)
                     .setEnableFloatOutput(enableFloatOutput)
+                    .setAudioTrackProvider(ObservingAudioTrackProvider())
                     .setAudioProcessors(
                         arrayOf(
                             resampler,
@@ -97,6 +102,43 @@ class PlaybackService : MediaSessionService() {
                 AudioEffectSettingsStore.writeAudioSessionId(this@PlaybackService, audioSessionId)
                 effects.updateSession(audioSessionId)
             }
+
+            override fun onAudioTrackInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                audioTrackConfig: AudioSink.AudioTrackConfig
+            ) {
+                AudioOutputMonitor.onAudioTrackLifecycleHint(expectingPlayback = true)
+            }
+
+            override fun onAudioTrackReleased(
+                eventTime: AnalyticsListener.EventTime,
+                audioTrackConfig: AudioSink.AudioTrackConfig
+            ) {
+                AudioOutputMonitor.onAudioTrackLifecycleHint(expectingPlayback = false)
+            }
+        })
+        player.addListener(object : Player.Listener {
+            override fun onTracksChanged(tracks: Tracks) {
+                AudioOutputMonitor.updateLoadedPlayerTrack(player)
+            }
+
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                AudioOutputMonitor.updateLoadedPlayerTrack(player)
+            }
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                AudioOutputMonitor.onAudioTrackLifecycleHint(expectingPlayback = isPlaying)
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                val expectingPlayback =
+                    (playbackState == Player.STATE_READY || playbackState == Player.STATE_BUFFERING) &&
+                        (player.playWhenReady || player.isPlaying)
+                AudioOutputMonitor.onAudioTrackLifecycleHint(expectingPlayback = expectingPlayback)
+                if (playbackState == Player.STATE_IDLE) {
+                    AudioOutputMonitor.clearLoadedPlayerTrack()
+                }
+            }
         })
         val initialSessionId = player.audioSessionId.takeIf { it > 0 } ?: 0
         AudioEffectSettingsStore.writeAudioSessionId(this, initialSessionId)
@@ -107,6 +149,8 @@ class PlaybackService : MediaSessionService() {
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = mediaSession
 
     override fun onDestroy() {
+        AudioOutputMonitor.detachServiceResources()
+        AudioOutputMonitor.stop()
         dspCoordinator?.let { coordinator ->
             AudioEffectsBridge.detachCoordinator(coordinator)
         }

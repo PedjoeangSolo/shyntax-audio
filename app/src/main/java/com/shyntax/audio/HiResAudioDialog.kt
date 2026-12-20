@@ -1,6 +1,6 @@
 package com.shyntax.audio
 
-import android.media.AudioDeviceInfo
+import android.os.Build
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -20,35 +20,28 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-
-data class AudioFileInfo(
-    val mimeType: String = "Belum tersedia",
-    val sampleRate: Int? = null,
-    val channels: Int? = null,
-    val bitrate: Int? = null,
-    val pcmEncoding: Int? = null,
-    val detail: String = ""
-)
-
-data class AudioOutputInfo(
-    val name: String,
-    val type: String,
-    val isUsb: Boolean
-)
 
 @Composable
 fun HiResAudioDialog(
-    fileInfo: AudioFileInfo,
-    outputs: List<AudioOutputInfo>,
-    onRefresh: () -> Unit,
+    diagnostics: AudioDiagnosticSnapshot,
     onDismiss: () -> Unit,
-    dspStatus: DspRuntimeStatus = DspRuntimeState.uiStatus,
+    onRefresh: () -> Unit = {},
     onSelectDspMode: (DspProcessingMode) -> Unit = {}
 ) {
     LaunchedEffect(Unit) {
         AudioEffectsBridge.probeNativeStatus()
+        AudioOutputMonitor.refreshOutputNow()
     }
+
+    val source = diagnostics.source
+    val process = diagnostics.process
+    val dspStatus = process.dspStatus
+    val resamplerStatus = dspStatus.resampler
+    val output = diagnostics.output
+    val route = output.route
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Advanced Audio Analyzer", color = Color(0xFF62D9FF)) },
@@ -58,9 +51,32 @@ fun HiResAudioDialog(
                     .fillMaxWidth()
                     .heightIn(max = 560.dp)
                     .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(9.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("STATUS DSP NATIVE (RUST)", color = Color(0xFF62D9FF), style = MaterialTheme.typography.labelMedium)
+                // =============================================================
+                // LAPIS 1: SUMBER (BERKAS)
+                // =============================================================
+                Text("1. SUMBER (BERKAS)", color = Color(0xFF62D9FF), style = MaterialTheme.typography.labelMedium)
+                InfoRow("Codec / MIME", source.codecOrMime)
+                source.containerLabel?.let { container ->
+                    InfoRow("Container", container)
+                }
+                InfoRow("Profil sumber", source.profileLabel)
+                InfoRow("Sample rate sumber", source.sampleRateLabel)
+                InfoRow("Channel sumber", source.channelLabel)
+                InfoRow("Kedalaman bit sumber", source.bitDepthLabel)
+                InfoRow("Bitrate sumber", source.bitrateLabel)
+                InfoRow("Asal metadata", source.metadataOrigin.label)
+                if (source.detailNote.isNotBlank()) {
+                    Text(source.detailNote, style = MaterialTheme.typography.bodySmall, color = Color.LightGray)
+                }
+
+                HorizontalDivider()
+
+                // =============================================================
+                // LAPIS 2: PROSES (DI DALAM APLIKASI)
+                // =============================================================
+                Text("2. PROSES (DI DALAM APLIKASI)", color = Color(0xFF62D9FF), style = MaterialTheme.typography.labelMedium)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     DspProcessingMode.entries.forEach { mode ->
                         FilterChip(
@@ -88,32 +104,35 @@ fun HiResAudioDialog(
                         color = Color(0xFFFFC168)
                     )
                 }
-                InfoRow("Format PCM", dspStatus.formatLabel)
+                InfoRow("PCM masuk rantai", process.decoderPcmFormatLabel)
+                InfoRow("Format DSP", dspStatus.formatLabel)
                 InfoRow("Fallback aktif", if (dspStatus.fallbackActive) "Ya (ke Legacy)" else "Tidak")
-                InfoRow(
-                    "Efek sesi Android",
-                    when {
-                        dspStatus.legacyEqAllowed && dspStatus.legacyDspAllowed -> "Diizinkan (Legacy)"
-                        dspStatus.effectiveMode == EffectiveDspMode.NATIVE -> "Nonaktif (digantikan Rust)"
-                        else -> "Nonaktif (Bypass)"
-                    }
-                )
+                InfoRow("Efek sesi Android", process.androidSessionEffectsLabel)
                 InfoRow("Efek Native aktif", dspStatus.nativeEffectsSummary)
+                InfoRow("Limiter", process.limiterEffectiveLabel)
+                InfoRow("Tempo / Pitch", process.speedPitchLabel)
+                process.bypassStatusNote?.let { bypassNote ->
+                    Text(
+                        bypassNote,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (process.resamplerActive || process.speedOrPitchModified) {
+                            Color(0xFFFFC168)
+                        } else {
+                            Color.LightGray
+                        }
+                    )
+                }
                 Text(
                     dspStatus.statusReason,
                     style = MaterialTheme.typography.bodySmall,
                     color = if (dspStatus.fallbackActive) Color(0xFFFFC168) else Color.LightGray
                 )
                 dspStatus.hiResNativeNotice?.let { notice ->
-                    Text(
-                        notice,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color.LightGray
-                    )
+                    Text(notice, style = MaterialTheme.typography.bodySmall, color = Color.LightGray)
                 }
-                HorizontalDivider()
-                val resamplerStatus = dspStatus.resampler
-                Text("STATUS RESAMPLER", color = Color(0xFF62D9FF), style = MaterialTheme.typography.labelMedium)
+
+                // Resampler subsection inside Process layer
+                Text("RESAMPLER INTERNAL", color = Color(0xFF62D9FF), style = MaterialTheme.typography.labelSmall)
                 InfoRow("Resampler aktif", resamplerStatus.activeEngine.label)
                 InfoRow("Rate masuk -> keluar", resamplerStatus.rateTransitionLabel)
                 InfoRow("Kualitas aktif", resamplerStatus.qualityLabel)
@@ -137,45 +156,72 @@ fun HiResAudioDialog(
                     style = MaterialTheme.typography.bodySmall,
                     color = if (resamplerStatus.fallbackActive) Color(0xFFFFC168) else Color.LightGray
                 )
+
+                // Analyzer subsection inside Process layer — isolated composable so per-buffer
+                // AudioAnalysisState updates only recompose this small section while the dialog is open.
+                LiveAnalyzerSection(analyzerPositionNote = process.analyzerPositionNote)
+
                 HorizontalDivider()
-                Text("INFORMASI FILE", color = Color(0xFF62D9FF), style = MaterialTheme.typography.labelMedium)
-                InfoRow("Codec / MIME", fileInfo.mimeType)
-                InfoRow("Profil sumber", when (fileInfo.mimeType.lowercase()) {
-                    "audio/flac", "audio/alac", "audio/wav", "audio/x-wav", "audio/ape", "audio/wavpack" -> "Format lossless"
-                    "audio/mpeg", "audio/aac", "audio/mp4", "audio/ogg", "audio/opus" -> "Format terkompresi"
-                    else -> "Format belum diklasifikasikan"
-                })
-                InfoRow("Sample rate sumber", fileInfo.sampleRate?.let { "${it} Hz" } ?: "Tidak dilaporkan decoder")
-                InfoRow("Channel", fileInfo.channels?.toString() ?: "Tidak tersedia")
-                InfoRow("Bitrate", fileInfo.bitrate?.let { "${it / 1000} kbps" } ?: "Tidak tersedia")
-                InfoRow("PCM bit depth", pcmLabel(fileInfo.pcmEncoding))
-                if (fileInfo.detail.isNotBlank()) Text(fileInfo.detail, style = MaterialTheme.typography.bodySmall, color = Color.LightGray)
-                HorizontalDivider()
-                Text("PERANGKAT OUTPUT", color = Color(0xFF62D9FF), style = MaterialTheme.typography.labelMedium)
-                if (outputs.isEmpty()) {
-                    Text("Belum ada perangkat output yang terdeteksi.", color = Color.LightGray)
+
+                // =============================================================
+                // LAPIS 3: OUTPUT (ANDROID & PERANGKAT)
+                // =============================================================
+                Text("3. OUTPUT (ANDROID & PERANGKAT)", color = Color(0xFF62D9FF), style = MaterialTheme.typography.labelMedium)
+                InfoRow("Rute output", route.displayLabel)
+                InfoRow("Tingkat bukti rute", route.evidenceTier.label)
+                Text(
+                    route.explanation,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (route.evidenceTier == RouteEvidenceTier.AMBIGUOUS ||
+                        route.evidenceTier == RouteEvidenceTier.UNKNOWN
+                    ) {
+                        Color(0xFFFFC168)
+                    } else {
+                        Color.LightGray
+                    }
+                )
+
+                Text("AUDIOTRACK KE ANDROID", color = Color(0xFF62D9FF), style = MaterialTheme.typography.labelSmall)
+                InfoRow("Keadaan AudioTrack", output.audioTrack.stateLabel)
+                InfoRow("Format diserahkan", output.audioTrack.formatLabel)
+                InfoRow("Ukuran buffer", output.audioTrack.bufferLabel)
+
+                output.routedDeviceCapabilities?.let { caps ->
+                    Text("KEMAMPUAN PERANGKAT RUTE", color = Color(0xFF62D9FF), style = MaterialTheme.typography.labelSmall)
+                    if (caps.usesApi31Profiles) {
+                        caps.profileLines.forEachIndexed { idx, line ->
+                            InfoRow(if (idx == 0) "Profil API 31+" else "", line)
+                        }
+                    } else {
+                        InfoRow("Sample rate perangkat", caps.sampleRatesLabel)
+                        InfoRow("Encoding perangkat", caps.encodingsLabel)
+                        InfoRow("Kanal perangkat", caps.channelsLabel)
+                    }
+                    Text(caps.caveatNote, style = MaterialTheme.typography.bodySmall, color = Color.LightGray)
+                }
+
+                Text("PERANGKAT OUTPUT TERHUBUNG", color = Color(0xFF62D9FF), style = MaterialTheme.typography.labelSmall)
+                if (output.connectedDevices.isEmpty()) {
+                    Text("Tidak ada perangkat output yang dilaporkan Android.", style = MaterialTheme.typography.bodySmall, color = Color.LightGray)
                 } else {
-                    outputs.forEach { output ->
-                        InfoRow(output.name, if (output.isUsb) "USB • ${output.type}" else output.type)
+                    val routedId = route.device?.id
+                    output.connectedDevices.forEach { dev ->
+                        val name = AudioDeviceNaming.displayName(dev, Build.MODEL)
+                        val typeLabel = AudioDeviceNaming.deviceTypeName(dev.type)
+                        val prefix = if (dev.id == routedId) "● $name" else name
+                        val detail = buildString {
+                            if (dev.isUsb) append("USB • ")
+                            append(typeLabel)
+                            append(" • ")
+                            append(AudioCapabilityFormatter.formatSampleRates(dev.sampleRates))
+                        }
+                        InfoRow(prefix, detail)
                     }
                 }
-                HorizontalDivider()
-                Text("ANALISIS PCM REAL-TIME", color = Color(0xFF62D9FF), style = MaterialTheme.typography.labelMedium)
-                InfoRow("Peak PCM", String.format("%.1f dBFS", AudioAnalysisState.peakDb))
-                InfoRow("RMS PCM", String.format("%.1f dBFS", AudioAnalysisState.rmsDb))
-                InfoRow("Sampel mendekati clipping", AudioAnalysisState.clippingSamples.toString())
-                Text("ANALISIS SUMBER", color = Color(0xFF62D9FF), style = MaterialTheme.typography.labelMedium)
+
+                Text("BATAS API ANDROID", color = Color(0xFF62D9FF), style = MaterialTheme.typography.labelSmall)
                 Text(
-                    when {
-                        fileInfo.sampleRate == null -> "Decoder tidak melaporkan sample rate sumber."
-                        fileInfo.sampleRate >= 88200 -> "Sample rate sumber termasuk kategori high sample rate. Ini tidak otomatis menjamin kualitas rekaman atau mastering."
-                        else -> "Sumber berada pada sample rate standar. Kualitas akhir tetap bergantung pada rekaman, mastering, codec, dan perangkat."
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Color.LightGray
-                )
-                Text(
-                    "Peak, RMS, dan clipping dihitung dari PCM (8/16/24/32-bit & Float32) setelah processor internal sebelum AudioTrack dan efek sesi Android. Sample rate keluaran aktual dan bit-perfect DAC tetap belum diverifikasi.",
+                    output.unknownOutputFactsNote,
                     style = MaterialTheme.typography.bodySmall,
                     color = Color.LightGray
                 )
@@ -184,43 +230,53 @@ fun HiResAudioDialog(
         confirmButton = {
             TextButton(onClick = {
                 AudioEffectsBridge.probeNativeStatus()
+                AudioOutputMonitor.refreshOutputNow()
                 onRefresh()
             }) { Text("Perbarui") }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Tutup") } },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Tutup") }
+        },
         shape = RoundedCornerShape(20.dp)
     )
 }
 
 @Composable
+private fun LiveAnalyzerSection(analyzerPositionNote: String) {
+    val liveAnalysis = AudioAnalysisSnapshot(
+        peakDb = AudioAnalysisState.peakDb,
+        rmsDb = AudioAnalysisState.rmsDb,
+        clippingSamples = AudioAnalysisState.clippingSamples
+    )
+    Text("ANALYZER PCM REAL-TIME", color = Color(0xFF62D9FF), style = MaterialTheme.typography.labelSmall)
+    InfoRow("Peak PCM", String.format("%.1f dBFS", liveAnalysis.peakDb))
+    InfoRow("RMS PCM", String.format("%.1f dBFS", liveAnalysis.rmsDb))
+    InfoRow("Sampel mendekati clipping", liveAnalysis.clippingSamples.toString())
+    Text(analyzerPositionNote, style = MaterialTheme.typography.bodySmall, color = Color.LightGray)
+}
+
+@Composable
 private fun InfoRow(label: String, value: String) {
-    Row(Modifier.fillMaxWidth().padding(vertical = 1.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-        Text(label, color = Color.LightGray, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-        Text(value, color = Color.White, style = MaterialTheme.typography.bodySmall)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = label,
+            color = Color.LightGray,
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.weight(0.42f)
+        )
+        Text(
+            text = value,
+            color = Color.White,
+            style = MaterialTheme.typography.bodySmall,
+            textAlign = TextAlign.End,
+            modifier = Modifier.weight(0.58f)
+        )
     }
 }
 
-private fun pcmLabel(encoding: Int?): String = when (encoding) {
-    2 -> "16-bit PCM"
-    4 -> "32-bit Float PCM"
-    21 -> "24-bit packed PCM"
-    22 -> "32-bit PCM"
-    null -> "Tidak dilaporkan decoder"
-    else -> "Encoding PCM $encoding"
-}
-
-fun audioDeviceTypeName(type: Int): String = when (type) {
-    AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "Speaker internal"
-    AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "Earpiece"
-    AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> "Headphone kabel"
-    AudioDeviceInfo.TYPE_WIRED_HEADSET -> "Headset kabel"
-    AudioDeviceInfo.TYPE_USB_DEVICE -> "USB Audio"
-    AudioDeviceInfo.TYPE_USB_HEADSET -> "USB Headset / DAC"
-    AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "Bluetooth A2DP"
-    AudioDeviceInfo.TYPE_BLE_HEADSET -> "Bluetooth LE"
-    AudioDeviceInfo.TYPE_BLE_SPEAKER -> "Bluetooth LE Speaker"
-    AudioDeviceInfo.TYPE_HDMI -> "HDMI"
-    AudioDeviceInfo.TYPE_LINE_ANALOG -> "Line out analog"
-    AudioDeviceInfo.TYPE_LINE_DIGITAL -> "Line out digital"
-    else -> "Output audio lain ($type)"
-}
+fun audioDeviceTypeName(type: Int): String = AudioDeviceNaming.deviceTypeName(type)

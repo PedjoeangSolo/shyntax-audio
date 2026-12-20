@@ -8,9 +8,6 @@ import androidx.activity.result.contract.ActivityResultContracts.RequestPermissi
 import android.media.MediaMetadataRetriever
 import android.media.MediaExtractor
 import android.media.MediaFormat
-import android.media.AudioManager
-import android.media.AudioDeviceCallback
-import android.media.AudioDeviceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.LruCache
@@ -21,7 +18,6 @@ import java.net.URLEncoder
 import org.json.JSONObject
 import android.net.Uri
 import android.os.Bundle
-import android.os.Handler
 import android.provider.OpenableColumns
 import android.provider.MediaStore
 import androidx.documentfile.provider.DocumentFile
@@ -184,11 +180,16 @@ class MainActivity : ComponentActivity() {
     private var showBackupDialog by mutableStateOf(false)
     private var showAudioOutputSettings by mutableStateOf(false)
     private var backupStatus by mutableStateOf("")
-    private var currentAudioInfo by mutableStateOf(AudioFileInfo())
+    private data class SourceMetadataFallbackProbe(
+        val uri: String,
+        val aiffHeader: AiffHeaderInfo?,
+        val extractorFallback: ExtractorFormatSnapshot?,
+        val errorDetail: String?
+    )
+
+    private var sourceFallbackProbe by mutableStateOf<SourceMetadataFallbackProbe?>(null)
+    private var sourceProbeJob: Job? = null
     private var currentArtwork by mutableStateOf<Bitmap?>(null)
-    private var audioOutputs by mutableStateOf<List<AudioOutputInfo>>(emptyList())
-    private var currentOutputLabel by mutableStateOf("Speaker internal")
-    private var outputDeviceCallback: AudioDeviceCallback? = null
     private var scanStatus by mutableStateOf("Menyiapkan pemindaian musik…")
     private val musicFolderPicker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
@@ -260,17 +261,8 @@ class MainActivity : ComponentActivity() {
             ResamplerSettingsStore.load(this)
         )
         loadAudioEffectSettings()
-        val outputManager = getSystemService(AUDIO_SERVICE) as AudioManager
-        outputDeviceCallback = object : AudioDeviceCallback() {
-            override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
-                refreshAudioInfo()
-            }
-            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
-                refreshAudioInfo()
-            }
-        }
-        outputManager.registerAudioDeviceCallback(outputDeviceCallback, Handler(mainLooper))
-        refreshAudioInfo()
+        AudioOutputMonitor.start(this)
+        refreshSourceMetadata()
         val visualPrefs = getSharedPreferences("shyntax_visualizer", MODE_PRIVATE)
         visualizerMode = visualPrefs.getString("mode", "Waveform") ?: "Waveform"
         visualizerFps = visualPrefs.getInt("fps", 30).coerceIn(15, 60)
@@ -350,6 +342,27 @@ class MainActivity : ComponentActivity() {
                 primary = Ice, background = Background, surface = Panel,
                 onBackground = Color.White, onSurface = Color.White
             )) {
+                val displayedUri = tracks.getOrNull(currentTrackIndex)?.uri?.toString()
+                val matchingProbe = sourceFallbackProbe?.takeIf { it.uri == displayedUri }
+                val resolvedSource = AudioSourceMetadataResolver.resolve(
+                    displayedTrackUri = displayedUri,
+                    playerTrack = AudioOutputMonitor.loadedPlayerTrack,
+                    aiffHeader = matchingProbe?.aiffHeader,
+                    extractorFallback = matchingProbe?.extractorFallback,
+                    extractorErrorDetail = matchingProbe?.errorDetail
+                )
+                // AudioAnalysisState updates on every audio buffer while playing; keep it out of
+                // the root composition so AudioHome does not recompose continuously during playback.
+                // Live peak/RMS/clipping values are read only inside HiResAudioDialog's small
+                // LiveAnalyzerSection composable while the dialog is open.
+                val diagnostics = AudioDiagnosticsBuilder.build(
+                    source = resolvedSource,
+                    dspStatus = DspRuntimeState.uiStatus,
+                    limiterEnabled = limiterEnabled,
+                    playbackSpeed = playbackSpeed,
+                    pitchSemitones = pitchSemitones,
+                    output = AudioOutputMonitor.outputLayer
+                )
                 AudioHome(
                     tracks = tracks.toList(), libraryRestoreFinished = libraryRestoreFinished,
                     recentTrackUris = recentTrackUris.toList(), title = currentTitle, playing = playing,
@@ -396,12 +409,12 @@ class MainActivity : ComponentActivity() {
                     showDsp = showDsp, onShowDsp = { showDsp = it },
                     showVisualizer = showVisualizer, onShowVisualizer = { showVisualizer = it },
                     showHiResDialog = showHiResDialog, onShowHiResDialog = { showHiResDialog = it },
-                    audioFileInfo = currentAudioInfo, audioOutputs = audioOutputs, outputLabel = currentOutputLabel, artwork = currentArtwork,
+                    diagnostics = diagnostics, artwork = currentArtwork,
                     showBackupDialog = showBackupDialog, onShowBackupDialog = { showBackupDialog = it }, backupStatus = backupStatus,
                     showAudioOutputSettings = showAudioOutputSettings, onShowAudioOutputSettings = { showAudioOutputSettings = it },
                     onExportBackup = { backupExportPicker.launch("SHYNTAX-AUDIO-backup.zip") },
                     onImportBackup = { backupImportPicker.launch(arrayOf("application/zip", "application/octet-stream")) },
-                    onRefreshAudioInfo = { refreshAudioInfo() },
+                    onRefreshSourceMetadata = { refreshSourceMetadata() },
                     visualizerMode = visualizerMode, visualizerWave = visualizerWave, visualizerFft = visualizerFft,
                     visualizerFps = visualizerFps, visualizerQuality = visualizerQuality, visualizerStatus = visualizerStatus,
                     onStartVisualizer = { requestVisualizerPermission() },
@@ -622,84 +635,66 @@ class MainActivity : ComponentActivity() {
         musicFolderPicker.launch(current?.let { Uri.parse(it) })
     }
 
-    private fun refreshAudioInfo(uri: Uri? = tracks.getOrNull(currentTrackIndex)?.uri) {
-        val audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
-        currentOutputLabel = pickActiveOutputLabel(audioManager)
-        audioOutputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { device ->
-            val type = audioDeviceTypeName(device.type)
-            AudioOutputInfo(
-                name = device.productName?.toString()?.takeIf { it.isNotBlank() } ?: type,
-                type = type,
-                isUsb = device.type == android.media.AudioDeviceInfo.TYPE_USB_DEVICE ||
-                    device.type == android.media.AudioDeviceInfo.TYPE_USB_HEADSET
-            )
-        }
+    private fun refreshSourceMetadata(uri: Uri? = tracks.getOrNull(currentTrackIndex)?.uri) {
+        sourceProbeJob?.cancel()
         if (uri == null) {
-            currentAudioInfo = AudioFileInfo(detail = "Pilih dan putar file audio untuk membaca metadata.")
+            sourceFallbackProbe = null
             return
         }
-        lifecycleScope.launch {
-            val info = withContext(Dispatchers.IO) {
+        val uriText = uri.toString()
+        sourceProbeJob = lifecycleScope.launch {
+            val probe = withContext(Dispatchers.IO) {
+                val aiffHeader = runCatching {
+                    contentResolver.openInputStream(uri)?.use { stream ->
+                        AiffHeaderParser.parse(stream)
+                    }
+                }.getOrNull()
+                if (aiffHeader != null) {
+                    return@withContext SourceMetadataFallbackProbe(
+                        uri = uriText,
+                        aiffHeader = aiffHeader,
+                        extractorFallback = null,
+                        errorDetail = null
+                    )
+                }
                 val extractor = MediaExtractor()
                 try {
                     extractor.setDataSource(this@MainActivity, uri, null)
-                    var found: AudioFileInfo? = null
+                    var found: ExtractorFormatSnapshot? = null
                     for (index in 0 until extractor.trackCount) {
                         val format = extractor.getTrackFormat(index)
                         val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
                         if (!mime.startsWith("audio/")) continue
-                        found = AudioFileInfo(
+                        found = ExtractorFormatSnapshot(
                             mimeType = mime,
-                            sampleRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) format.getInteger(MediaFormat.KEY_SAMPLE_RATE) else null,
-                            channels = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else null,
-                            bitrate = if (format.containsKey(MediaFormat.KEY_BIT_RATE)) format.getInteger(MediaFormat.KEY_BIT_RATE) else null,
-                            pcmEncoding = if (format.containsKey(MediaFormat.KEY_PCM_ENCODING)) format.getInteger(MediaFormat.KEY_PCM_ENCODING) else null,
-                            detail = "Metadata dari extractor Android; bukan pembacaan sinyal aktual pada DAC."
+                            sampleRateHz = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) format.getInteger(MediaFormat.KEY_SAMPLE_RATE) else null,
+                            channelCount = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else null,
+                            bitrateBps = if (format.containsKey(MediaFormat.KEY_BIT_RATE)) format.getInteger(MediaFormat.KEY_BIT_RATE) else null,
+                            androidPcmEncoding = if (format.containsKey(MediaFormat.KEY_PCM_ENCODING)) format.getInteger(MediaFormat.KEY_PCM_ENCODING) else null
                         )
                         break
                     }
-                    found ?: AudioFileInfo(detail = "Track audio tidak dikenali oleh extractor Android.")
+                    SourceMetadataFallbackProbe(
+                        uri = uriText,
+                        aiffHeader = null,
+                        extractorFallback = found,
+                        errorDetail = if (found == null) "track audio tidak dikenali MediaExtractor Android" else null
+                    )
                 } catch (error: Exception) {
-                    AudioFileInfo(detail = "Metadata tidak dapat dibaca: ${error.message ?: "format atau provider tidak didukung"}.")
+                    SourceMetadataFallbackProbe(
+                        uri = uriText,
+                        aiffHeader = null,
+                        extractorFallback = null,
+                        errorDetail = error.message ?: "format atau provider tidak didukung"
+                    )
                 } finally {
                     runCatching { extractor.release() }
                 }
             }
-            if (tracks.getOrNull(currentTrackIndex)?.uri == uri) currentAudioInfo = info
+            if (tracks.getOrNull(currentTrackIndex)?.uri == uri) {
+                sourceFallbackProbe = probe
+            }
         }
-    }
-
-    /** Best-effort label of the device media audio is routed to, following the usual
-     *  routing priority: Bluetooth, wired/USB/HDMI outputs, then the built-in speaker.
-     *  A Bluetooth device is shown by its own product name (TWS, speaker, etc.). */
-    private fun pickActiveOutputLabel(audioManager: AudioManager): String {
-        val devices = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-        fun firstOf(vararg types: Int) = devices.firstOrNull { it.type in types }
-        val bluetooth = firstOf(
-            android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
-            android.media.AudioDeviceInfo.TYPE_BLE_HEADSET,
-            android.media.AudioDeviceInfo.TYPE_BLE_SPEAKER,
-            android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO
-        )
-        if (bluetooth != null) {
-            val name = bluetooth.productName?.toString()?.trim().orEmpty()
-            val model = android.os.Build.MODEL?.trim().orEmpty()
-            return if (name.isNotBlank() && !name.equals(model, ignoreCase = true)) "Bluetooth • $name"
-            else "Perangkat Bluetooth"
-        }
-        val routed = firstOf(
-            android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET,
-            android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
-            android.media.AudioDeviceInfo.TYPE_USB_HEADSET,
-            android.media.AudioDeviceInfo.TYPE_USB_DEVICE,
-            android.media.AudioDeviceInfo.TYPE_HDMI,
-            android.media.AudioDeviceInfo.TYPE_HDMI_ARC,
-            android.media.AudioDeviceInfo.TYPE_LINE_ANALOG,
-            android.media.AudioDeviceInfo.TYPE_LINE_DIGITAL,
-            android.media.AudioDeviceInfo.TYPE_DOCK,
-            android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-        ) ?: return "Speaker internal"
-        return audioDeviceTypeName(routed.type)
     }
 
     private fun loadLyricsForCurrentTrack() {
@@ -865,7 +860,7 @@ class MainActivity : ComponentActivity() {
                 AudioAnalysisState.reset()
                 loadLyricsForCurrentTrack()
                 tracks.getOrNull(currentTrackIndex)?.let { track ->
-                    refreshAudioInfo(track.uri)
+                    refreshSourceMetadata(track.uri)
                     loadArtwork(track.uri, track.album, track.artist)
                 }
             }
@@ -986,7 +981,7 @@ class MainActivity : ComponentActivity() {
             }.coerceAtLeast(0)
             loadLyricsForCurrentTrack()
             loadArtwork(it.uri, it.album, it.artist)
-            refreshAudioInfo(it.uri)
+            refreshSourceMetadata(it.uri)
         }
         player.prepare()
         if (forcePlay || shouldResume) player.play() else player.pause()
@@ -1343,7 +1338,7 @@ class MainActivity : ComponentActivity() {
                 .build()
         }
         c.setMediaItems(items, startIndex, 0L)
-        refreshAudioInfo(startTrack.uri)
+        refreshSourceMetadata(startTrack.uri)
         c.prepare()
         c.play()
         }
@@ -1356,9 +1351,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         controller?.let { persistLastPlayback(it) }
-        outputDeviceCallback?.let {
-            (getSystemService(AUDIO_SERVICE) as AudioManager).unregisterAudioDeviceCallback(it)
-        }
+        sourceProbeJob?.cancel()
+        AudioOutputMonitor.stop()
         // EQ/DSP engines are owned by PlaybackService so they stay alive during background playback.
         audioSessionPrefListener?.let { listener ->
             getSharedPreferences(AudioEffectSettingsStore.AUDIO_PREFS, MODE_PRIVATE)
@@ -1437,7 +1431,7 @@ private fun AudioHome(
     showDsp: Boolean, onShowDsp: (Boolean) -> Unit,
     showVisualizer: Boolean, onShowVisualizer: (Boolean) -> Unit,
     showHiResDialog: Boolean, onShowHiResDialog: (Boolean) -> Unit,
-    audioFileInfo: AudioFileInfo, audioOutputs: List<AudioOutputInfo>, outputLabel: String, artwork: Bitmap?, onRefreshAudioInfo: () -> Unit,
+    diagnostics: AudioDiagnosticSnapshot, artwork: Bitmap?, onRefreshSourceMetadata: () -> Unit,
     showBackupDialog: Boolean, onShowBackupDialog: (Boolean) -> Unit, backupStatus: String,
     showAudioOutputSettings: Boolean, onShowAudioOutputSettings: (Boolean) -> Unit,
     onExportBackup: () -> Unit, onImportBackup: () -> Unit,
@@ -1642,11 +1636,8 @@ private fun AudioHome(
     if (showHiResDialog) {
         val hiResContext = LocalContext.current
         HiResAudioDialog(
-            fileInfo = audioFileInfo,
-            outputs = audioOutputs,
-            onRefresh = onRefreshAudioInfo,
+            diagnostics = diagnostics,
             onDismiss = { onShowHiResDialog(false) },
-            dspStatus = DspRuntimeState.uiStatus,
             onSelectDspMode = { mode ->
                 AudioEffectSettingsStore.saveDspMode(hiResContext, mode)
                 AudioEffectsBridge.dispatchDspMode(mode)
@@ -1688,7 +1679,7 @@ private fun AudioHome(
             onOpenDsp = { showSettings = false; onShowDsp(true) },
             onOpenVisualizer = { showSettings = false; onShowVisualizer(true) },
             onOpenAudioOutput = { showSettings = false; onShowAudioOutputSettings(true) },
-            onOpenHiRes = { showSettings = false; onShowHiResDialog(true); onRefreshAudioInfo() },
+            onOpenHiRes = { showSettings = false; onShowHiResDialog(true); onRefreshSourceMetadata() },
             onOpenLyrics = { showSettings = false; onShowLyricsControls(true) },
             onScan = { showSettings = false; onScan() },
             onChooseMusicFolder = { showSettings = false; onChooseMusicFolder() },
@@ -1819,7 +1810,7 @@ private fun AudioHome(
             IconButton(onClick = { onShowVisualizer(true) }) {
                 Icon(Icons.Default.GraphicEq, "Visualizer", tint = Ice)
             }
-            IconButton(onClick = { onShowHiResDialog(true); onRefreshAudioInfo() }) {
+            IconButton(onClick = { onShowHiResDialog(true); onRefreshSourceMetadata() }) {
                 Icon(Icons.Default.Headphones, "Hi-Res dan output audio", tint = Ice)
             }
             IconButton(onClick = { onShowDsp(true) }) {
@@ -2201,7 +2192,7 @@ private fun AudioHome(
                             DropdownMenuItem(text = { Text("Pengaturan Output Audio") }, onClick = { menuExpanded = false; onShowAudioOutputSettings(true) })
                             DropdownMenuItem(text = { Text("Visualizer") }, onClick = { menuExpanded = false; onShowVisualizer(true) })
                             DropdownMenuItem(text = { Text("Equalizer") }, onClick = { menuExpanded = false; onShowEqualizer(true) })
-                            DropdownMenuItem(text = { Text("Analyzer Hi-Res") }, onClick = { menuExpanded = false; onShowHiResDialog(true); onRefreshAudioInfo() })
+                            DropdownMenuItem(text = { Text("Analyzer Hi-Res") }, onClick = { menuExpanded = false; onShowHiResDialog(true); onRefreshSourceMetadata() })
                             DropdownMenuItem(text = { Text("Pengaturan") }, onClick = { menuExpanded = false; showSettings = true })
                         }
                     }
@@ -2317,10 +2308,9 @@ private fun AudioHome(
                         Column(Modifier.weight(1f)) {
                             Text("SUMBER", color = MutedText, fontSize = 8.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                Text(audioFileInfo.sampleRate?.let { "${it / 1000.0} kHz" } ?: "—", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                                // Hi-Res: above 48 kHz, or a 24/32-bit PCM encoding.
-                                val hiRes = (audioFileInfo.sampleRate ?: 0) > 48000 || (audioFileInfo.pcmEncoding ?: -1) in listOf(4, 21, 22)
-                                if (hiRes) {
+                                Text(diagnostics.source.compactSampleRateLabel, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                // Source-only Hi-Res badge: source sample rate > 48 kHz or known source bit depth >= 24.
+                                if (diagnostics.source.isSourceHiRes) {
                                     Text("HI-RES", color = Ice, fontSize = 7.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp,
                                         modifier = Modifier.background(PanelRaised, RoundedCornerShape(4.dp)).padding(horizontal = 4.dp, vertical = 2.dp))
                                 }
@@ -2329,9 +2319,9 @@ private fun AudioHome(
                         Box(Modifier.width(1.dp).height(26.dp).background(PanelRaised))
                         Column(Modifier.weight(1f).padding(start = 10.dp)) {
                             Text("OUTPUT", color = MutedText, fontSize = 8.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
-                            Text(outputLabel, color = Ice, fontSize = 10.sp, maxLines = 1)
+                            Text(diagnostics.output.route.playerBarLabel, color = Ice, fontSize = 10.sp, maxLines = 1)
                         }
-                        IconButton(onClick = { onShowHiResDialog(true); onRefreshAudioInfo() }, modifier = Modifier.size(34.dp)) {
+                        IconButton(onClick = { onShowHiResDialog(true); onRefreshSourceMetadata() }, modifier = Modifier.size(34.dp)) {
                             Icon(Icons.Default.Info, "Detail audio", tint = Ice, modifier = Modifier.size(18.dp))
                         }
                     }
