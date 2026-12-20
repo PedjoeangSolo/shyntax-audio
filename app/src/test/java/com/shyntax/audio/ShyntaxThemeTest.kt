@@ -252,7 +252,7 @@ class ShyntaxThemeTest {
     }
 
     @Test
-    @Config(sdk = [34], qualifiers = "w411dp-h915dp-xxhdpi-night")
+    @Config(sdk = [34], qualifiers = "w411dp-h915dp-night-xxhdpi")
     fun autoOnADarkPhoneComesUpDark() {
         val activity = launchWithStoredTheme(ShyntaxThemeMode.AUTO)
         composeRule.onNodeWithTag(ShyntaxTestTags.NOW_PLAYING_SCREEN).assertIsDisplayed()
@@ -261,7 +261,7 @@ class ShyntaxThemeTest {
     }
 
     @Test
-    @Config(sdk = [34], qualifiers = "w411dp-h915dp-xxhdpi-notnight")
+    @Config(sdk = [34], qualifiers = "w411dp-h915dp-notnight-xxhdpi")
     fun autoOnALightPhoneComesUpLight() {
         val activity = launchWithStoredTheme(ShyntaxThemeMode.AUTO)
         composeRule.onNodeWithTag(ShyntaxTestTags.NOW_PLAYING_SCREEN).assertIsDisplayed()
