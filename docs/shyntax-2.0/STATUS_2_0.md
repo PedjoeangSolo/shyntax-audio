@@ -13,7 +13,7 @@
 | **Tahap 0** | Audit kode aktual, processor chain, lifecycle efek, SharedPreferences, CI/Media3/FFmpeg/signing, isu prioritas | **Selesai** | Didokumentasikan di `docs/shyntax-2.0/AUDIT_TAHAP_0.md`. |
 | **Tahap 1 (Bagian 1)** | Pemisahan analyzer/meter PCM (`AUD-01`, `AUD-02`) + unit test | **Selesai & terverifikasi CI (#217)** | Commit `8c78486` (26 tes PASSED). |
 | **Tahap 1 (Bagian 2)** | Kepemilikan EQ/DSP di `PlaybackService` (`AUD-03`, bagian `AUD-08`/`AUD-11`) + Limiter `PCM_FLOAT` & toggle live (`AUD-04`) | **Selesai & terverifikasi CI (#218)** | Commit `52cf0e8` (44 tes Kotlin PASSED). |
-| **Tahap 2** | Prototipe crate `rust-dsp` + JNI bridge + build `.so` (`arm64-v8a`) di CI + safe fallback | **Diimplementasikan (menunggu verifikasi CI & perangkat)** | `cargo test` host lulus (13/13); build `aarch64-linux-android`, unit test Kotlin, isi APK, dan load `.so` di HP asli belum terverifikasi. |
+| **Tahap 2** | Prototipe crate `rust-dsp` + JNI bridge + build `.so` (`arm64-v8a`) di CI + safe fallback | **Selesai & terverifikasi CI (#219)** | Commit `68ec1b0`: 13 tes Rust + 51 tes Kotlin PASSED, `.so` arm64 337.920 byte ada di APK debug & release. Load `.so` di HP asli belum terverifikasi. |
 
 ---
 
@@ -120,10 +120,13 @@ File `.so` hasil build di `app/src/main/jniLibs/arm64-v8a/` sengaja di-ignore ol
 - `~/.cargo/bin/cargo build --release --locked` host x86_64: berhasil membangun `libshyntax_rust_dsp.so` dan kelima simbol `Java_com_shyntax_audio_RustDspBridge_native*` terverifikasi via `nm -D`.
 - Validasi sintaks `bash -n` pada `scripts/build-rust-dsp.sh` & `scripts/verify-native-in-apk.sh`, self-test `verify-native-in-apk.sh`, validasi PyYAML pada `.github/workflows/android.yml` & `.github/workflows/release.yml`, serta cek `git check-ignore`.
 
-### Belum terverifikasi (membutuhkan CI & perangkat Android nyata)
-- Cross-compile `aarch64-linux-android` terhadap NDK `26.1.10909125` di runner CI dan verifikasi ELF 16KB page alignment (`0x4000`).
-- Kompilasi Kotlin (`RustDspBridge.kt`, `RustDspBridgeTest.kt`) dan eksekusi `:app:testDebugUnitTest` (44 tes lama + 7 tes baru).
-- Pengemasan `lib/arm64-v8a/libshyntax_rust_dsp.so` di dalam `app-debug.apk` dan `app-release.apk` tanpa menghilangkan ABI FFmpeg lama.
+### Terverifikasi CI run #219 (2026-12-20, commit `68ec1b0`)
+- Run https://github.com/PedjoeangSolo/shyntax-audio/actions/runs/50613135374 hijau sekali jalan: job 5m33s, `BUILD SUCCESSFUL in 4m 4s`.
+- `cargo test`: **13 passed, 0 failed**. Unit test Kotlin: **51 PASSED** (44 lama + 7 baru), 0 gagal.
+- Cross-compile `aarch64-linux-android` terhadap NDK `26.1.10909125` lulus, termasuk simbol JNI dan 16KB page alignment yang dicek skrip build.
+- `lib/arm64-v8a/libshyntax_rust_dsp.so` (337.920 byte) ada di APK debug (21.179.878 byte) dan release (14.398.084 byte); 4 ABI lama tetap utuh.
+
+### Belum terverifikasi (membutuhkan perangkat Android nyata)
 - **Load `.so` dan panggilan JNI di perangkat Android `arm64-v8a` asli** serta verifikasi safe fallback di perangkat non-`arm64-v8a`.
 
 ---
@@ -134,7 +137,7 @@ File `.so` hasil build di `app/src/main/jniLibs/arm64-v8a/` sengaja di-ignore ol
 |---|---|---|
 | **Target ABI awal hanya `arm64-v8a`** (tanpa `ndk.abiFilters`) | Perangkat 32-bit (`armeabi-v7a`) atau `x86`/`x86_64` tidak akan memiliki `libshyntax_rust_dsp.so` di APK. | Sengaja tidak menambah `ndk.abiFilters` agar ABI FFmpeg lama tidak hilang dan perangkat non-`arm64-v8a` tetap bisa install lalu berjalan aman lewat safe fallback Kotlin (`NativeLoadStatus.Unavailable`). |
 | **Load `.so` di HP Android asli belum terbukti** | Risiko mismatch runtime ART/linker/JNI baru terbukti saat dijalankan di perangkat nyata. | Verifikasi simbol JNI & 16KB page alignment dipasang di CI; uji runtime pada perangkat `arm64-v8a` tetap wajib sebelum Tahap 4. |
-| **Kotlin belum dikompilasi lokal** | Tidak ada JDK/Android SDK di mesin pengembangan ini. | Diaudit manual baris per baris terhadap Kotlin `2.0.21` / JDK 17 / minSdk 26; menunggu verifikasi CI. |
+| **Kotlin tidak dikompilasi lokal** | Tidak ada JDK/Android SDK di mesin pengembangan ini. | Terkompilasi dan lulus tes di CI #219; lokal tetap tidak bisa build. |
 | **Sisa drift `.github/workflows/release.yml` (`AUD-06`)** | `release.yml` kini berbagi skrip build & verifikasi Rust yang sama dengan `android.yml`, tetapi drift lain (`minSdkVersion 26` patch pada `decoder_ffmpeg`, absennya `:app:testDebugUnitTest`, fallback tag `v1.3.2`, `target_commitish: main`) sengaja **belum** disentuh pada sesi Tahap 2. | Tetap dicatat sebagai utang `AUD-06` terpisah; risikonya tidak bertambah karena build Rust memakai skrip bersama, namun `release.yml` tetap belum setara penuh dengan `android.yml` hingga drift tersebut dibereskan. |
 | **Sisa Tahap 1 (`AUD-05`, `AUD-07`, `AUD-11` visualizer)** | Resampler stateless, deteksi rute audio heuristik, dan auto re-attach `AudioVisualizerEngine` tetap terbuka. | Tidak berubah di Tahap 2; dijadwalkan di tahap masing-masing. |
 
@@ -142,9 +145,6 @@ File `.so` hasil build di `app/src/main/jniLibs/arm64-v8a/` sengaja di-ignore ol
 
 ## 6. Langkah Berikutnya
 
-1. Pengawas meninjau diff Tahap 2, menjalankan CI (`android.yml`), dan memastikan:
-   - `scripts/build-rust-dsp.sh` lulus (host test + build `arm64-v8a` + 5 simbol JNI + 16KB LOAD alignment).
-   - `:app:testDebugUnitTest` hijau (seluruh tes lama + `RustDspBridgeTest`).
-   - `scripts/verify-native-in-apk.sh` mengonfirmasi `lib/arm64-v8a/libshyntax_rust_dsp.so` ada di APK debug & release dan ABI lama tidak hilang.
+1. ~~CI Tahap 2~~ selesai di run #219 (lihat §4).
 2. Uji instalasi dan load `libshyntax_rust_dsp.so` pada perangkat Android `arm64-v8a` nyata (mis. instrumented test atau harness kecil di sesi berikutnya).
 3. Setelah Tahap 2 terverifikasi penuh, lanjut ke Tahap 3 (DSP Rust inti: biquad/EQ, smoothing, limiter).
