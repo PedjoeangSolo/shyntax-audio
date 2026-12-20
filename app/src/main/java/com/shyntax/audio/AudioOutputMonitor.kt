@@ -509,7 +509,9 @@ object AudioOutputMonitor {
  * failures here can never disrupt Media3 playback.
  *
  * Localized in this single adapter class so any Media3 version signature adjustment stays
- * strictly local to one place.
+ * strictly local to one place. CI #227 proved Media3 1.5.1 still uses the three-argument
+ * `getAudioTrack` (the `Context?` parameter and `getAudioTrackChannelConfig` arrived in a
+ * later Media3), so this adapter matches 1.5.1 exactly.
  */
 @UnstableApi
 internal class ObservingAudioTrackProvider(
@@ -520,15 +522,10 @@ internal class ObservingAudioTrackProvider(
     override fun getAudioTrack(
         audioTrackConfig: AudioSink.AudioTrackConfig,
         audioAttributes: Media3AudioAttributes,
-        audioSessionId: Int,
-        context: Context?
+        audioSessionId: Int
     ): AudioTrack {
-        val track = delegate.getAudioTrack(audioTrackConfig, audioAttributes, audioSessionId, context)
+        val track = delegate.getAudioTrack(audioTrackConfig, audioAttributes, audioSessionId)
         runCatching { onAudioTrackCreated(track) }
         return track
-    }
-
-    override fun getAudioTrackChannelConfig(channelCount: Int): Int {
-        return delegate.getAudioTrackChannelConfig(channelCount)
     }
 }
