@@ -1,0 +1,173 @@
+//! Pure-std sidecar lyrics loader and LRC timestamp parser (zero external crates).
+
+use std::fs;
+use std::path::Path;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LyricLine {
+    pub time_secs: Option<f64>,
+    pub text: String,
+}
+
+/// Look for a matching .lrc or .txt file next to the audio file.
+pub fn load_sidecar(audio_path: &Path) -> Option<(String, Vec<LyricLine>)> {
+    for ext in ["lrc", "LRC", "txt", "TXT"] {
+        let candidate = audio_path.with_extension(ext);
+        if candidate.is_file() {
+            let content = fs::read_to_string(&candidate).ok()?;
+            let lines = parse_lyrics(&content);
+            if !lines.is_empty() {
+                let name = candidate
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("lyrics")
+                    .to_string();
+                return Some((name, lines));
+            }
+        }
+    }
+    None
+}
+
+/// Parse LRC (time-synced) or plain TXT lyrics.
+/// shortcut: ignores [offset:ms] LRC metadata tag.
+pub fn parse_lyrics(content: &str) -> Vec<LyricLine> {
+    let mut synced = Vec::new();
+    let mut plain = Vec::new();
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut rest = line;
+        let mut timestamps = Vec::new();
+        while rest.starts_with('[') {
+            let Some(end) = rest.find(']') else {
+                break;
+            };
+            let tag = &rest[1..end];
+            if let Some(secs) = parse_timestamp(tag) {
+                timestamps.push(secs);
+                rest = rest[end + 1..].trim_start();
+            } else if is_metadata_tag(tag) {
+                rest = "";
+                break;
+            } else {
+                break;
+            }
+        }
+
+        if !timestamps.is_empty() {
+            let text = rest.trim().to_string();
+            for t in timestamps {
+                synced.push(LyricLine {
+                    time_secs: Some(t),
+                    text: text.clone(),
+                });
+            }
+        } else if !rest.is_empty() {
+            plain.push(LyricLine {
+                time_secs: None,
+                text: rest.to_string(),
+            });
+        }
+    }
+
+    if !synced.is_empty() {
+        synced.sort_by(|a, b| a.time_secs.partial_cmp(&b.time_secs).unwrap_or(std::cmp::Ordering::Equal));
+        synced
+    } else {
+        plain
+    }
+}
+
+/// Return index of the last synced line with timestamp <= position_secs.
+pub fn active_line_index(lines: &[LyricLine], position_secs: f64) -> Option<usize> {
+    let mut active = None;
+    for (i, line) in lines.iter().enumerate() {
+        if let Some(t) = line.time_secs {
+            if t <= position_secs {
+                active = Some(i);
+            } else {
+                break;
+            }
+        }
+    }
+    active
+}
+
+fn parse_timestamp(tag: &str) -> Option<f64> {
+    let (min_s, sec_s) = tag.split_once(':')?;
+    let mins: f64 = min_s.trim().parse().ok()?;
+    let secs: f64 = sec_s.trim().parse().ok()?;
+    if mins < 0.0 || secs < 0.0 || secs >= 60.0 || !mins.is_finite() || !secs.is_finite() {
+        return None;
+    }
+    Some(mins * 60.0 + secs)
+}
+
+fn is_metadata_tag(tag: &str) -> bool {
+    matches!(
+        tag.split_once(':').map(|(k, _)| k.trim().to_ascii_lowercase()).as_deref(),
+        Some("ar" | "ti" | "al" | "au" | "length" | "by" | "offset" | "re" | "ve")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_lrc_timestamps_and_skips_metadata() {
+        let lrc = "\
+            [ti:Demo Song]\n\
+            [ar:Shyntax]\n\
+            [00:10.50]First line\n\
+            [00:20.00][01:00.25]Chorus\n\
+            [00:05]Intro\n\
+            ";
+        let lines = parse_lyrics(lrc);
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0].text, "Intro");
+        assert!((lines[0].time_secs.unwrap() - 5.0).abs() < 1e-6);
+        assert_eq!(lines[1].text, "First line");
+        assert!((lines[1].time_secs.unwrap() - 10.5).abs() < 1e-6);
+        assert_eq!(lines[2].text, "Chorus");
+        assert!((lines[2].time_secs.unwrap() - 20.0).abs() < 1e-6);
+        assert_eq!(lines[3].text, "Chorus");
+        assert!((lines[3].time_secs.unwrap() - 60.25).abs() < 1e-6);
+
+        assert_eq!(active_line_index(&lines, 2.0), None);
+        assert_eq!(active_line_index(&lines, 5.0), Some(0));
+        assert_eq!(active_line_index(&lines, 15.0), Some(1));
+        assert_eq!(active_line_index(&lines, 90.0), Some(3));
+    }
+
+    #[test]
+    fn parses_plain_text_lyrics() {
+        let txt = "Line one\n\nLine two\n";
+        let lines = parse_lyrics(txt);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].time_secs, None);
+        assert_eq!(lines[0].text, "Line one");
+        assert_eq!(lines[1].text, "Line two");
+        assert_eq!(active_line_index(&lines, 10.0), None);
+    }
+
+    #[test]
+    fn loads_sidecar_lrc_beside_audio() {
+        let tmp = std::env::temp_dir().join(format!("shyntax_lrc_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let audio = tmp.join("track.flac");
+        fs::write(&audio, b"").unwrap();
+        fs::write(tmp.join("track.lrc"), b"[00:01.00]Hello world\n").unwrap();
+
+        let (name, lines) = load_sidecar(&audio).unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+        assert_eq!(name, "track.lrc");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "Hello world");
+    }
+}

@@ -2,12 +2,14 @@
 
 mod audio;
 mod dsp;
+mod lyrics;
 mod settings;
 
 use audio::{compute_spectrum_bars, is_supported_audio, scan_folder, Player, Track, VIS_SAMPLES};
 use dsp::{
     expand_10_to_31, DspParams, BAND_COUNT, EQ_LABELS, PRESETS, TEN_BAND_INDICES, TEN_BAND_LABELS,
 };
+use lyrics::LyricLine;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Layout, Pos2, Rect, RichText, ScrollArea, Sense, Slider,
     Stroke, Vec2,
@@ -80,6 +82,9 @@ struct ShyntaxApp {
     vis_mode: VisualizerMode,
     vis_bars: [f32; VIS_BARS],
     pre_mute_volume: f32,
+    lyrics_source: Option<String>,
+    lyrics_lines: Vec<LyricLine>,
+    show_lyrics: bool,
 }
 
 impl ShyntaxApp {
@@ -123,6 +128,9 @@ impl ShyntaxApp {
             vis_mode: VisualizerMode::Spectrum,
             vis_bars: [0.0; VIS_BARS],
             pre_mute_volume,
+            lyrics_source: None,
+            lyrics_lines: Vec::new(),
+            show_lyrics: false,
         }
     }
 
@@ -165,6 +173,16 @@ impl ShyntaxApp {
                 self.player.set_speed(self.speed);
                 self.player.set_pitch_semitones(self.pitch_semitones);
                 self.player.set_dsp(self.dsp.clone());
+                match lyrics::load_sidecar(&track.path) {
+                    Some((name, lines)) => {
+                        self.lyrics_source = Some(name);
+                        self.lyrics_lines = lines;
+                    }
+                    None => {
+                        self.lyrics_source = None;
+                        self.lyrics_lines.clear();
+                    }
+                }
                 self.status = format!("Playing {}", track.title);
             }
             Err(err) => {
@@ -582,6 +600,80 @@ impl eframe::App for ShyntaxApp {
                                 ui.add_space(6.0);
                                 let samples = self.player.visualizer_samples();
                                 draw_visualizer(ui, self.vis_mode, &samples, &mut self.vis_bars);
+                            }
+                        });
+
+                    ui.add_space(12.0);
+
+                    // Lyrics Card
+                    egui::Frame::new()
+                        .fill(CARD_BG)
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(12.0)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("LYRICS")
+                                        .color(ICE_BLUE)
+                                        .strong()
+                                        .size(12.0),
+                                );
+                                if let Some(src) = &self.lyrics_source {
+                                    ui.label(RichText::new(src).color(MUTED).size(11.0));
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let label = if self.show_lyrics { "Hide" } else { "Show" };
+                                    if ui.small_button(label).clicked() {
+                                        self.show_lyrics = !self.show_lyrics;
+                                    }
+                                });
+                            });
+                            if self.show_lyrics {
+                                ui.add_space(6.0);
+                                if self.lyrics_lines.is_empty() {
+                                    ui.label(
+                                        RichText::new(
+                                            "Place a matching .lrc or .txt file next to the song.",
+                                        )
+                                        .color(MUTED)
+                                        .size(12.0),
+                                    );
+                                } else {
+                                    let active = lyrics::active_line_index(
+                                        &self.lyrics_lines,
+                                        info.position_secs,
+                                    );
+                                    let mut seek_to = None;
+                                    ScrollArea::vertical()
+                                        .id_salt("lyrics_scroll")
+                                        .max_height(160.0)
+                                        .show(ui, |ui| {
+                                            for (i, line) in self.lyrics_lines.iter().enumerate() {
+                                                let is_active = active == Some(i);
+                                                let text = if line.text.is_empty() {
+                                                    "♪"
+                                                } else {
+                                                    line.text.as_str()
+                                                };
+                                                let rich = if is_active {
+                                                    RichText::new(text).color(ICE_BLUE).strong()
+                                                } else {
+                                                    RichText::new(text).color(MUTED)
+                                                };
+                                                if let Some(t) = line.time_secs {
+                                                    if ui.selectable_label(is_active, rich).clicked()
+                                                    {
+                                                        seek_to = Some(t);
+                                                    }
+                                                } else {
+                                                    ui.label(rich);
+                                                }
+                                            }
+                                        });
+                                    if let Some(t) = seek_to {
+                                        self.player.seek_secs(t);
+                                    }
+                                }
                             }
                         });
 
