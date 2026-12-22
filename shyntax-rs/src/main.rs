@@ -4,6 +4,7 @@ mod audio;
 mod dsp;
 mod lyrics;
 mod settings;
+mod stretch;
 #[cfg(windows)]
 mod wasapi_exclusive;
 
@@ -605,7 +606,7 @@ impl eframe::App for ShyntaxApp {
                                         self.player.set_speed(self.speed);
                                     }
                                     ui.separator();
-                                    ui.label(RichText::new("Pitch (varispeed)").color(MUTED));
+                                    ui.label(RichText::new("Pitch").color(MUTED));
                                     if ui
                                         .add(
                                             Slider::new(&mut self.pitch_semitones, -12.0..=12.0)
