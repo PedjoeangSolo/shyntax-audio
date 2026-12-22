@@ -41,7 +41,7 @@ jobs:
           STATUS=$?
           cat "$RUNNER_TEMP/cargo_test.log"
           if [ $STATUS -ne 0 ] && [ -n "$PR_NUMBER" ]; then
-            ERR=$(tail -n 45 "$RUNNER_TEMP/cargo_test.log")
+            ERR=$(grep -n -A 12 "error\[" "$RUNNER_TEMP/cargo_test.log" | head -n 45)
             gh pr comment "$PR_NUMBER" --body "### cargo test failed
           \`\`\`
           $ERR

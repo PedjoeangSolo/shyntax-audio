@@ -62,7 +62,7 @@ fn apply_theme(ctx: &egui::Context) {
     visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x18, 0x24, 0x33);
     visuals.widgets.active.bg_fill = ICE_BLUE;
     visuals.selection.bg_fill = Color32::from_rgb(0x18, 0x4A, 0x62);
-    visuals.selection.stroke = Stroke::new(1.0, ICE_BLUE);
+    visuals.selection.stroke = Stroke::new(1.0_f32, ICE_BLUE);
     ctx.set_visuals(visuals);
 }
 
@@ -974,7 +974,7 @@ fn draw_eq_curve(ui: &mut egui::Ui, bands: &[f32; BAND_COUNT], view_31: bool) {
         let y = rect.top() + rect.height() * (i as f32 / 4.0);
         painter.line_segment(
             [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
-            Stroke::new(1.0, Color32::from_white_alpha(20)),
+            Stroke::new(1.0_f32, Color32::from_white_alpha(20)),
         );
     }
 
@@ -1002,7 +1002,7 @@ fn draw_eq_curve(ui: &mut egui::Ui, bands: &[f32; BAND_COUNT], view_31: bool) {
             Pos2::new(x, y)
         })
         .collect();
-    painter.add(egui::Shape::line(pts, Stroke::new(2.2, ICE_BLUE)));
+    painter.add(egui::Shape::line(pts, Stroke::new(2.2_f32, ICE_BLUE)));
 }
 
 fn draw_visualizer(
@@ -1030,7 +1030,7 @@ fn draw_visualizer(
                     Pos2::new(inner.left(), inner.center().y),
                     Pos2::new(inner.right(), inner.center().y),
                 ],
-                Stroke::new(1.0, Color32::from_white_alpha(20)),
+                Stroke::new(1.0_f32, Color32::from_white_alpha(20)),
             );
             let pts: Vec<Pos2> = samples
                 .iter()
@@ -1041,7 +1041,7 @@ fn draw_visualizer(
                     Pos2::new(x, y)
                 })
                 .collect();
-            painter.add(egui::Shape::line(pts, Stroke::new(1.8, ICE_BLUE)));
+            painter.add(egui::Shape::line(pts, Stroke::new(1.8_f32, ICE_BLUE)));
         }
         VisualizerMode::Spectrum => {
             let mut target = [0.0_f32; VIS_BARS];
