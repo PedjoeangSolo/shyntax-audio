@@ -734,6 +734,36 @@ impl eframe::App for ShyntaxApp {
                                     .changed();
                             });
 
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Treble").color(MUTED));
+                                dsp_dirty |= ui
+                                    .add(
+                                        Slider::new(&mut self.dsp.treble_pct, 0.0..=100.0)
+                                            .suffix("%")
+                                            .fixed_decimals(0),
+                                    )
+                                    .changed();
+                                ui.separator();
+                                ui.label(RichText::new("Width").color(MUTED));
+                                dsp_dirty |= ui
+                                    .add(
+                                        Slider::new(&mut self.dsp.stereo_width_pct, 0.0..=200.0)
+                                            .suffix("%")
+                                            .fixed_decimals(0),
+                                    )
+                                    .changed();
+                                ui.separator();
+                                ui.label(RichText::new("Loudness").color(MUTED));
+                                dsp_dirty |= ui
+                                    .add(
+                                        Slider::new(&mut self.dsp.loudness_pct, 0.0..=100.0)
+                                            .suffix("%")
+                                            .fixed_decimals(0),
+                                    )
+                                    .changed();
+                            });
+
                             ui.add_space(6.0);
                             let mut save_now = false;
                             ui.horizontal_wrapped(|ui| {
