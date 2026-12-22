@@ -13,6 +13,10 @@ on:
       - "shyntax-rs/**"
       - ".github/workflows/windows-rust.yml"
 
+permissions:
+  contents: read
+  pull-requests: write
+
 jobs:
   build-windows:
     runs-on: windows-latest
@@ -27,15 +31,23 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Run unit tests
-        shell: pwsh
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          cargo test --message-format=short 2>&1 | Tee-Object -Variable out
-          if ($LASTEXITCODE -ne 0) {
-            $out | Where-Object { $_ -match 'error(\[E\d+\])?:' } | Select-Object -First 15 | ForEach-Object {
-              Write-Output "::error::$_"
-            }
-            exit $LASTEXITCODE
-          }
+          set +e
+          cargo test --message-format=short > "$RUNNER_TEMP/cargo_test.log" 2>&1
+          STATUS=$?
+          cat "$RUNNER_TEMP/cargo_test.log"
+          if [ $STATUS -ne 0 ] && [ -n "$PR_NUMBER" ]; then
+            ERR=$(tail -n 45 "$RUNNER_TEMP/cargo_test.log")
+            gh pr comment "$PR_NUMBER" --body "### cargo test failed
+          \`\`\`
+          $ERR
+          \`\`\`"
+          fi
+          exit $STATUS
 
       - name: Build release executable
         run: cargo build --release
