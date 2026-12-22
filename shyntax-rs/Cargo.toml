@@ -1,0 +1,21 @@
+[package]
+name = "shyntax-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust desktop audio player for SHYNTAX AUDIO"
+
+[dependencies]
+cpal = "0.15"
+eframe = "0.31"
+symphonia = { version = "0.5", default-features = false, features = [
+    "aac",
+    "aiff",
+    "alac",
+    "flac",
+    "isomp4",
+    "mp3",
+    "ogg",
+    "pcm",
+    "vorbis",
+    "wav",
+] }

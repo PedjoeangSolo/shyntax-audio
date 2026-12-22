@@ -1,0 +1,40 @@
+name: Build SHYNTAX AUDIO Windows (.exe)
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "shyntax-rs/**"
+      - ".github/workflows/windows-rust.yml"
+  push:
+    branches: ["main"]
+    paths:
+      - "shyntax-rs/**"
+      - ".github/workflows/windows-rust.yml"
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: shyntax-rs
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run unit tests
+        run: cargo test
+
+      - name: Build release executable
+        run: cargo build --release
+
+      - name: Upload Windows executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: shyntax-audio-windows-x64
+          path: shyntax-rs/target/release/shyntax-rs.exe
+          if-no-files-found: error
