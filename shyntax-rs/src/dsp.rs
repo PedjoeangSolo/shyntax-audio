@@ -49,6 +49,9 @@ pub struct DspParams {
     pub limiter_enabled: bool,
     pub preamp_db: f32,
     pub bass_boost_pct: f32,
+    pub treble_pct: f32,
+    pub stereo_width_pct: f32,
+    pub loudness_pct: f32,
     pub bands_db: [f32; BAND_COUNT],
 }
 
@@ -59,6 +62,9 @@ impl Default for DspParams {
             limiter_enabled: false,
             preamp_db: 0.0,
             bass_boost_pct: 0.0,
+            treble_pct: 0.0,
+            stereo_width_pct: 100.0,
+            loudness_pct: 0.0,
             bands_db: [0.0; BAND_COUNT],
         }
     }
@@ -148,6 +154,36 @@ impl Biquad {
         self.a2 = a2 / a0;
     }
 
+    fn set_high_shelf(&mut self, freq: f32, sample_rate: f32, gain_db: f32) {
+        if gain_db.abs() < 0.01 || freq >= sample_rate * 0.49 {
+            self.b0 = 1.0;
+            self.b1 = 0.0;
+            self.b2 = 0.0;
+            self.a1 = 0.0;
+            self.a2 = 0.0;
+            return;
+        }
+        let a = 10.0_f32.powf(gain_db / 40.0);
+        let w0 = 2.0 * PI * freq / sample_rate;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / 2.0 * 2.0_f32.sqrt();
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+
+        let b0 = a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha);
+        let b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0);
+        let b2 = a * ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha);
+        let a0 = (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
+        let a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cos_w0);
+        let a2 = (a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha;
+
+        self.b0 = b0 / a0;
+        self.b1 = b1 / a0;
+        self.b2 = b2 / a0;
+        self.a1 = a1 / a0;
+        self.a2 = a2 / a0;
+    }
+
     #[inline]
     fn process(&mut self, x: f32, ch: usize) -> f32 {
         let y = self.b0 * x + self.z1[ch];
@@ -166,7 +202,10 @@ pub struct DspEngine {
     sample_rate: f32,
     bands: [Biquad; BAND_COUNT],
     bass_shelf: Biquad,
+    treble_shelf: Biquad,
     preamp_lin: f32,
+    stereo_width: f32,
+    loudness_lin: f32,
     eq_enabled: bool,
     limiter_enabled: bool,
     limiter_gain: f32,
@@ -181,7 +220,10 @@ impl DspEngine {
             sample_rate: sr,
             bands: [Biquad::default(); BAND_COUNT],
             bass_shelf: Biquad::default(),
+            treble_shelf: Biquad::default(),
             preamp_lin: 1.0,
+            stereo_width: 1.0,
+            loudness_lin: 1.0,
             eq_enabled: true,
             limiter_enabled: false,
             limiter_gain: 1.0,
@@ -222,6 +264,12 @@ impl DspEngine {
         }
         let bass_db = (params.bass_boost_pct.clamp(0.0, 100.0) / 100.0) * 12.0;
         self.bass_shelf.set_low_shelf(80.0, self.sample_rate, bass_db);
+        let treble_db = (params.treble_pct.clamp(0.0, 100.0) / 100.0) * 10.0;
+        self.treble_shelf
+            .set_high_shelf(4000.0, self.sample_rate, treble_db);
+        self.stereo_width = (params.stereo_width_pct.clamp(0.0, 200.0)) / 100.0;
+        let loudness_db = (params.loudness_pct.clamp(0.0, 100.0) / 100.0) * 6.0;
+        self.loudness_lin = 10.0_f32.powf(loudness_db / 20.0);
         self.last_params = params.clone();
     }
 
@@ -230,6 +278,7 @@ impl DspEngine {
             b.reset();
         }
         self.bass_shelf.reset();
+        self.treble_shelf.reset();
         self.limiter_gain = 1.0;
     }
 
@@ -247,6 +296,20 @@ impl DspEngine {
             }
             l = self.bass_shelf.process(l, 0);
             r = self.bass_shelf.process(r, 1);
+            l = self.treble_shelf.process(l, 0);
+            r = self.treble_shelf.process(r, 1);
+        }
+
+        if (self.stereo_width - 1.0).abs() > 1e-4 {
+            let mid = (l + r) * 0.5;
+            let side = (l - r) * 0.5 * self.stereo_width;
+            l = mid + side;
+            r = mid - side;
+        }
+
+        if (self.loudness_lin - 1.0).abs() > 1e-4 {
+            l *= self.loudness_lin;
+            r *= self.loudness_lin;
         }
 
         if self.limiter_enabled {
@@ -340,5 +403,50 @@ mod tests {
         assert!(l.abs() <= 0.892);
         assert!(r.abs() <= 0.892);
         assert!(l.is_finite() && r.is_finite());
+    }
+
+    #[test]
+    fn treble_boost_increases_high_frequency_energy() {
+        let sr = 48_000;
+        let input = sine_wave(10_000.0, sr, 4800, 0.2);
+        let mut dsp = DspEngine::new(sr);
+        let mut params = DspParams::default();
+        params.treble_pct = 100.0;
+        dsp.update(&params);
+
+        let out: Vec<f32> = input.iter().map(|&s| dsp.process_frame(s, s).0).collect();
+        assert!(rms(&out[1000..]) > rms(&input[1000..]) * 2.0);
+    }
+
+    #[test]
+    fn stereo_width_collapses_to_mono_and_widens() {
+        let mut mono = DspEngine::new(48_000);
+        let mut p = DspParams {
+            eq_enabled: false,
+            stereo_width_pct: 0.0,
+            ..Default::default()
+        };
+        mono.update(&p);
+        let (ml, mr) = mono.process_frame(0.6, 0.2);
+        assert!((ml - 0.4).abs() < 1e-5 && (mr - 0.4).abs() < 1e-5);
+
+        let mut wide = DspEngine::new(48_000);
+        p.stereo_width_pct = 200.0;
+        wide.update(&p);
+        let (wl, wr) = wide.process_frame(0.6, 0.2);
+        assert!((wl - 0.8).abs() < 1e-5 && (wr - 0.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn loudness_applies_makeup_gain() {
+        let mut dsp = DspEngine::new(48_000);
+        dsp.update(&DspParams {
+            eq_enabled: false,
+            loudness_pct: 100.0,
+            ..Default::default()
+        });
+        let (l, _) = dsp.process_frame(0.2, 0.2);
+        // +6 dB is ~1.995x
+        assert!((l - 0.2 * 10.0_f32.powf(6.0 / 20.0)).abs() < 1e-4);
     }
 }

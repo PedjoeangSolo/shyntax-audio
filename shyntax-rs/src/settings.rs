@@ -142,6 +142,18 @@ pub fn serialize(s: &AppSettings) -> String {
         "bass_boost_pct={:.2}\n",
         s.dsp.bass_boost_pct.clamp(0.0, 100.0)
     ));
+    out.push_str(&format!(
+        "treble_pct={:.2}\n",
+        s.dsp.treble_pct.clamp(0.0, 100.0)
+    ));
+    out.push_str(&format!(
+        "stereo_width_pct={:.2}\n",
+        s.dsp.stereo_width_pct.clamp(0.0, 200.0)
+    ));
+    out.push_str(&format!(
+        "loudness_pct={:.2}\n",
+        s.dsp.loudness_pct.clamp(0.0, 100.0)
+    ));
     out.push_str(&format!("bands_db={}\n", format_bands(&s.dsp.bands_db)));
     for (name, bands) in &s.custom_presets {
         let clean = sanitize_preset_name(name);
@@ -231,6 +243,27 @@ pub fn parse(text: &str) -> AppSettings {
                 if let Ok(v) = val.parse::<f32>() {
                     if v.is_finite() {
                         s.dsp.bass_boost_pct = v.clamp(0.0, 100.0);
+                    }
+                }
+            }
+            "treble_pct" => {
+                if let Ok(v) = val.parse::<f32>() {
+                    if v.is_finite() {
+                        s.dsp.treble_pct = v.clamp(0.0, 100.0);
+                    }
+                }
+            }
+            "stereo_width_pct" => {
+                if let Ok(v) = val.parse::<f32>() {
+                    if v.is_finite() {
+                        s.dsp.stereo_width_pct = v.clamp(0.0, 200.0);
+                    }
+                }
+            }
+            "loudness_pct" => {
+                if let Ok(v) = val.parse::<f32>() {
+                    if v.is_finite() {
+                        s.dsp.loudness_pct = v.clamp(0.0, 100.0);
                     }
                 }
             }
