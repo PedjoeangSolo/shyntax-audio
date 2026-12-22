@@ -4,7 +4,7 @@ mod audio;
 mod dsp;
 mod settings;
 
-use audio::{scan_folder, Player, Track};
+use audio::{compute_spectrum_bars, scan_folder, Player, Track, VIS_SAMPLES};
 use dsp::{
     expand_10_to_31, DspParams, BAND_COUNT, EQ_LABELS, PRESETS, TEN_BAND_INDICES, TEN_BAND_LABELS,
 };
@@ -15,6 +15,15 @@ use eframe::egui::{
 use settings::{sanitize_preset_name, AppSettings};
 use std::path::PathBuf;
 use std::time::Duration;
+
+const VIS_BARS: usize = 32;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VisualizerMode {
+    Off,
+    Waveform,
+    Spectrum,
+}
 
 const BG_DARK: Color32 = Color32::from_rgb(0x06, 0x09, 0x0E);
 const PANEL_BG: Color32 = Color32::from_rgb(0x0C, 0x11, 0x18);
@@ -68,6 +77,8 @@ struct ShyntaxApp {
     selected_preset: String,
     custom_presets: Vec<(String, [f32; BAND_COUNT])>,
     custom_preset_name: String,
+    vis_mode: VisualizerMode,
+    vis_bars: [f32; VIS_BARS],
 }
 
 impl ShyntaxApp {
@@ -107,6 +118,8 @@ impl ShyntaxApp {
             selected_preset: loaded.selected_preset,
             custom_presets: loaded.custom_presets,
             custom_preset_name: String::new(),
+            vis_mode: VisualizerMode::Spectrum,
+            vis_bars: [0.0; VIS_BARS],
         }
     }
 
@@ -191,7 +204,12 @@ impl eframe::App for ShyntaxApp {
             self.play_next();
         }
         if self.player.is_playing() {
-            ctx.request_repaint_after(Duration::from_millis(100));
+            let ms = if self.vis_mode == VisualizerMode::Off {
+                100
+            } else {
+                33
+            };
+            ctx.request_repaint_after(Duration::from_millis(ms));
         }
 
         // Top bar: brand + folder scan
@@ -402,6 +420,41 @@ impl eframe::App for ShyntaxApp {
                                     self.player.set_pitch_semitones(0.0);
                                 }
                             });
+                        });
+
+                    ui.add_space(12.0);
+
+                    // Visualizer Card
+                    egui::Frame::new()
+                        .fill(CARD_BG)
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(12.0)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("VISUALIZER")
+                                        .color(ICE_BLUE)
+                                        .strong()
+                                        .size(12.0),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    for (mode, label) in [
+                                        (VisualizerMode::Off, "Off"),
+                                        (VisualizerMode::Waveform, "Waveform"),
+                                        (VisualizerMode::Spectrum, "Spectrum"),
+                                    ] {
+                                        if ui.selectable_label(self.vis_mode == mode, label).clicked()
+                                        {
+                                            self.vis_mode = mode;
+                                        }
+                                    }
+                                });
+                            });
+                            if self.vis_mode != VisualizerMode::Off {
+                                ui.add_space(6.0);
+                                let samples = self.player.visualizer_samples();
+                                draw_visualizer(ui, self.vis_mode, &samples, &mut self.vis_bars);
+                            }
                         });
 
                     ui.add_space(12.0);
@@ -642,6 +695,74 @@ fn draw_eq_curve(ui: &mut egui::Ui, bands: &[f32; BAND_COUNT], view_31: bool) {
         })
         .collect();
     painter.add(egui::Shape::line(pts, Stroke::new(2.2, ICE_BLUE)));
+}
+
+fn draw_visualizer(
+    ui: &mut egui::Ui,
+    mode: VisualizerMode,
+    samples: &[f32; VIS_SAMPLES],
+    smoothed_bars: &mut [f32; VIS_BARS],
+) {
+    let desired = Vec2::new(ui.available_width().max(200.0), 82.0);
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::same(8), PANEL_BG);
+
+    let pad = 6.0;
+    let inner = Rect::from_min_max(
+        Pos2::new(rect.left() + pad, rect.top() + pad),
+        Pos2::new(rect.right() - pad, rect.bottom() - pad),
+    );
+
+    match mode {
+        VisualizerMode::Off => {}
+        VisualizerMode::Waveform => {
+            painter.line_segment(
+                [
+                    Pos2::new(inner.left(), inner.center().y),
+                    Pos2::new(inner.right(), inner.center().y),
+                ],
+                Stroke::new(1.0, Color32::from_white_alpha(20)),
+            );
+            let pts: Vec<Pos2> = samples
+                .iter()
+                .enumerate()
+                .map(|(i, &s)| {
+                    let x = inner.left() + inner.width() * (i as f32 / (VIS_SAMPLES - 1) as f32);
+                    let y = inner.center().y - s.clamp(-1.0, 1.0) * (inner.height() * 0.48);
+                    Pos2::new(x, y)
+                })
+                .collect();
+            painter.add(egui::Shape::line(pts, Stroke::new(1.8, ICE_BLUE)));
+        }
+        VisualizerMode::Spectrum => {
+            let mut target = [0.0_f32; VIS_BARS];
+            compute_spectrum_bars(samples, &mut target);
+            let gap = 3.0;
+            let bar_w = ((inner.width() - gap * (VIS_BARS - 1) as f32) / VIS_BARS as f32).max(2.0);
+            for i in 0..VIS_BARS {
+                // Fast attack, smooth decay for readable bar movement.
+                let v = if target[i] > smoothed_bars[i] {
+                    target[i]
+                } else {
+                    smoothed_bars[i] * 0.82 + target[i] * 0.18
+                };
+                smoothed_bars[i] = v;
+                let h = (v * inner.height()).max(2.0);
+                let x = inner.left() + i as f32 * (bar_w + gap);
+                let bar = Rect::from_min_max(
+                    Pos2::new(x, inner.bottom() - h),
+                    Pos2::new(x + bar_w, inner.bottom()),
+                );
+                let alpha = (110.0 + v * 145.0).clamp(0.0, 255.0) as u8;
+                painter.rect_filled(
+                    bar,
+                    CornerRadius::same(2),
+                    Color32::from_rgba_unmultiplied(0x62, 0xD9, 0xFF, alpha),
+                );
+            }
+        }
+    }
 }
 
 fn fmt_time(secs: f64) -> String {

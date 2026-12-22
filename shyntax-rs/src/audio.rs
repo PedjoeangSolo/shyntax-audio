@@ -33,6 +33,8 @@ pub struct PlaybackInfo {
     pub finished: bool,
 }
 
+pub const VIS_SAMPLES: usize = 256;
+
 struct AudioState {
     /// Interleaved stereo f32 PCM.
     /// shortcut: decodes whole track into memory, stream via ring buffer when playing huge lossless files.
@@ -48,6 +50,8 @@ struct AudioState {
     pitch_semitones: f32,
     finished: bool,
     dsp_params: DspParams,
+    vis_ring: [f32; VIS_SAMPLES],
+    vis_write: usize,
 }
 
 impl Default for AudioState {
@@ -63,6 +67,8 @@ impl Default for AudioState {
             pitch_semitones: 0.0,
             finished: false,
             dsp_params: DspParams::default(),
+            vis_ring: [0.0; VIS_SAMPLES],
+            vis_write: 0,
         }
     }
 }
@@ -215,6 +221,44 @@ impl Player {
             finished: st.finished,
         }
     }
+
+    pub fn visualizer_samples(&self) -> [f32; VIS_SAMPLES] {
+        let st = self.state.lock().unwrap();
+        let mut out = [0.0; VIS_SAMPLES];
+        let start = st.vis_write;
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = st.vis_ring[(start + i) % VIS_SAMPLES];
+        }
+        out
+    }
+}
+
+/// Compute normalized spectrum bar heights (0.0..=1.0) using a Hann-windowed DFT.
+pub fn compute_spectrum_bars(samples: &[f32; VIS_SAMPLES], out: &mut [f32]) {
+    let bars = out.len();
+    if bars == 0 {
+        return;
+    }
+    let n = VIS_SAMPLES as f32;
+    let max_bin = (VIS_SAMPLES / 2) as f32;
+    for (b, slot) in out.iter_mut().enumerate() {
+        let t = b as f32 / bars as f32;
+        // Exponential spacing gives bass/midrange more visual resolution than linear bins.
+        let bin = (1.0 + t * t * (max_bin - 2.0)).clamp(1.0, max_bin - 1.0);
+        let w = 2.0 * std::f32::consts::PI * bin / n;
+        let (mut re, mut im) = (0.0_f32, 0.0_f32);
+        for (i, &s) in samples.iter().enumerate() {
+            let i_f = i as f32;
+            let hann = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i_f / (n - 1.0)).cos());
+            let x = s * hann;
+            let angle = w * i_f;
+            re += x * angle.cos();
+            im -= x * angle.sin();
+        }
+        let mag = (re * re + im * im).sqrt() / (n * 0.25);
+        // Gentle dB-like compression for readable peaks.
+        *slot = (mag.max(1e-5).log10() * 0.5 + 1.0).clamp(0.0, 1.0);
+    }
 }
 
 pub fn varispeed_step(src_rate: u32, out_rate: u32, speed: f32, pitch_semitones: f32) -> f64 {
@@ -242,6 +286,7 @@ fn fill_buffer(
 
     if !st.playing || st.samples.is_empty() {
         dsp.reset();
+        st.vis_ring.fill(0.0);
         return;
     }
 
@@ -252,6 +297,7 @@ fn fill_buffer(
     let volume = st.volume;
     let total_frames = st.samples.len() / 2;
     let mut pos = st.frame_pos;
+    let mut vis_write = st.vis_write;
     let mut ended = false;
 
     for frame in output.chunks_mut(out_channels) {
@@ -271,9 +317,12 @@ fn fill_buffer(
         let l = (l0 + (l1 - l0) * frac) * volume;
         let r = (r0 + (r1 - r0) * frac) * volume;
         let (dl, dr) = dsp.process_frame(l, r);
+        let mono = (dl + dr) * 0.5;
+        st.vis_ring[vis_write] = mono;
+        vis_write = (vis_write + 1) % VIS_SAMPLES;
 
         if out_channels == 1 {
-            frame[0] = (dl + dr) * 0.5;
+            frame[0] = mono;
         } else {
             frame[0] = dl;
             frame[1] = dr;
@@ -285,9 +334,11 @@ fn fill_buffer(
     }
 
     st.frame_pos = pos;
+    st.vis_write = vis_write;
     if ended {
         st.playing = false;
         st.finished = true;
+        st.vis_ring.fill(0.0);
     }
 }
 
@@ -440,5 +491,23 @@ mod tests {
         assert_eq!(found[0].ext, "FLAC");
         assert_eq!(found[1].title, "track");
         assert_eq!(found[1].ext, "MP3");
+    }
+
+    #[test]
+    fn spectrum_bars_detects_signal_and_stays_bounded() {
+        let silence = [0.0_f32; VIS_SAMPLES];
+        let mut quiet_bars = [0.0_f32; 32];
+        compute_spectrum_bars(&silence, &mut quiet_bars);
+        assert!(quiet_bars.iter().all(|&v| v == 0.0));
+
+        let mut tone = [0.0_f32; VIS_SAMPLES];
+        for (i, slot) in tone.iter_mut().enumerate() {
+            *slot = (2.0 * std::f32::consts::PI * 16.0 * i as f32 / VIS_SAMPLES as f32).sin() * 0.8;
+        }
+        let mut bars = [0.0_f32; 32];
+        compute_spectrum_bars(&tone, &mut bars);
+        let peak = bars.iter().copied().fold(0.0_f32, f32::max);
+        assert!(peak > 0.5, "expected visible peak, got {peak}");
+        assert!(bars.iter().all(|&v| v.is_finite() && (0.0..=1.0).contains(&v)));
     }
 }
