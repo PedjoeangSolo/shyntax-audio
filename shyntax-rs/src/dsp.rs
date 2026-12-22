@@ -1,0 +1,344 @@
+//! Pure-Rust DSP chain: preamp -> 31-band RBJ peaking EQ -> low-shelf bass boost -> linked peak limiter.
+
+use std::f32::consts::PI;
+
+pub const BAND_COUNT: usize = 31;
+pub const TEN_BAND_INDICES: [usize; 10] = [2, 5, 8, 11, 14, 17, 20, 23, 26, 29];
+pub const TEN_BAND_LABELS: [&str; 10] = ["31", "63", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
+
+/// 31 ISO 1/3-octave center frequencies matching EqualizerDialog.kt.
+pub const EQ_FREQS: [f32; BAND_COUNT] = [
+    20.0, 25.0, 31.5, 40.0, 50.0, 63.0, 80.0, 100.0, 125.0, 160.0, 200.0, 250.0, 315.0, 400.0,
+    500.0, 630.0, 800.0, 1000.0, 1250.0, 1600.0, 2000.0, 2500.0, 3150.0, 4000.0, 5000.0, 6300.0,
+    8000.0, 10000.0, 12500.0, 16000.0, 20000.0,
+];
+
+pub const EQ_LABELS: [&str; BAND_COUNT] = [
+    "20", "25", "31", "40", "50", "63", "80", "100", "125", "160", "200", "250", "315", "400",
+    "500", "630", "800", "1k", "1.25k", "1.6k", "2k", "2.5k", "3.15k", "4k", "5k", "6.3k", "8k",
+    "10k", "12.5k", "16k", "20k",
+];
+
+pub const PRESETS: &[(&str, [f32; 10])] = &[
+    ("Flat", [0.0; 10]),
+    ("Bass", [6.0, 5.0, 3.5, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("Treble", [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.5, 4.0, 5.5, 6.0]),
+    ("Vocal", [-2.0, -1.5, -0.5, 1.0, 3.0, 4.0, 3.0, 1.0, -0.5, -1.5]),
+    ("Rock", [4.5, 3.5, 2.0, -0.5, -1.5, -0.5, 2.0, 3.5, 4.5, 4.5]),
+    ("Jazz", [3.0, 2.5, 1.5, 1.0, -1.0, -1.0, 0.0, 1.5, 2.5, 3.0]),
+    ("Pop", [-1.0, 1.5, 3.0, 3.5, 1.5, -0.5, -1.0, 1.0, 2.5, 3.0]),
+    ("Classical", [3.5, 2.5, 1.5, 0.0, -1.0, -1.0, 0.0, 1.5, 2.5, 3.5]),
+];
+
+/// Interpolate a 10-band preset curve smoothly across all 31 bands.
+pub fn expand_10_to_31(curve: &[f32; 10]) -> [f32; BAND_COUNT] {
+    let mut out = [0.0; BAND_COUNT];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let pos = (i as f32 / (BAND_COUNT - 1) as f32) * 9.0;
+        let lo = pos.floor() as usize;
+        let hi = (lo + 1).min(9);
+        let t = pos - lo as f32;
+        *slot = curve[lo] * (1.0 - t) + curve[hi] * t;
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DspParams {
+    pub eq_enabled: bool,
+    pub limiter_enabled: bool,
+    pub preamp_db: f32,
+    pub bass_boost_pct: f32,
+    pub bands_db: [f32; BAND_COUNT],
+}
+
+impl Default for DspParams {
+    fn default() -> Self {
+        Self {
+            eq_enabled: true,
+            limiter_enabled: false,
+            preamp_db: 0.0,
+            bass_boost_pct: 0.0,
+            bands_db: [0.0; BAND_COUNT],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Biquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: [f32; 2],
+    z2: [f32; 2],
+}
+
+impl Default for Biquad {
+    fn default() -> Self {
+        Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            z1: [0.0; 2],
+            z2: [0.0; 2],
+        }
+    }
+}
+
+impl Biquad {
+    fn set_peaking(&mut self, freq: f32, sample_rate: f32, q: f32, gain_db: f32) {
+        if gain_db.abs() < 0.01 || freq >= sample_rate * 0.49 {
+            self.b0 = 1.0;
+            self.b1 = 0.0;
+            self.b2 = 0.0;
+            self.a1 = 0.0;
+            self.a2 = 0.0;
+            return;
+        }
+        let a = 10.0_f32.powf(gain_db / 40.0);
+        let w0 = 2.0 * PI * freq / sample_rate;
+        let alpha = w0.sin() / (2.0 * q);
+        let cos_w0 = w0.cos();
+
+        let b0 = 1.0 + alpha * a;
+        let b1 = -2.0 * cos_w0;
+        let b2 = 1.0 - alpha * a;
+        let a0 = 1.0 + alpha / a;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha / a;
+
+        self.b0 = b0 / a0;
+        self.b1 = b1 / a0;
+        self.b2 = b2 / a0;
+        self.a1 = a1 / a0;
+        self.a2 = a2 / a0;
+    }
+
+    fn set_low_shelf(&mut self, freq: f32, sample_rate: f32, gain_db: f32) {
+        if gain_db.abs() < 0.01 || freq >= sample_rate * 0.49 {
+            self.b0 = 1.0;
+            self.b1 = 0.0;
+            self.b2 = 0.0;
+            self.a1 = 0.0;
+            self.a2 = 0.0;
+            return;
+        }
+        let a = 10.0_f32.powf(gain_db / 40.0);
+        let w0 = 2.0 * PI * freq / sample_rate;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / 2.0 * 2.0_f32.sqrt();
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+
+        let b0 = a * ((a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha);
+        let b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w0);
+        let b2 = a * ((a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha);
+        let a0 = (a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
+        let a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cos_w0);
+        let a2 = (a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha;
+
+        self.b0 = b0 / a0;
+        self.b1 = b1 / a0;
+        self.b2 = b2 / a0;
+        self.a1 = a1 / a0;
+        self.a2 = a2 / a0;
+    }
+
+    #[inline]
+    fn process(&mut self, x: f32, ch: usize) -> f32 {
+        let y = self.b0 * x + self.z1[ch];
+        self.z1[ch] = self.b1 * x - self.a1 * y + self.z2[ch];
+        self.z2[ch] = self.b2 * x - self.a2 * y;
+        y
+    }
+
+    fn reset(&mut self) {
+        self.z1 = [0.0; 2];
+        self.z2 = [0.0; 2];
+    }
+}
+
+pub struct DspEngine {
+    sample_rate: f32,
+    bands: [Biquad; BAND_COUNT],
+    bass_shelf: Biquad,
+    preamp_lin: f32,
+    eq_enabled: bool,
+    limiter_enabled: bool,
+    limiter_gain: f32,
+    release_coeff: f32,
+    last_params: DspParams,
+}
+
+impl DspEngine {
+    pub fn new(sample_rate: u32) -> Self {
+        let sr = sample_rate.max(8000) as f32;
+        Self {
+            sample_rate: sr,
+            bands: [Biquad::default(); BAND_COUNT],
+            bass_shelf: Biquad::default(),
+            preamp_lin: 1.0,
+            eq_enabled: true,
+            limiter_enabled: false,
+            limiter_gain: 1.0,
+            release_coeff: (-1.0 / (sr * 0.050)).exp(),
+            last_params: DspParams::default(),
+        }
+    }
+
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        let sr = sample_rate.max(8000) as f32;
+        if (sr - self.sample_rate).abs() < 1.0 {
+            return;
+        }
+        self.sample_rate = sr;
+        self.release_coeff = (-1.0 / (sr * 0.050)).exp();
+        self.recompute(&self.last_params.clone());
+    }
+
+    pub fn update(&mut self, params: &DspParams) {
+        if *params == self.last_params {
+            return;
+        }
+        self.recompute(params);
+    }
+
+    fn recompute(&mut self, params: &DspParams) {
+        self.eq_enabled = params.eq_enabled;
+        self.limiter_enabled = params.limiter_enabled;
+        self.preamp_lin = 10.0_f32.powf(params.preamp_db.clamp(-12.0, 12.0) / 20.0);
+        // Q ~ 4.32 approximates 1/3-octave band width.
+        for i in 0..BAND_COUNT {
+            self.bands[i].set_peaking(
+                EQ_FREQS[i],
+                self.sample_rate,
+                4.32,
+                params.bands_db[i].clamp(-12.0, 12.0),
+            );
+        }
+        let bass_db = (params.bass_boost_pct.clamp(0.0, 100.0) / 100.0) * 12.0;
+        self.bass_shelf.set_low_shelf(80.0, self.sample_rate, bass_db);
+        self.last_params = params.clone();
+    }
+
+    pub fn reset(&mut self) {
+        for b in &mut self.bands {
+            b.reset();
+        }
+        self.bass_shelf.reset();
+        self.limiter_gain = 1.0;
+    }
+
+    #[inline]
+    pub fn process_frame(&mut self, left: f32, right: f32) -> (f32, f32) {
+        let mut l = left;
+        let mut r = right;
+
+        if self.eq_enabled {
+            l *= self.preamp_lin;
+            r *= self.preamp_lin;
+            for b in &mut self.bands {
+                l = b.process(l, 0);
+                r = b.process(r, 1);
+            }
+            l = self.bass_shelf.process(l, 0);
+            r = self.bass_shelf.process(r, 1);
+        }
+
+        if self.limiter_enabled {
+            // Match ShyntaxLimiterProcessor.kt: -1 dBFS threshold, instant attack, 50ms release.
+            const THRESHOLD: f32 = 0.891_250_9;
+            let peak = l.abs().max(r.abs());
+            let target = if peak > THRESHOLD {
+                THRESHOLD / peak
+            } else {
+                1.0
+            };
+            self.limiter_gain = if target < self.limiter_gain {
+                target
+            } else {
+                1.0 - (1.0 - self.limiter_gain) * self.release_coeff
+            };
+            l *= self.limiter_gain;
+            r *= self.limiter_gain;
+        } else {
+            self.limiter_gain = 1.0;
+        }
+
+        (l.clamp(-1.0, 1.0), r.clamp(-1.0, 1.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rms(samples: &[f32]) -> f32 {
+        (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
+    }
+
+    fn sine_wave(freq: f32, sr: u32, n: usize, amp: f32) -> Vec<f32> {
+        (0..n)
+            .map(|i| (2.0 * PI * freq * i as f32 / sr as f32).sin() * amp)
+            .collect()
+    }
+
+    #[test]
+    fn flat_eq_preserves_signal() {
+        let mut dsp = DspEngine::new(48_000);
+        dsp.update(&DspParams::default());
+        let (l, r) = dsp.process_frame(0.5, -0.25);
+        assert!((l - 0.5).abs() < 1e-5);
+        assert!((r + 0.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn peaking_band_boosts_target_frequency() {
+        let sr = 48_000;
+        let input = sine_wave(1000.0, sr, 4800, 0.2);
+
+        let mut flat = DspEngine::new(sr);
+        let mut boosted = DspEngine::new(sr);
+        let mut params = DspParams::default();
+        params.bands_db[17] = 6.0; // 1 kHz
+        boosted.update(&params);
+
+        let flat_out: Vec<f32> = input.iter().map(|&s| flat.process_frame(s, s).0).collect();
+        let boost_out: Vec<f32> = input.iter().map(|&s| boosted.process_frame(s, s).0).collect();
+
+        assert!(rms(&boost_out[1000..]) > rms(&flat_out[1000..]) * 1.7);
+    }
+
+    #[test]
+    fn bass_boost_increases_low_frequency_energy() {
+        let sr = 48_000;
+        let input = sine_wave(60.0, sr, 9600, 0.2);
+        let mut dsp = DspEngine::new(sr);
+        let mut params = DspParams::default();
+        params.bass_boost_pct = 100.0;
+        dsp.update(&params);
+
+        let out: Vec<f32> = input.iter().map(|&s| dsp.process_frame(s, s).0).collect();
+        assert!(rms(&out[2000..]) > rms(&input[2000..]) * 2.0);
+    }
+
+    #[test]
+    fn limiter_clamps_peaks_above_minus_1_dbfs() {
+        let mut dsp = DspEngine::new(48_000);
+        let params = DspParams {
+            eq_enabled: false,
+            limiter_enabled: true,
+            ..Default::default()
+        };
+        dsp.update(&params);
+
+        let (l, r) = dsp.process_frame(2.0, -1.5);
+        assert!(l.abs() <= 0.892);
+        assert!(r.abs() <= 0.892);
+        assert!(l.is_finite() && r.is_finite());
+    }
+}
