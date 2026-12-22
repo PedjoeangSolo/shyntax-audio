@@ -2,13 +2,17 @@
 
 mod audio;
 mod dsp;
+mod settings;
 
 use audio::{scan_folder, Player, Track};
-use dsp::{expand_10_to_31, DspParams, BAND_COUNT, EQ_LABELS, PRESETS, TEN_BAND_INDICES, TEN_BAND_LABELS};
+use dsp::{
+    expand_10_to_31, DspParams, BAND_COUNT, EQ_LABELS, PRESETS, TEN_BAND_INDICES, TEN_BAND_LABELS,
+};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Layout, Pos2, Rect, RichText, ScrollArea, Sense, Slider,
     Stroke, Vec2,
 };
+use settings::{sanitize_preset_name, AppSettings};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -62,31 +66,63 @@ struct ShyntaxApp {
     dsp: DspParams,
     band_view_31: bool,
     selected_preset: String,
+    custom_presets: Vec<(String, [f32; BAND_COUNT])>,
+    custom_preset_name: String,
 }
 
 impl ShyntaxApp {
     fn new() -> Self {
+        let loaded = settings::load();
         let player = Player::new();
+        player.set_volume(loaded.volume);
+        player.set_speed(loaded.speed);
+        player.set_pitch_semitones(loaded.pitch_semitones);
+        player.set_dsp(loaded.dsp.clone());
+
+        let folder_path = PathBuf::from(loaded.folder.trim());
+        let tracks = if folder_path.is_dir() {
+            scan_folder(&folder_path)
+        } else {
+            Vec::new()
+        };
+
         let status = match &player.output_error {
             Some(err) => format!("Audio output unavailable: {err}"),
+            None if !tracks.is_empty() => format!("Loaded {} audio tracks", tracks.len()),
             None => "Enter a music folder path and click Scan".to_string(),
         };
-        let default_folder = std::env::var("HOME")
-            .map(|h| format!("{h}/Music"))
-            .unwrap_or_else(|_| ".".to_string());
+
         Self {
             player,
-            folder_input: default_folder,
+            folder_input: loaded.folder,
             search: String::new(),
-            tracks: Vec::new(),
+            tracks,
             current_index: None,
             status,
-            volume: 0.85,
-            speed: 1.0,
-            pitch_semitones: 0.0,
-            dsp: DspParams::default(),
-            band_view_31: true,
-            selected_preset: "Flat".to_string(),
+            volume: loaded.volume,
+            speed: loaded.speed,
+            pitch_semitones: loaded.pitch_semitones,
+            dsp: loaded.dsp,
+            band_view_31: loaded.band_view_31,
+            selected_preset: loaded.selected_preset,
+            custom_presets: loaded.custom_presets,
+            custom_preset_name: String::new(),
+        }
+    }
+
+    fn persist_settings(&self) {
+        let s = AppSettings {
+            folder: self.folder_input.clone(),
+            volume: self.volume,
+            speed: self.speed,
+            pitch_semitones: self.pitch_semitones,
+            band_view_31: self.band_view_31,
+            selected_preset: self.selected_preset.clone(),
+            dsp: self.dsp.clone(),
+            custom_presets: self.custom_presets.clone(),
+        };
+        if let Err(err) = settings::save(&s) {
+            eprintln!("SHYNTAX settings save error: {err}");
         }
     }
 
@@ -99,6 +135,7 @@ impl ShyntaxApp {
         self.tracks = scan_folder(&path);
         self.current_index = None;
         self.status = format!("Found {} audio tracks", self.tracks.len());
+        self.persist_settings();
     }
 
     fn play_index(&mut self, idx: usize) {
@@ -425,6 +462,7 @@ impl eframe::App for ShyntaxApp {
                             });
 
                             ui.add_space(6.0);
+                            let mut save_now = false;
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(RichText::new("Presets:").color(MUTED));
                                 for (name, curve) in PRESETS {
@@ -433,6 +471,33 @@ impl eframe::App for ShyntaxApp {
                                         self.dsp.bands_db = expand_10_to_31(curve);
                                         self.selected_preset = (*name).to_string();
                                         dsp_dirty = true;
+                                        save_now = true;
+                                    }
+                                }
+                                let mut apply_custom = None;
+                                for (i, (name, _)) in self.custom_presets.iter().enumerate() {
+                                    let sel = self.selected_preset == *name;
+                                    if ui.selectable_label(sel, RichText::new(name).color(ICE_BLUE)).clicked() {
+                                        apply_custom = Some(i);
+                                    }
+                                }
+                                if let Some(i) = apply_custom {
+                                    let (name, bands) = self.custom_presets[i].clone();
+                                    self.dsp.bands_db = bands;
+                                    self.selected_preset = name;
+                                    dsp_dirty = true;
+                                    save_now = true;
+                                }
+                                if let Some(del_idx) = self
+                                    .custom_presets
+                                    .iter()
+                                    .position(|(n, _)| n == &self.selected_preset)
+                                {
+                                    if ui.small_button("× Hapus").clicked() {
+                                        let removed = self.custom_presets.remove(del_idx).0;
+                                        self.selected_preset = "Custom".to_string();
+                                        self.status = format!("Deleted preset '{removed}'");
+                                        save_now = true;
                                     }
                                 }
                             });
@@ -492,12 +557,49 @@ impl eframe::App for ShyntaxApp {
                                 });
                             });
 
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.custom_preset_name)
+                                        .desired_width(180.0)
+                                        .hint_text("Nama preset"),
+                                );
+                                let clean = sanitize_preset_name(&self.custom_preset_name);
+                                if ui
+                                    .add_enabled(!clean.is_empty(), egui::Button::new("Simpan"))
+                                    .clicked()
+                                {
+                                    let bands = self.dsp.bands_db;
+                                    if let Some(existing) =
+                                        self.custom_presets.iter_mut().find(|(n, _)| n == &clean)
+                                    {
+                                        existing.1 = bands;
+                                    } else {
+                                        self.custom_presets.push((clean.clone(), bands));
+                                        self.custom_presets.sort_by(|a, b| {
+                                            a.0.to_lowercase().cmp(&b.0.to_lowercase())
+                                        });
+                                    }
+                                    self.selected_preset = clean.clone();
+                                    self.custom_preset_name.clear();
+                                    self.status = format!("Saved preset '{clean}'");
+                                    save_now = true;
+                                }
+                            });
+
                             if dsp_dirty {
                                 self.sync_dsp();
+                            }
+                            if save_now {
+                                self.persist_settings();
                             }
                         });
                 });
             });
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.persist_settings();
     }
 }
 
