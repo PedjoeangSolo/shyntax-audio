@@ -4,22 +4,20 @@ A native Android music player built with Kotlin, Jetpack Compose and AndroidX Me
 
 ## Download
 
-**[Shyntax Audio v2.0.0-beta.1 — GitHub Release](https://github.com/PedjoeangSolo/shyntax-audio/releases/tag/v2.0.0-beta.1)**
+**[Shyntax Audio Android v2.0.0-beta.2 — GitHub Release](https://github.com/PedjoeangSolo/shyntax-audio/releases/tag/v2.0.0-beta.2)** is the newest Android build. The earlier beta.1 release ships two APKs (Rust and Kotlin), because the new engine is still a beta and you shouldn't have to take my word for it. There is also a separate **Shyntax Audio Desktop (Rust, Windows)** line — see the [releases page](https://github.com/PedjoeangSolo/shyntax-audio/releases) for `shyntax-rs.exe` builds; this README describes the Android app.
 
-That release ships two APKs, because the new engine is still a beta and you shouldn't have to take my word for it.
-
-| | Rust 2.0.0-beta.1 | Kotlin 1.6.0 |
+| | Rust 2.0.0-beta.2 | Kotlin 1.6.0 |
 |---|---|---|
-| File | `Shyntax-Audio-2.0.0-beta.1-Rust.apk` | `Shyntax-Audio-Kotlin-1.6.0.apk` |
-| versionCode | 21 | 20 |
+| File | `Shyntax-Audio-Android-2.0.0-beta.2.apk` | `Shyntax-Audio-Kotlin-1.6.0.apk` |
+| versionCode | 22 | 20 |
 | Status | Prerelease / beta | Phone-tested by the developer |
 | DSP | Legacy, Native (Rust) or Bypass, switchable live | Android/Kotlin effects only |
 | Pick this if | You want the real biquad EQ, the resampler, the Sound Engine screen and metadata recovery | You want the older path that has already passed a phone test |
 
 ### Two version-number warnings
 
-- **You can't downgrade in place.** The Rust beta is versionCode 21 and the Kotlin build is 20, so Android will refuse to install Kotlin over Rust. If you want to go back, export a backup first, uninstall, then install the Kotlin APK.
-- **The old release label doesn't match the app.** An earlier GitHub release was labelled `v1.9.0.part4`, while the Kotlin APK itself reports 1.6.0 in its manifest. The label and the app's `versionName` never lined up. We didn't relabel the APK to make it look tidy — the number Android actually cares about is the versionCode, and those are 20 and 21 as shown above.
+- **You can't downgrade in place.** The Rust beta is versionCode 22 and the Kotlin build is 20, so Android will refuse to install Kotlin over Rust. If you want to go back, export a backup first, uninstall, then install the Kotlin APK.
+- **The old release label doesn't match the app.** An earlier GitHub release was labelled `v1.9.0.part4`, while the Kotlin APK itself reports 1.6.0 in its manifest. The label and the app's `versionName` never lined up. We didn't relabel the APK to make it look tidy — the number Android actually cares about is the versionCode, and those are 20 and 22 as shown above.
 
 ## What's new in 2.0
 
@@ -36,7 +34,7 @@ The headline change is a real software DSP engine written in Rust, wired into Me
 
 The beta APK comes from CI run #245, which passed 173 Kotlin tests and 75 Rust tests, including numeric DSP test vectors: measured EQ response against the analytic RBJ magnitude, limiter ceiling on loud waveforms, and reverb decay. That's evidence the maths is right. It isn't evidence about your phone.
 
-Since that release, beta.1 has been phone-tested by the developer: the library loaded from cache, the Rust Native engine loaded and ran without falling back, ALAC at 96 kHz played with lyrics, and the underrun counter stayed at zero. That test also surfaced real bugs — a missing cover for a fully tagged track, a stale diagnostics readout, and a theme switch that didn't work. Fixes for those are in a beta.2 build that passed CI run #248 (212 Kotlin tests, 75 Rust tests), but beta.2 has **no GitHub Release yet and has not been phone-tested**. The download above is beta.1; don't go looking for beta.2.
+Since that release, beta.1 has been phone-tested by the developer: the library loaded from cache, the Rust Native engine loaded and ran without falling back, ALAC at 96 kHz played with lyrics, and the underrun counter stayed at zero. That test also surfaced real bugs — a missing cover for a fully tagged track, a stale diagnostics readout, and a theme switch that didn't work. Fixes for those are in beta.2, which passed CI run #248 (212 Kotlin tests, 75 Rust tests) and is now the newest Android prerelease linked above; it has **not been phone-tested yet**.
 
 ## Honest limitations
 
