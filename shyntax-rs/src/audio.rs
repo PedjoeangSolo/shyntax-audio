@@ -607,35 +607,6 @@ fn fill_buffer(
     }
 }
 
-fn read_meta_tags(
-    mut probed_meta: symphonia::core::probe::ProbedMetadata<'_>,
-    format_meta: &mut symphonia::core::meta::Metadata<'_>,
-) -> TrackMeta {
-    let mut meta = TrackMeta::default();
-    let mut apply = |rev: &symphonia::core::meta::MetadataRevision| {
-        for tag in rev.tags() {
-            match tag.std_key {
-                Some(StandardTagKey::Artist) if meta.artist.is_empty() => {
-                    meta.artist = tag.value.to_string();
-                }
-                Some(StandardTagKey::Album) if meta.album.is_empty() => {
-                    meta.album = tag.value.to_string();
-                }
-                _ => {}
-            }
-        }
-    };
-    if let Some(m) = probed_meta.get() {
-        if let Some(rev) = m.current() {
-            apply(rev);
-        }
-    }
-    if let Some(rev) = format_meta.current() {
-        apply(rev);
-    }
-    meta
-}
-
 pub fn decode_track(path: &Path) -> Result<(RawPcm, u32, usize, TrackMeta), String> {
     let file = File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
@@ -649,7 +620,28 @@ pub fn decode_track(path: &Path) -> Result<(RawPcm, u32, usize, TrackMeta), Stri
         .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
         .map_err(|e| format!("Unsupported format: {e}"))?;
 
-    let meta = read_meta_tags(probed.metadata, &mut probed.format.metadata());
+    let mut meta = TrackMeta::default();
+    let mut apply_rev = |rev: &symphonia::core::meta::MetadataRevision| {
+        for tag in rev.tags() {
+            match tag.std_key {
+                Some(StandardTagKey::Artist) if meta.artist.is_empty() => {
+                    meta.artist = tag.value.to_string();
+                }
+                Some(StandardTagKey::Album) if meta.album.is_empty() => {
+                    meta.album = tag.value.to_string();
+                }
+                _ => {}
+            }
+        }
+    };
+    if let Some(m) = probed.metadata.get() {
+        if let Some(rev) = m.current() {
+            apply_rev(rev);
+        }
+    }
+    if let Some(rev) = probed.format.metadata().current() {
+        apply_rev(rev);
+    }
     let mut format = probed.format;
     let track = format
         .tracks()

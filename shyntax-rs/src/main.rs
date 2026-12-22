@@ -223,6 +223,7 @@ impl ShyntaxApp {
                         self.lyrics_lines.clear();
                     }
                 }
+                self.last_active_lyric = None;
                 self.status = format!("Playing {}", track.title);
             }
             Err(err) => {
