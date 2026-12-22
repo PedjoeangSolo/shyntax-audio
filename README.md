@@ -4,16 +4,15 @@ A native Android music player built with Kotlin, Jetpack Compose and AndroidX Me
 
 ## Download
 
-**[Shyntax Audio Android v2.0.0-beta.2 — GitHub Release](https://github.com/PedjoeangSolo/shyntax-audio/releases/tag/v2.0.0-beta.2)**
+All builds live in one release: **[SHYNTAX AUDIO v2.0.0-beta.2](https://github.com/PedjoeangSolo/shyntax-audio/releases/tag/v2.0.0-beta.2)**
 
-| | Rust 2.0.0-beta.2 |
+| File | What it is |
 |---|---|
-| File | `Shyntax-Audio-Android-2.0.0-beta.2.apk` |
-| versionCode | 22 |
-| Status | Prerelease / beta |
-| DSP | Legacy, Native (Rust) or Bypass, switchable live |
+| `Shyntax-Audio-Android-2.0.0-beta.2.apk` | Android, newest build (versionCode 22). Legacy, Native (Rust) or Bypass DSP, switchable live. |
+| `Shyntax-Audio-Android-Kotlin-1.6.0.apk` | Android, pure Kotlin without Rust (versionCode 20). |
+| `Shyntax-Audio-Desktop-1.1.0.exe` | Desktop Rust build for Windows: A-B loop, sleep timer, M3U playlists, dynamic title. |
 
-Older releases were removed on 22 December 2026; beta.2 is the only published build. Android refuses in-place downgrades to lower versionCodes, so export a backup before uninstalling if you ever need to go back.
+Older releases were removed on 22 December 2026 and their builds folded into the release above. Android refuses in-place downgrades to lower versionCodes, so export a backup before uninstalling if you ever need to go back.
 
 ## What's new in 2.0
 
@@ -30,7 +29,7 @@ The headline change is a real software DSP engine written in Rust, wired into Me
 
 The beta APK comes from CI run #245, which passed 173 Kotlin tests and 75 Rust tests, including numeric DSP test vectors: measured EQ response against the analytic RBJ magnitude, limiter ceiling on loud waveforms, and reverb decay. That's evidence the maths is right. It isn't evidence about your phone.
 
-Since that release, beta.1 has been phone-tested by the developer: the library loaded from cache, the Rust Native engine loaded and ran without falling back, ALAC at 96 kHz played with lyrics, and the underrun counter stayed at zero. That test also surfaced real bugs — a missing cover for a fully tagged track, a stale diagnostics readout, and a theme switch that didn't work. Fixes for those are in beta.2, which passed CI run #248 (212 Kotlin tests, 75 Rust tests) and is now the newest Android prerelease linked above; it has **not been phone-tested yet**.
+Since that release, beta.1 has been phone-tested by the developer: the library loaded from cache, the Rust Native engine loaded and ran without falling back, ALAC at 96 kHz played with lyrics, and the underrun counter stayed at zero. That test also surfaced real bugs — a missing cover for a fully tagged track, a stale diagnostics readout, and a theme switch that didn't work. Fixes for those are in beta.2, which passed CI run #248 (212 Kotlin tests, 75 Rust tests) and is now the newest Android build linked above; it has **not been phone-tested yet**.
 
 ## Honest limitations
 
@@ -68,7 +67,7 @@ APE and DSD/DSF/DFF aren't supported.
 
 The full history lives in [CHANGELOG.md](CHANGELOG.md). The short version:
 
-- **2.0.0-beta.2** — current prerelease: opt-in Rust DSP engine, resampler, Sound Engine and Diagnostics, metadata recovery, full library cache, three native ABIs, plus the beta.1 phone-test fixes (hi-res float DSP chain, cover recovery, theme modes).
+- **2.0.0-beta.2** — current release: opt-in Rust DSP engine, resampler, Sound Engine and Diagnostics, metadata recovery, full library cache, three native ABIs, plus the beta.1 phone-test fixes (hi-res float DSP chain, cover recovery, theme modes).
 - **1.6.0** — reworked Now Playing around large square artwork, denser library with two-column album/artist browsing, embedded artwork thumbnails. The library-cache fix means the list no longer disappears on reopen.
 - **1.3–1.5** — Hi-Fi UI refreshes, responsive player layout, FFmpeg ALAC decoding.
 - **1.0–1.2** — automatic MediaStore scanning, recently played, A–B repeat.
