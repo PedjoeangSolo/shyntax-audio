@@ -1,6 +1,7 @@
 //! Pure-Rust audio decoding (symphonia), library scanning, and cpal playback engine.
 
 use crate::dsp::{DspEngine, DspParams};
+use crate::stretch::TimePitchShifter;
 #[cfg(windows)]
 use crate::wasapi_exclusive::ExclusiveHandle;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -86,11 +87,10 @@ struct AudioState {
     sample_rate: u32,
     bit_depth: u16,
     source_channels: usize,
-    /// Current playback frame position (fractional for varispeed resampling).
+    /// Current playback frame position (advances strictly by speed).
     frame_pos: f64,
     playing: bool,
     volume: f32,
-    /// shortcut: varispeed links speed and pitch together, add WSOLA/phase vocoder for independent control.
     speed: f32,
     pitch_semitones: f32,
     finished: bool,
@@ -174,12 +174,15 @@ impl Player {
         let out_channels = config.channels as usize;
 
         let mut dsp = DspEngine::new(out_rate);
+        let mut shifter = TimePitchShifter::new();
 
         let err_fn = |err| eprintln!("SHYNTAX audio output error: {err}");
         let stream = match sample_format {
             SampleFormat::F32 => device.build_output_stream(
                 &config,
-                move |data: &mut [f32], _| fill_buffer(data, out_channels, out_rate, &state, &mut dsp),
+                move |data: &mut [f32], _| {
+                    fill_buffer(data, out_channels, out_rate, &state, &mut dsp, &mut shifter)
+                },
                 err_fn,
                 None,
             ),
@@ -187,7 +190,7 @@ impl Player {
                 &config,
                 move |data: &mut [i16], _| {
                     let mut tmp = vec![0.0_f32; data.len()];
-                    fill_buffer(&mut tmp, out_channels, out_rate, &state, &mut dsp);
+                    fill_buffer(&mut tmp, out_channels, out_rate, &state, &mut dsp, &mut shifter);
                     for (dst, src) in data.iter_mut().zip(tmp.iter()) {
                         *dst = (src.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
                     }
@@ -199,7 +202,7 @@ impl Player {
                 &config,
                 move |data: &mut [u16], _| {
                     let mut tmp = vec![0.0_f32; data.len()];
-                    fill_buffer(&mut tmp, out_channels, out_rate, &state, &mut dsp);
+                    fill_buffer(&mut tmp, out_channels, out_rate, &state, &mut dsp, &mut shifter);
                     for (dst, src) in data.iter_mut().zip(tmp.iter()) {
                         *dst = ((src.clamp(-1.0, 1.0) * 0.5 + 0.5) * u16::MAX as f32) as u16;
                     }
@@ -459,18 +462,13 @@ pub fn compute_spectrum_bars(samples: &[f32; VIS_SAMPLES], out: &mut [f32]) {
     }
 }
 
-pub fn varispeed_step(src_rate: u32, out_rate: u32, speed: f32, pitch_semitones: f32) -> f64 {
-    let pitch_ratio = 2.0_f64.powf(pitch_semitones.clamp(-12.0, 12.0) as f64 / 12.0);
-    let rate_ratio = src_rate as f64 / out_rate.max(1) as f64;
-    (rate_ratio * speed.clamp(0.5, 2.0) as f64 * pitch_ratio).max(0.05)
-}
-
 fn fill_buffer(
     output: &mut [f32],
     out_channels: usize,
     out_rate: u32,
     state: &Arc<Mutex<AudioState>>,
     dsp: &mut DspEngine,
+    shifter: &mut TimePitchShifter,
 ) {
     output.fill(0.0);
     if out_channels == 0 {
@@ -484,6 +482,7 @@ fn fill_buffer(
 
     if !st.playing || st.samples.is_empty() {
         dsp.reset();
+        shifter.reset();
         st.vis_ring.fill(0.0);
         return;
     }
@@ -491,30 +490,23 @@ fn fill_buffer(
     dsp.set_sample_rate(out_rate);
     dsp.update(&st.dsp_params);
 
-    let step = varispeed_step(st.sample_rate, out_rate, st.speed, st.pitch_semitones);
+    let src_rate = st.sample_rate;
+    let speed = st.speed;
+    let pitch = st.pitch_semitones;
     let volume = st.volume;
-    let total_frames = st.samples.len() / 2;
     let mut pos = st.frame_pos;
     let mut vis_write = st.vis_write;
     let mut ended = false;
 
     for frame in output.chunks_mut(out_channels) {
-        let idx = pos.floor() as usize;
-        if idx >= total_frames {
+        let Some((raw_l, raw_r)) =
+            shifter.next_frame(&st.samples, &mut pos, src_rate, out_rate, speed, pitch)
+        else {
             ended = true;
             break;
-        }
-        let next = (idx + 1).min(total_frames - 1);
-        let frac = (pos - idx as f64) as f32;
+        };
 
-        let l0 = st.samples[idx * 2];
-        let r0 = st.samples[idx * 2 + 1];
-        let l1 = st.samples[next * 2];
-        let r1 = st.samples[next * 2 + 1];
-
-        let l = (l0 + (l1 - l0) * frac) * volume;
-        let r = (r0 + (r1 - r0) * frac) * volume;
-        let (dl, dr) = dsp.process_frame(l, r);
+        let (dl, dr) = dsp.process_frame(raw_l * volume, raw_r * volume);
         let mono = (dl + dr) * 0.5;
         st.vis_ring[vis_write] = mono;
         vis_write = (vis_write + 1) % VIS_SAMPLES;
@@ -528,7 +520,6 @@ fn fill_buffer(
                 *ch = 0.0;
             }
         }
-        pos += step;
     }
 
     st.frame_pos = pos;
@@ -537,6 +528,7 @@ fn fill_buffer(
         st.playing = false;
         st.finished = true;
         st.vis_ring.fill(0.0);
+        shifter.reset();
     }
 }
 
@@ -711,21 +703,6 @@ fn scan_dir(dir: &Path, depth: usize, out: &mut Vec<Track>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn varispeed_step_scales_with_speed_and_pitch() {
-        let base = varispeed_step(44_100, 44_100, 1.0, 0.0);
-        assert!((base - 1.0).abs() < 1e-6);
-
-        let double_speed = varispeed_step(44_100, 44_100, 2.0, 0.0);
-        assert!((double_speed - 2.0).abs() < 1e-6);
-
-        let octave_up = varispeed_step(44_100, 44_100, 1.0, 12.0);
-        assert!((octave_up - 2.0).abs() < 1e-6);
-
-        let octave_down = varispeed_step(44_100, 44_100, 1.0, -12.0);
-        assert!((octave_down - 0.5).abs() < 1e-6);
-    }
 
     #[test]
     fn scan_folder_filters_supported_audio_extensions() {
