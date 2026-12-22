@@ -1,0 +1,1 @@
+2.0.0-beta.2: Rust DSP chain now runs on the hi-res float path (Native EQ works at 96 kHz), missing covers are searched even for fully tagged tracks, header no longer hidden behind the status bar clock, and Dark/Light/Auto theme modes.

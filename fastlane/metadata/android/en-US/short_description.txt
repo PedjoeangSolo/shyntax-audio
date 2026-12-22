@@ -1,0 +1,1 @@
+Local music player with a real Rust DSP engine: 31-band biquad EQ, resampler.

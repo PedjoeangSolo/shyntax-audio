@@ -1,0 +1,9 @@
+Shyntax Audio is a native Android music player for your local library, built with Kotlin, Jetpack Compose and AndroidX Media3. Its layout is inspired by classic Poweramp-style players, but it is an original implementation.
+
+The headline feature is an opt-in DSP engine written in Rust: a genuine RBJ biquad equalizer (graphic 31- or 10-band, or 5-band parametric), preamp, bass/treble shelves, dynamic loudness, stereo width and balance, Schroeder reverb, a peak limiter, a polyphase Kaiser windowed-sinc resampler, and a live analyzer. Flat settings and Bypass mode are bit-exact inside the app's processing chain. If the native library cannot load, the app falls back to the legacy Android effects path and the music keeps playing.
+
+A Sound Engine screen shows the DSP mode, an EQ response curve computed from the actual filter coefficients, and diagnostics that separate the source file, what the app did to it, and the Android output route — including the real AudioTrack route and an underrun counter. There is no bit-perfect or exclusive-USB claim: audio still leaves through Android's mixer, and the app says so.
+
+Other features: library cached so reopening does not rescan, folder/album/artist browsing, favourites, playlists, lyrics, metadata recovery for files with empty tags (built-in WAV/ID3 reader, optional MusicBrainz lookup that can be switched off, manual editing), dark/light/auto themes, and hi-res playback including ALAC via an FFmpeg decoder.
+
+Free and open source under the MIT license. No ads, no accounts, no tracking.
