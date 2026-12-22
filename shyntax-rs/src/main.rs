@@ -3,6 +3,7 @@
 mod audio;
 mod dsp;
 mod lyrics;
+mod playlist;
 mod settings;
 mod stretch;
 #[cfg(windows)]
@@ -99,6 +100,11 @@ struct ShyntaxApp {
     repeat_mode: u8, // 0=Off, 1=All, 2=One
     favorites: Vec<String>,
     show_favorites_only: bool,
+    ab_a: Option<f64>,
+    ab_b: Option<f64>,
+    sleep_deadline: Option<std::time::Instant>,
+    sleep_minutes: u32,
+    last_window_title: String,
 }
 
 impl ShyntaxApp {
@@ -172,6 +178,11 @@ impl ShyntaxApp {
             repeat_mode: loaded.repeat_mode,
             favorites: loaded.favorites,
             show_favorites_only: false,
+            ab_a: None,
+            ab_b: None,
+            sleep_deadline: None,
+            sleep_minutes: 0,
+            last_window_title: "SHYNTAX AUDIO".to_string(),
         }
     }
 
@@ -208,6 +219,43 @@ impl ShyntaxApp {
         self.persist_settings();
     }
 
+    fn load_playlist_file(&mut self, path: &std::path::Path) {
+        match playlist::load_m3u(path) {
+            Ok(paths) => {
+                let mut loaded_tracks = Vec::new();
+                for p in paths {
+                    if !is_supported_audio(&p) {
+                        continue;
+                    }
+                    let ext = p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_uppercase();
+                    let title = p
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Unknown")
+                        .to_string();
+                    loaded_tracks.push(Track { path: p, title, ext });
+                }
+                if loaded_tracks.is_empty() {
+                    self.status = format!("Playlist has no valid audio tracks: {}", path.display());
+                    return;
+                }
+                let count = loaded_tracks.len();
+                self.tracks = loaded_tracks;
+                self.current_index = None;
+                self.ab_a = None;
+                self.ab_b = None;
+                self.status = format!("Loaded {count} tracks from playlist");
+            }
+            Err(err) => {
+                self.status = err;
+            }
+        }
+    }
+
     fn play_index(&mut self, idx: usize) {
         let Some(track) = self.tracks.get(idx).cloned() else {
             return;
@@ -233,6 +281,8 @@ impl ShyntaxApp {
                 self.lyrics_status.clear();
                 self.lyrics_rx = None;
                 self.lyrics_fetching = false;
+                self.ab_a = None;
+                self.ab_b = None;
                 self.status = format!("Playing {}", track.title);
             }
             Err(err) => {
@@ -376,6 +426,16 @@ impl ShyntaxApp {
                 self.scan();
                 return;
             }
+            if matches!(
+                path.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .as_deref(),
+                Some("m3u" | "m3u8")
+            ) {
+                self.load_playlist_file(&path);
+                return;
+            }
             if !is_supported_audio(&path) {
                 continue;
             }
@@ -440,6 +500,40 @@ impl eframe::App for ShyntaxApp {
         }
         if info.finished && self.current_index.is_some() {
             self.handle_track_finished();
+        }
+        // Sleep timer countdown
+        if let Some(deadline) = self.sleep_deadline {
+            if std::time::Instant::now() >= deadline {
+                self.player.set_playing(false);
+                self.sleep_deadline = None;
+                self.sleep_minutes = 0;
+                self.status = "Sleep timer finished — playback paused".to_string();
+            } else {
+                ctx.request_repaint_after(Duration::from_secs(1));
+            }
+        }
+        // A-B loop seek
+        if self.player.is_playing() {
+            if let (Some(a), Some(b)) = (self.ab_a, self.ab_b) {
+                if b > a + 0.1 && info.position_secs >= b {
+                    self.player.seek_secs(a);
+                }
+            }
+        }
+        // Dynamic window title
+        let desired_title = if let Some(track) = self.current_index.and_then(|i| self.tracks.get(i))
+        {
+            if !info.artist.is_empty() {
+                format!("{} — {} | SHYNTAX AUDIO", track.title, info.artist)
+            } else {
+                format!("{} | SHYNTAX AUDIO", track.title)
+            }
+        } else {
+            "SHYNTAX AUDIO".to_string()
+        };
+        if desired_title != self.last_window_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(desired_title.clone()));
+            self.last_window_title = desired_title;
         }
         self.handle_shortcuts(ctx, info.position_secs, info.duration_secs);
         self.handle_dropped_files(ctx);
@@ -527,6 +621,38 @@ impl eframe::App for ShyntaxApp {
                         .hint_text("Search tracks...")
                         .desired_width(f32::INFINITY),
                 );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.tracks.is_empty() && !self.folder_input.trim().is_empty(),
+                            egui::Button::new("Save M3U").small(),
+                        )
+                        .clicked()
+                    {
+                        let dest = PathBuf::from(self.folder_input.trim())
+                            .join("shyntax_playlist.m3u8");
+                        let paths: Vec<PathBuf> =
+                            self.tracks.iter().map(|t| t.path.clone()).collect();
+                        match playlist::save_m3u(&dest, &paths) {
+                            Ok(()) => {
+                                self.status = format!("Saved {} tracks to {}", paths.len(), dest.display());
+                            }
+                            Err(err) => self.status = err,
+                        }
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.folder_input.trim().is_empty(),
+                            egui::Button::new("Load M3U").small(),
+                        )
+                        .clicked()
+                    {
+                        let src = PathBuf::from(self.folder_input.trim())
+                            .join("shyntax_playlist.m3u8");
+                        self.load_playlist_file(&src);
+                    }
+                });
                 ui.add_space(6.0);
 
                 let needle = self.search.to_lowercase();
@@ -843,6 +969,85 @@ impl eframe::App for ShyntaxApp {
                                         self.player.set_pitch_semitones(0.0);
                                     }
                                 });
+                            });
+
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Loop").color(MUTED).size(11.0));
+                                let a_label = match self.ab_a {
+                                    Some(a) => format!("A: {}", fmt_time(a)),
+                                    None => "Set A".to_string(),
+                                };
+                                if ui
+                                    .add_enabled(
+                                        self.current_index.is_some(),
+                                        egui::Button::new(a_label).small(),
+                                    )
+                                    .clicked()
+                                {
+                                    self.ab_a = Some(info.position_secs);
+                                    if let Some(b) = self.ab_b {
+                                        if b <= info.position_secs + 0.1 {
+                                            self.ab_b = None;
+                                        }
+                                    }
+                                }
+                                let b_label = match self.ab_b {
+                                    Some(b) => format!("B: {}", fmt_time(b)),
+                                    None => "Set B".to_string(),
+                                };
+                                if ui
+                                    .add_enabled(
+                                        self.current_index.is_some() && self.ab_a.is_some(),
+                                        egui::Button::new(b_label).small(),
+                                    )
+                                    .clicked()
+                                {
+                                    if let Some(a) = self.ab_a {
+                                        if info.position_secs > a + 0.1 {
+                                            self.ab_b = Some(info.position_secs);
+                                        }
+                                    }
+                                }
+                                if (self.ab_a.is_some() || self.ab_b.is_some())
+                                    && ui.small_button("Clear").clicked()
+                                {
+                                    self.ab_a = None;
+                                    self.ab_b = None;
+                                }
+                                ui.separator();
+                                let sleep_label = match self.sleep_deadline {
+                                    Some(deadline) => {
+                                        let rem = deadline
+                                            .saturating_duration_since(std::time::Instant::now())
+                                            .as_secs();
+                                        format!("Sleep: {:02}:{:02}", rem / 60, rem % 60)
+                                    }
+                                    None => "Sleep: Off".to_string(),
+                                };
+                                let sleep_text = if self.sleep_deadline.is_some() {
+                                    RichText::new(sleep_label).color(ICE_BLUE).size(11.0)
+                                } else {
+                                    RichText::new(sleep_label).color(MUTED).size(11.0)
+                                };
+                                if ui.small_button(sleep_text).clicked() {
+                                    self.sleep_minutes = match self.sleep_minutes {
+                                        0 => 15,
+                                        15 => 30,
+                                        30 => 60,
+                                        _ => 0,
+                                    };
+                                    self.sleep_deadline = if self.sleep_minutes > 0 {
+                                        Some(
+                                            std::time::Instant::now()
+                                                + Duration::from_secs(
+                                                    u64::from(self.sleep_minutes) * 60,
+                                                ),
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                }
                             });
                         });
 
