@@ -37,7 +37,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set +e
-          cargo test --message-format=short > "$RUNNER_TEMP/cargo_test.log" 2>&1
+          cargo test > "$RUNNER_TEMP/cargo_test.log" 2>&1
           STATUS=$?
           cat "$RUNNER_TEMP/cargo_test.log"
           if [ $STATUS -ne 0 ] && [ -n "$PR_NUMBER" ]; then
