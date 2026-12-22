@@ -1,13 +1,15 @@
 //! Pure-Rust audio decoding (symphonia), library scanning, and cpal playback engine.
 
 use crate::dsp::{DspEngine, DspParams};
+#[cfg(windows)]
+use crate::wasapi_exclusive::ExclusiveHandle;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use symphonia::core::audio::SampleBuffer;
+use symphonia::core::audio::{AudioBufferRef, SampleBuffer};
 use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::FormatOptions;
@@ -16,6 +18,45 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
 const SUPPORTED_EXTS: &[&str] = &["mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "aif", "aiff"];
+
+/// Interleaved stereo PCM preserving source integer bit depth for bit-perfect output.
+#[derive(Clone, Debug)]
+pub enum RawPcm {
+    Int16(Vec<i16>),
+    /// 24-bit signed samples stored left-aligned in i32 (lower byte 0).
+    Int24(Vec<i32>),
+    Int32(Vec<i32>),
+    Float32(Vec<f32>),
+}
+
+impl RawPcm {
+    pub fn total_frames(&self) -> usize {
+        match self {
+            RawPcm::Int16(v) => v.len() / 2,
+            RawPcm::Int24(v) => v.len() / 2,
+            RawPcm::Int32(v) => v.len() / 2,
+            RawPcm::Float32(v) => v.len() / 2,
+        }
+    }
+
+    pub fn bit_depth(&self) -> u16 {
+        match self {
+            RawPcm::Int16(_) => 16,
+            RawPcm::Int24(_) => 24,
+            RawPcm::Int32(_) | RawPcm::Float32(_) => 32,
+        }
+    }
+
+    pub fn to_stereo_f32(&self) -> Vec<f32> {
+        match self {
+            RawPcm::Int16(v) => v.iter().map(|&s| s as f32 / 32768.0).collect(),
+            RawPcm::Int24(v) | RawPcm::Int32(v) => {
+                v.iter().map(|&s| s as f32 / 2_147_483_648.0).collect()
+            }
+            RawPcm::Float32(v) => v.clone(),
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Track {
@@ -27,19 +68,23 @@ pub struct Track {
 #[derive(Clone, Debug)]
 pub struct PlaybackInfo {
     pub sample_rate: u32,
+    pub bit_depth: u16,
     pub source_channels: usize,
     pub duration_secs: f64,
     pub position_secs: f64,
     pub finished: bool,
+    pub output_mode: String,
+    pub is_exclusive_active: bool,
 }
 
 pub const VIS_SAMPLES: usize = 256;
 
 struct AudioState {
-    /// Interleaved stereo f32 PCM.
+    /// Interleaved stereo f32 PCM for shared mode (cpal + DSP).
     /// shortcut: decodes whole track into memory, stream via ring buffer when playing huge lossless files.
     samples: Vec<f32>,
     sample_rate: u32,
+    bit_depth: u16,
     source_channels: usize,
     /// Current playback frame position (fractional for varispeed resampling).
     frame_pos: f64,
@@ -59,6 +104,7 @@ impl Default for AudioState {
         Self {
             samples: Vec::new(),
             sample_rate: 44_100,
+            bit_depth: 16,
             source_channels: 2,
             frame_pos: 0.0,
             playing: false,
@@ -78,6 +124,13 @@ pub struct Player {
     _stream: Option<Stream>,
     has_output: AtomicBool,
     pub output_error: Option<String>,
+    bit_perfect: Mutex<bool>,
+    raw_pcm: Mutex<Option<Arc<RawPcm>>>,
+    exclusive_error: Arc<Mutex<Option<String>>>,
+    #[cfg(windows)]
+    exclusive: Mutex<Option<ExclusiveHandle>>,
+    #[cfg(windows)]
+    exclusive_vis: Arc<Mutex<[f32; VIS_SAMPLES]>>,
 }
 
 impl Player {
@@ -93,6 +146,13 @@ impl Player {
             _stream: stream,
             has_output,
             output_error,
+            bit_perfect: Mutex::new(false),
+            raw_pcm: Mutex::new(None),
+            exclusive_error: Arc::new(Mutex::new(None)),
+            #[cfg(windows)]
+            exclusive: Mutex::new(None),
+            #[cfg(windows)]
+            exclusive_vis: Arc::new(Mutex::new([0.0; VIS_SAMPLES])),
         }
     }
 
@@ -157,11 +217,103 @@ impl Player {
         Ok(stream)
     }
 
+    pub fn set_bit_perfect(&self, enabled: bool) -> Result<(), String> {
+        *self.bit_perfect.lock().unwrap() = enabled;
+        *self.exclusive_error.lock().unwrap() = None;
+
+        #[cfg(windows)]
+        {
+            if enabled {
+                let raw = self.raw_pcm.lock().unwrap().clone();
+                if let Some(pcm) = raw {
+                    let (sr, pos_frame, was_playing) = {
+                        let mut st = self.state.lock().unwrap();
+                        let sr = st.sample_rate;
+                        let pos = st.frame_pos.max(0.0) as u64;
+                        let was_playing = st.playing;
+                        st.playing = false;
+                        (sr, pos, was_playing)
+                    };
+                    // Drop any previous exclusive handle before opening a new one.
+                    *self.exclusive.lock().unwrap() = None;
+                    let handle = ExclusiveHandle::start(
+                        pcm,
+                        sr,
+                        Arc::clone(&self.exclusive_vis),
+                        Arc::clone(&self.exclusive_error),
+                    )?;
+                    handle.seek_frame(pos_frame);
+                    handle.set_playing(was_playing);
+                    *self.exclusive.lock().unwrap() = Some(handle);
+                }
+                Ok(())
+            } else {
+                let resume_pos = {
+                    let mut ex = self.exclusive.lock().unwrap();
+                    let pos = ex.as_ref().map(|h| h.position_frame());
+                    *ex = None;
+                    pos
+                };
+                if let Some(pos) = resume_pos {
+                    let mut st = self.state.lock().unwrap();
+                    st.frame_pos = pos as f64;
+                }
+                Ok(())
+            }
+        }
+
+        #[cfg(not(windows))]
+        {
+            if enabled {
+                Err("WASAPI Exclusive Bit-Perfect is only available on Windows".to_string())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
     pub fn load_file(&self, path: &Path) -> Result<(), String> {
-        let (samples, sample_rate, source_channels) = decode_to_stereo_f32(path)?;
+        let (raw, sample_rate, source_channels) = decode_track(path)?;
+        let bit_depth = raw.bit_depth();
+        let f32_samples = raw.to_stereo_f32();
+        let raw_arc = Arc::new(raw);
+        *self.raw_pcm.lock().unwrap() = Some(Arc::clone(&raw_arc));
+        *self.exclusive_error.lock().unwrap() = None;
+
+        let want_exclusive = *self.bit_perfect.lock().unwrap();
+
+        #[cfg(windows)]
+        {
+            *self.exclusive.lock().unwrap() = None;
+            if want_exclusive {
+                let mut st = self.state.lock().unwrap();
+                st.samples = f32_samples;
+                st.sample_rate = sample_rate;
+                st.bit_depth = bit_depth;
+                st.source_channels = source_channels;
+                st.frame_pos = 0.0;
+                st.finished = false;
+                st.playing = false;
+                drop(st);
+
+                let handle = ExclusiveHandle::start(
+                    raw_arc,
+                    sample_rate,
+                    Arc::clone(&self.exclusive_vis),
+                    Arc::clone(&self.exclusive_error),
+                )?;
+                *self.exclusive.lock().unwrap() = Some(handle);
+                return Ok(());
+            }
+        }
+
+        #[cfg(not(windows))]
+        let _ = want_exclusive;
+
         let mut st = self.state.lock().unwrap();
-        st.samples = samples;
+        st.samples = f32_samples;
         st.sample_rate = sample_rate;
+        st.bit_depth = bit_depth;
         st.source_channels = source_channels;
         st.frame_pos = 0.0;
         st.finished = false;
@@ -170,6 +322,16 @@ impl Player {
     }
 
     pub fn set_playing(&self, playing: bool) {
+        #[cfg(windows)]
+        if let Some(ex) = self.exclusive.lock().unwrap().as_ref() {
+            if playing && ex.is_finished() {
+                ex.seek_frame(0);
+            }
+            ex.set_playing(playing);
+            self.state.lock().unwrap().playing = playing;
+            return;
+        }
+
         let mut st = self.state.lock().unwrap();
         if playing && st.finished {
             st.frame_pos = 0.0;
@@ -179,6 +341,12 @@ impl Player {
     }
 
     pub fn is_playing(&self) -> bool {
+        #[cfg(windows)]
+        if let Some(ex) = self.exclusive.lock().unwrap().as_ref() {
+            if ex.is_finished() {
+                return false;
+            }
+        }
         self.state.lock().unwrap().playing
     }
 
@@ -207,22 +375,52 @@ impl Player {
         let target = (secs * st.sample_rate as f64).clamp(0.0, total_frames.saturating_sub(1) as f64);
         st.frame_pos = target;
         st.finished = false;
+
+        #[cfg(windows)]
+        if let Some(ex) = self.exclusive.lock().unwrap().as_ref() {
+            ex.seek_frame(target as u64);
+        }
     }
 
     pub fn info(&self) -> PlaybackInfo {
         let st = self.state.lock().unwrap();
         let total_frames = st.samples.len() / 2;
         let sr = st.sample_rate.max(1) as f64;
+        let mut position_secs = (st.frame_pos / sr).min(total_frames as f64 / sr);
+        let mut finished = st.finished;
+        let mut output_mode = "Shared mode (cpal)".to_string();
+        let mut is_exclusive_active = false;
+
+        #[cfg(windows)]
+        if let Some(ex) = self.exclusive.lock().unwrap().as_ref() {
+            position_secs = (ex.position_frame() as f64 / sr).min(total_frames as f64 / sr);
+            finished = ex.is_finished();
+            output_mode = ex.active_format.clone();
+            is_exclusive_active = true;
+        }
+
+        if let Some(err) = self.exclusive_error.lock().unwrap().as_ref() {
+            output_mode = format!("Exclusive error: {err}");
+        }
+
         PlaybackInfo {
             sample_rate: st.sample_rate,
+            bit_depth: st.bit_depth,
             source_channels: st.source_channels,
             duration_secs: total_frames as f64 / sr,
-            position_secs: (st.frame_pos / sr).min(total_frames as f64 / sr),
-            finished: st.finished,
+            position_secs,
+            finished,
+            output_mode,
+            is_exclusive_active,
         }
     }
 
     pub fn visualizer_samples(&self) -> [f32; VIS_SAMPLES] {
+        #[cfg(windows)]
+        if self.exclusive.lock().unwrap().is_some() {
+            return *self.exclusive_vis.lock().unwrap();
+        }
+
         let st = self.state.lock().unwrap();
         let mut out = [0.0; VIS_SAMPLES];
         let start = st.vis_write;
@@ -342,7 +540,7 @@ fn fill_buffer(
     }
 }
 
-pub fn decode_to_stereo_f32(path: &Path) -> Result<(Vec<f32>, u32, usize), String> {
+pub fn decode_track(path: &Path) -> Result<(RawPcm, u32, usize), String> {
     let file = File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
@@ -368,13 +566,16 @@ pub fn decode_to_stereo_f32(path: &Path) -> Result<(Vec<f32>, u32, usize), Strin
         .channels
         .map(|c| c.count())
         .unwrap_or(2);
+    let bits_hint = track.codec_params.bits_per_sample;
 
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| format!("Failed to create decoder: {e}"))?;
 
-    let mut out: Vec<f32> = Vec::new();
-    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    let mut out_pcm: Option<RawPcm> = None;
+    let mut buf_i16: Option<SampleBuffer<i16>> = None;
+    let mut buf_i32: Option<SampleBuffer<i32>> = None;
+    let mut buf_f32: Option<SampleBuffer<f32>> = None;
 
     loop {
         let packet = match format.next_packet() {
@@ -396,23 +597,71 @@ pub fn decode_to_stereo_f32(path: &Path) -> Result<(Vec<f32>, u32, usize), Strin
 
         let spec = *decoded.spec();
         let ch_count = spec.channels.count().max(1);
-        let buf = sample_buf.get_or_insert_with(|| {
-            SampleBuffer::<f32>::new(decoded.capacity() as u64, spec)
-        });
-        buf.copy_interleaved_ref(decoded);
-        let samples = buf.samples();
-        for frame in samples.chunks_exact(ch_count) {
-            let l = frame[0];
-            let r = if ch_count > 1 { frame[1] } else { l };
-            out.push(l);
-            out.push(r);
+
+        if out_pcm.is_none() {
+            out_pcm = Some(match &decoded {
+                AudioBufferRef::S16(_) | AudioBufferRef::U8(_) | AudioBufferRef::S8(_) => {
+                    RawPcm::Int16(Vec::new())
+                }
+                AudioBufferRef::S24(_) | AudioBufferRef::U24(_) => RawPcm::Int24(Vec::new()),
+                AudioBufferRef::S32(_) | AudioBufferRef::U32(_) => {
+                    if bits_hint == Some(24) {
+                        RawPcm::Int24(Vec::new())
+                    } else {
+                        RawPcm::Int32(Vec::new())
+                    }
+                }
+                AudioBufferRef::F32(_) | AudioBufferRef::F64(_) | AudioBufferRef::U16(_) => {
+                    RawPcm::Float32(Vec::new())
+                }
+            });
+        }
+
+        match out_pcm.as_mut().unwrap() {
+            RawPcm::Int16(out) => {
+                let buf = buf_i16.get_or_insert_with(|| {
+                    SampleBuffer::<i16>::new(decoded.capacity() as u64, spec)
+                });
+                buf.copy_interleaved_ref(decoded);
+                for frame in buf.samples().chunks_exact(ch_count) {
+                    let l = frame[0];
+                    let r = if ch_count > 1 { frame[1] } else { l };
+                    out.push(l);
+                    out.push(r);
+                }
+            }
+            RawPcm::Int24(out) | RawPcm::Int32(out) => {
+                let buf = buf_i32.get_or_insert_with(|| {
+                    SampleBuffer::<i32>::new(decoded.capacity() as u64, spec)
+                });
+                buf.copy_interleaved_ref(decoded);
+                for frame in buf.samples().chunks_exact(ch_count) {
+                    let l = frame[0];
+                    let r = if ch_count > 1 { frame[1] } else { l };
+                    out.push(l);
+                    out.push(r);
+                }
+            }
+            RawPcm::Float32(out) => {
+                let buf = buf_f32.get_or_insert_with(|| {
+                    SampleBuffer::<f32>::new(decoded.capacity() as u64, spec)
+                });
+                buf.copy_interleaved_ref(decoded);
+                for frame in buf.samples().chunks_exact(ch_count) {
+                    let l = frame[0];
+                    let r = if ch_count > 1 { frame[1] } else { l };
+                    out.push(l);
+                    out.push(r);
+                }
+            }
         }
     }
 
-    if out.is_empty() {
+    let pcm = out_pcm.ok_or_else(|| "File decoded to zero audio samples".to_string())?;
+    if pcm.total_frames() == 0 {
         return Err("File decoded to zero audio samples".to_string());
     }
-    Ok((out, sample_rate, source_channels))
+    Ok((pcm, sample_rate, source_channels))
 }
 
 pub fn scan_folder(root: &Path) -> Vec<Track> {

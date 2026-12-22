@@ -4,6 +4,8 @@ mod audio;
 mod dsp;
 mod lyrics;
 mod settings;
+#[cfg(windows)]
+mod wasapi_exclusive;
 
 use audio::{compute_spectrum_bars, is_supported_audio, scan_folder, Player, Track, VIS_SAMPLES};
 use dsp::{
@@ -60,7 +62,7 @@ fn apply_theme(ctx: &egui::Context) {
     visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x18, 0x24, 0x33);
     visuals.widgets.active.bg_fill = ICE_BLUE;
     visuals.selection.bg_fill = Color32::from_rgb(0x18, 0x4A, 0x62);
-    visuals.selection.stroke = Stroke::new(1.0, ICE_BLUE);
+    visuals.selection.stroke = Stroke::new(1.0_f32, ICE_BLUE);
     ctx.set_visuals(visuals);
 }
 
@@ -85,6 +87,7 @@ struct ShyntaxApp {
     lyrics_source: Option<String>,
     lyrics_lines: Vec<LyricLine>,
     show_lyrics: bool,
+    bit_perfect: bool,
 }
 
 impl ShyntaxApp {
@@ -95,6 +98,14 @@ impl ShyntaxApp {
         player.set_speed(loaded.speed);
         player.set_pitch_semitones(loaded.pitch_semitones);
         player.set_dsp(loaded.dsp.clone());
+        let mut bit_perfect = loaded.bit_perfect;
+        let mut bp_err = None;
+        if bit_perfect {
+            if let Err(err) = player.set_bit_perfect(true) {
+                bp_err = Some(err);
+                bit_perfect = false;
+            }
+        }
 
         let folder_path = PathBuf::from(loaded.folder.trim());
         let tracks = if folder_path.is_dir() {
@@ -103,10 +114,11 @@ impl ShyntaxApp {
             Vec::new()
         };
 
-        let status = match &player.output_error {
-            Some(err) => format!("Audio output unavailable: {err}"),
-            None if !tracks.is_empty() => format!("Loaded {} audio tracks", tracks.len()),
-            None => "Enter a music folder path and click Scan".to_string(),
+        let status = match (bp_err, &player.output_error) {
+            (Some(err), _) => format!("Bit-Perfect unavailable: {err}"),
+            (None, Some(err)) => format!("Audio output unavailable: {err}"),
+            (None, None) if !tracks.is_empty() => format!("Loaded {} audio tracks", tracks.len()),
+            (None, None) => "Enter a music folder path and click Scan".to_string(),
         };
 
         let pre_mute_volume = loaded.volume.max(0.5);
@@ -131,6 +143,7 @@ impl ShyntaxApp {
             lyrics_source: None,
             lyrics_lines: Vec::new(),
             show_lyrics: false,
+            bit_perfect,
         }
     }
 
@@ -141,6 +154,7 @@ impl ShyntaxApp {
             speed: self.speed,
             pitch_semitones: self.pitch_semitones,
             band_view_31: self.band_view_31,
+            bit_perfect: self.bit_perfect,
             selected_preset: self.selected_preset.clone(),
             dsp: self.dsp.clone(),
             custom_presets: self.custom_presets.clone(),
@@ -448,8 +462,8 @@ impl eframe::App for ShyntaxApp {
                             let (title, ext) = self
                                 .current_index
                                 .and_then(|i| self.tracks.get(i))
-                                .map(|t| (t.title.as_str(), t.ext.as_str()))
-                                .unwrap_or(("No track loaded", "—"));
+                                .map(|t| (t.title.clone(), t.ext.clone()))
+                                .unwrap_or_else(|| ("No track loaded".to_string(), "—".to_string()));
                             ui.horizontal(|ui| {
                                 ui.vertical(|ui| {
                                     ui.label(
@@ -459,20 +473,57 @@ impl eframe::App for ShyntaxApp {
                                             .size(10.0),
                                     );
                                     ui.label(
-                                        RichText::new(title)
+                                        RichText::new(&title)
                                             .color(Color32::WHITE)
                                             .strong()
                                             .size(20.0),
                                     );
                                     let fmt_info = if self.current_index.is_some() {
                                         format!(
-                                            "{ext} • {} Hz • {} ch",
-                                            info.sample_rate, info.source_channels
+                                            "{ext} • {} Hz • {}-bit • {} ch",
+                                            info.sample_rate, info.bit_depth, info.source_channels
                                         )
                                     } else {
                                         "Select a track from the library".to_string()
                                     };
                                     ui.label(RichText::new(fmt_info).color(MUTED).size(12.0));
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                                    ui.vertical(|ui| {
+                                        let prev = self.bit_perfect;
+                                        let bp_label =
+                                            RichText::new("Bit-Perfect (WASAPI Exclusive)")
+                                                .color(if prev { ICE_BLUE } else { MUTED })
+                                                .strong();
+                                        if ui.checkbox(&mut self.bit_perfect, bp_label).changed()
+                                            && self.bit_perfect != prev
+                                        {
+                                            match self.player.set_bit_perfect(self.bit_perfect) {
+                                                Ok(()) => {
+                                                    self.status = if self.bit_perfect {
+                                                        "Bit-Perfect enabled (bypasses volume, speed, pitch & DSP)".to_string()
+                                                    } else {
+                                                        "Switched to Shared mode (cpal + DSP)".to_string()
+                                                    };
+                                                }
+                                                Err(err) => {
+                                                    self.bit_perfect = false;
+                                                    self.status = format!("Bit-Perfect failed: {err}");
+                                                }
+                                            }
+                                            self.persist_settings();
+                                        }
+                                        let badge_color = if info.is_exclusive_active {
+                                            ICE_BLUE
+                                        } else {
+                                            MUTED
+                                        };
+                                        ui.label(
+                                            RichText::new(&info.output_mode)
+                                                .color(badge_color)
+                                                .size(11.0),
+                                        );
+                                    });
                                 });
                             });
 
@@ -512,59 +563,66 @@ impl eframe::App for ShyntaxApp {
                                     )
                                     .clicked()
                                 {
-                                    if self.current_index.is_none() && !self.tracks.is_empty() {
-                                        self.play_index(0);
-                                    } else {
-                                        self.player.set_playing(!playing);
-                                    }
+                                    self.toggle_play();
                                 }
                                 if ui.button("Next ⏭").clicked() {
                                     self.play_next();
                                 }
                                 ui.separator();
-                                ui.label(RichText::new("Vol").color(MUTED));
-                                if ui
-                                    .add(
-                                        Slider::new(&mut self.volume, 0.0..=1.0)
-                                            .fixed_decimals(2),
-                                    )
-                                    .changed()
-                                {
-                                    self.player.set_volume(self.volume);
+                                ui.add_enabled_ui(!self.bit_perfect, |ui| {
+                                    ui.label(RichText::new("Vol").color(MUTED));
+                                    if ui
+                                        .add(
+                                            Slider::new(&mut self.volume, 0.0..=1.0)
+                                                .fixed_decimals(2),
+                                        )
+                                        .changed()
+                                    {
+                                        self.player.set_volume(self.volume);
+                                    }
+                                });
+                                if self.bit_perfect {
+                                    ui.label(
+                                        RichText::new("(HW vol / DAC)")
+                                            .color(ICE_BLUE)
+                                            .size(11.0),
+                                    );
                                 }
                             });
 
                             ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Speed").color(MUTED));
-                                if ui
-                                    .add(
-                                        Slider::new(&mut self.speed, 0.5..=2.0)
-                                            .suffix("×")
-                                            .fixed_decimals(2),
-                                    )
-                                    .changed()
-                                {
-                                    self.player.set_speed(self.speed);
-                                }
-                                ui.separator();
-                                ui.label(RichText::new("Pitch (varispeed)").color(MUTED));
-                                if ui
-                                    .add(
-                                        Slider::new(&mut self.pitch_semitones, -12.0..=12.0)
-                                            .suffix(" st")
-                                            .step_by(1.0),
-                                    )
-                                    .changed()
-                                {
-                                    self.player.set_pitch_semitones(self.pitch_semitones);
-                                }
-                                if ui.button("Reset").clicked() {
-                                    self.speed = 1.0;
-                                    self.pitch_semitones = 0.0;
-                                    self.player.set_speed(1.0);
-                                    self.player.set_pitch_semitones(0.0);
-                                }
+                            ui.add_enabled_ui(!self.bit_perfect, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Speed").color(MUTED));
+                                    if ui
+                                        .add(
+                                            Slider::new(&mut self.speed, 0.5..=2.0)
+                                                .suffix("×")
+                                                .fixed_decimals(2),
+                                        )
+                                        .changed()
+                                    {
+                                        self.player.set_speed(self.speed);
+                                    }
+                                    ui.separator();
+                                    ui.label(RichText::new("Pitch (varispeed)").color(MUTED));
+                                    if ui
+                                        .add(
+                                            Slider::new(&mut self.pitch_semitones, -12.0..=12.0)
+                                                .suffix(" st")
+                                                .step_by(1.0),
+                                        )
+                                        .changed()
+                                    {
+                                        self.player.set_pitch_semitones(self.pitch_semitones);
+                                    }
+                                    if ui.button("Reset").clicked() {
+                                        self.speed = 1.0;
+                                        self.pitch_semitones = 0.0;
+                                        self.player.set_speed(1.0);
+                                        self.player.set_pitch_semitones(0.0);
+                                    }
+                                });
                             });
                         });
 
@@ -916,7 +974,7 @@ fn draw_eq_curve(ui: &mut egui::Ui, bands: &[f32; BAND_COUNT], view_31: bool) {
         let y = rect.top() + rect.height() * (i as f32 / 4.0);
         painter.line_segment(
             [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
-            Stroke::new(1.0, Color32::from_white_alpha(20)),
+            Stroke::new(1.0_f32, Color32::from_white_alpha(20)),
         );
     }
 
@@ -944,7 +1002,7 @@ fn draw_eq_curve(ui: &mut egui::Ui, bands: &[f32; BAND_COUNT], view_31: bool) {
             Pos2::new(x, y)
         })
         .collect();
-    painter.add(egui::Shape::line(pts, Stroke::new(2.2, ICE_BLUE)));
+    painter.add(egui::Shape::line(pts, Stroke::new(2.2_f32, ICE_BLUE)));
 }
 
 fn draw_visualizer(
@@ -972,7 +1030,7 @@ fn draw_visualizer(
                     Pos2::new(inner.left(), inner.center().y),
                     Pos2::new(inner.right(), inner.center().y),
                 ],
-                Stroke::new(1.0, Color32::from_white_alpha(20)),
+                Stroke::new(1.0_f32, Color32::from_white_alpha(20)),
             );
             let pts: Vec<Pos2> = samples
                 .iter()
@@ -983,7 +1041,7 @@ fn draw_visualizer(
                     Pos2::new(x, y)
                 })
                 .collect();
-            painter.add(egui::Shape::line(pts, Stroke::new(1.8, ICE_BLUE)));
+            painter.add(egui::Shape::line(pts, Stroke::new(1.8_f32, ICE_BLUE)));
         }
         VisualizerMode::Spectrum => {
             let mut target = [0.0_f32; VIS_BARS];
