@@ -27,7 +27,15 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Run unit tests
-        run: cargo test
+        shell: pwsh
+        run: |
+          cargo test --message-format=short 2>&1 | Tee-Object -Variable out
+          if ($LASTEXITCODE -ne 0) {
+            $out | Where-Object { $_ -match 'error(\[E\d+\])?:' } | Select-Object -First 15 | ForEach-Object {
+              Write-Output "::error::$_"
+            }
+            exit $LASTEXITCODE
+          }
 
       - name: Build release executable
         run: cargo build --release
