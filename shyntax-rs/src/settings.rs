@@ -11,6 +11,7 @@ pub struct AppSettings {
     pub speed: f32,
     pub pitch_semitones: f32,
     pub band_view_31: bool,
+    pub bit_perfect: bool,
     pub selected_preset: String,
     pub dsp: DspParams,
     pub custom_presets: Vec<(String, [f32; BAND_COUNT])>,
@@ -31,6 +32,7 @@ impl Default for AppSettings {
             speed: 1.0,
             pitch_semitones: 0.0,
             band_view_31: true,
+            bit_perfect: false,
             selected_preset: "Flat".to_string(),
             dsp: DspParams::default(),
             custom_presets: Vec::new(),
@@ -131,6 +133,7 @@ pub fn serialize(s: &AppSettings) -> String {
         s.pitch_semitones.clamp(-12.0, 12.0)
     ));
     out.push_str(&format!("band_view_31={}\n", s.band_view_31));
+    out.push_str(&format!("bit_perfect={}\n", s.bit_perfect));
     out.push_str(&format!("selected_preset={preset}\n"));
     out.push_str(&format!("eq_enabled={}\n", s.dsp.eq_enabled));
     out.push_str(&format!("limiter_enabled={}\n", s.dsp.limiter_enabled));
@@ -215,6 +218,11 @@ pub fn parse(text: &str) -> AppSettings {
             "band_view_31" => {
                 if let Ok(v) = val.parse::<bool>() {
                     s.band_view_31 = v;
+                }
+            }
+            "bit_perfect" => {
+                if let Ok(v) = val.parse::<bool>() {
+                    s.bit_perfect = v;
                 }
             }
             "selected_preset" => {
