@@ -263,8 +263,8 @@ fn run_exclusive(
     frame_idx += init_frames;
     if buffer_frames > 0 {
         let _ = render_client.write_to_device(
-            buffer_frames as u32,
             &byte_buf[..buffer_frames * bytes_per_frame],
+            None,
         );
     }
 
@@ -324,7 +324,7 @@ fn run_exclusive(
             }
         }
 
-        let _ = render_client.write_to_device(avail as u32, &byte_buf[..chunk_bytes]);
+        let _ = render_client.write_to_device(&byte_buf[..chunk_bytes], None);
     }
 
     let _ = audio_client.stop_stream();
