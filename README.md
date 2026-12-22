@@ -4,20 +4,16 @@ A native Android music player built with Kotlin, Jetpack Compose and AndroidX Me
 
 ## Download
 
-**[Shyntax Audio Android v2.0.0-beta.2 — GitHub Release](https://github.com/PedjoeangSolo/shyntax-audio/releases/tag/v2.0.0-beta.2)** is the newest Android build. The earlier beta.1 release ships two APKs (Rust and Kotlin), because the new engine is still a beta and you shouldn't have to take my word for it. There is also a separate **Shyntax Audio Desktop (Rust, Windows)** line — see the [releases page](https://github.com/PedjoeangSolo/shyntax-audio/releases) for `shyntax-rs.exe` builds; this README describes the Android app.
+**[Shyntax Audio Android v2.0.0-beta.2 — GitHub Release](https://github.com/PedjoeangSolo/shyntax-audio/releases/tag/v2.0.0-beta.2)**
 
-| | Rust 2.0.0-beta.2 | Kotlin 1.6.0 |
-|---|---|---|
-| File | `Shyntax-Audio-Android-2.0.0-beta.2.apk` | `Shyntax-Audio-Kotlin-1.6.0.apk` |
-| versionCode | 22 | 20 |
-| Status | Prerelease / beta | Phone-tested by the developer |
-| DSP | Legacy, Native (Rust) or Bypass, switchable live | Android/Kotlin effects only |
-| Pick this if | You want the real biquad EQ, the resampler, the Sound Engine screen and metadata recovery | You want the older path that has already passed a phone test |
+| | Rust 2.0.0-beta.2 |
+|---|---|
+| File | `Shyntax-Audio-Android-2.0.0-beta.2.apk` |
+| versionCode | 22 |
+| Status | Prerelease / beta |
+| DSP | Legacy, Native (Rust) or Bypass, switchable live |
 
-### Two version-number warnings
-
-- **You can't downgrade in place.** The Rust beta is versionCode 22 and the Kotlin build is 20, so Android will refuse to install Kotlin over Rust. If you want to go back, export a backup first, uninstall, then install the Kotlin APK.
-- **The old release label doesn't match the app.** An earlier GitHub release was labelled `v1.9.0.part4`, while the Kotlin APK itself reports 1.6.0 in its manifest. The label and the app's `versionName` never lined up. We didn't relabel the APK to make it look tidy — the number Android actually cares about is the versionCode, and those are 20 and 22 as shown above.
+Older releases were removed on 22 December 2026; beta.2 is the only published build. Android refuses in-place downgrades to lower versionCodes, so export a backup before uninstalling if you ever need to go back.
 
 ## What's new in 2.0
 
@@ -72,8 +68,8 @@ APE and DSD/DSF/DFF aren't supported.
 
 The full history lives in [CHANGELOG.md](CHANGELOG.md). The short version:
 
-- **2.0.0-beta.1** — opt-in Rust DSP engine, resampler, Sound Engine and Diagnostics, metadata recovery, full library cache, three native ABIs. Prerelease.
-- **1.6.0** — reworked Now Playing around large square artwork, denser library with two-column album/artist browsing, embedded artwork thumbnails. The Kotlin APK in the current release also carries the library-cache fix, so the list no longer disappears on reopen.
+- **2.0.0-beta.2** — current prerelease: opt-in Rust DSP engine, resampler, Sound Engine and Diagnostics, metadata recovery, full library cache, three native ABIs, plus the beta.1 phone-test fixes (hi-res float DSP chain, cover recovery, theme modes).
+- **1.6.0** — reworked Now Playing around large square artwork, denser library with two-column album/artist browsing, embedded artwork thumbnails. The library-cache fix means the list no longer disappears on reopen.
 - **1.3–1.5** — Hi-Fi UI refreshes, responsive player layout, FFmpeg ALAC decoding.
 - **1.0–1.2** — automatic MediaStore scanning, recently played, A–B repeat.
 - **0.6–0.9** — visualizer, lyrics and tempo/pitch, Hi-Res metadata and USB output detection, ZIP backup/restore and the launcher icon. Those milestones were tested on the developer's phone at the time.
