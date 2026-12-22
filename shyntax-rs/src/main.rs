@@ -89,6 +89,9 @@ struct ShyntaxApp {
     lyrics_lines: Vec<LyricLine>,
     show_lyrics: bool,
     last_active_lyric: Option<usize>,
+    lyrics_status: String,
+    lyrics_rx: Option<std::sync::mpsc::Receiver<Result<(String, Vec<LyricLine>), String>>>,
+    lyrics_fetching: bool,
     bit_perfect: bool,
     output_device: String,
     output_devices: Vec<String>,
@@ -159,6 +162,9 @@ impl ShyntaxApp {
             lyrics_lines: Vec::new(),
             show_lyrics: false,
             last_active_lyric: None,
+            lyrics_status: String::new(),
+            lyrics_rx: None,
+            lyrics_fetching: false,
             bit_perfect,
             output_device: loaded.output_device,
             output_devices,
@@ -224,6 +230,9 @@ impl ShyntaxApp {
                     }
                 }
                 self.last_active_lyric = None;
+                self.lyrics_status.clear();
+                self.lyrics_rx = None;
+                self.lyrics_fetching = false;
                 self.status = format!("Playing {}", track.title);
             }
             Err(err) => {
@@ -403,6 +412,32 @@ impl ShyntaxApp {
 impl eframe::App for ShyntaxApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let info = self.player.info();
+        if let Some(rx) = &self.lyrics_rx {
+            match rx.try_recv() {
+                Ok(Ok((name, lines))) => {
+                    self.lyrics_source = Some(name);
+                    self.lyrics_lines = lines;
+                    self.last_active_lyric = None;
+                    self.show_lyrics = true;
+                    self.lyrics_status = "Lirik online ditemukan & disimpan.".to_string();
+                    self.lyrics_rx = None;
+                    self.lyrics_fetching = false;
+                }
+                Ok(Err(msg)) => {
+                    self.lyrics_status = msg;
+                    self.lyrics_rx = None;
+                    self.lyrics_fetching = false;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.lyrics_status = "Gagal mengambil lirik online.".to_string();
+                    self.lyrics_rx = None;
+                    self.lyrics_fetching = false;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
+            }
+        }
         if info.finished && self.current_index.is_some() {
             self.handle_track_finished();
         }
@@ -869,8 +904,49 @@ impl eframe::App for ShyntaxApp {
                                     if ui.small_button(label).clicked() {
                                         self.show_lyrics = !self.show_lyrics;
                                     }
+                                    let fetch_label = if self.lyrics_fetching {
+                                        "Mencari…"
+                                    } else {
+                                        "Cari Online"
+                                    };
+                                    let can_fetch =
+                                        self.current_index.is_some() && !self.lyrics_fetching;
+                                    if ui
+                                        .add_enabled(can_fetch, egui::Button::new(fetch_label).small())
+                                        .clicked()
+                                    {
+                                        if let Some(idx) = self.current_index {
+                                            if let Some(track) = self.tracks.get(idx).cloned() {
+                                                let artist = info.artist.clone();
+                                                let album = info.album.clone();
+                                                let duration_secs = info.duration_secs;
+                                                let (tx, rx) = std::sync::mpsc::channel();
+                                                std::thread::spawn(move || {
+                                                    let res = lyrics::fetch_online_and_save(
+                                                        &track.path,
+                                                        &track.title,
+                                                        &artist,
+                                                        &album,
+                                                        duration_secs,
+                                                    );
+                                                    let _ = tx.send(res);
+                                                });
+                                                self.lyrics_rx = Some(rx);
+                                                self.lyrics_fetching = true;
+                                                self.show_lyrics = true;
+                                                self.lyrics_status =
+                                                    "Mencari lirik online…".to_string();
+                                            }
+                                        }
+                                    }
                                 });
                             });
+                            if !self.lyrics_status.is_empty() {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(&self.lyrics_status).color(MUTED).size(11.0),
+                                );
+                            }
                             if self.show_lyrics {
                                 ui.add_space(6.0);
                                 if self.lyrics_lines.is_empty() {

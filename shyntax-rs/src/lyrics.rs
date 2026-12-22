@@ -135,6 +135,180 @@ fn is_metadata_tag(tag: &str) -> bool {
     )
 }
 
+fn clean_query(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    for ch in value.chars() {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            _ if paren_depth == 0 && bracket_depth == 0 => out.push(ch),
+            _ => out.push(' '),
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Extract and unescape a JSON string field value (e.g. "syncedLyrics") without a JSON crate.
+pub fn extract_json_string(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let start = json.find(&needle)?;
+    let rest = json[start + needle.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                        }
+                    }
+                }
+                other => out.push(other),
+            },
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+fn http_get(url: &str) -> Option<String> {
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args([
+        "-s",
+        "-f",
+        "-L",
+        "--max-time",
+        "10",
+        "-A",
+        "ShyntaxAudio/1.6 (https://github.com/PedjoeangSolo/shyntax-audio)",
+        url,
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
+}
+
+/// Fetch lyrics from LRCLIB (free, no API key) and save as a sidecar .lrc / .txt file.
+/// Matches Android MainActivity.kt behavior using built-in curl (zero TLS crates).
+pub fn fetch_online_and_save(
+    audio_path: &Path,
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_secs: f64,
+) -> Result<(String, Vec<LyricLine>), String> {
+    let title_q = clean_query(title);
+    let artist_q = clean_query(artist);
+    let album_q = clean_query(album);
+    if title_q.is_empty() {
+        return Err("Empty track title".to_string());
+    }
+    let dur = duration_secs.max(0.0).round() as u64;
+
+    // 1) Exact lookup via /api/get
+    let get_url = format!(
+        "https://lrclib.net/api/get?artist_name={}&track_name={}&album_name={}&duration={dur}",
+        url_encode(&artist_q),
+        url_encode(&title_q),
+        url_encode(&album_q),
+    );
+    let mut found: Option<(String, bool)> = None;
+    if let Some(body) = http_get(&get_url) {
+        if let Some(synced) = extract_json_string(&body, "syncedLyrics") {
+            if !synced.trim().is_empty() {
+                found = Some((synced, true));
+            }
+        }
+        if found.is_none() {
+            if let Some(plain) = extract_json_string(&body, "plainLyrics") {
+                if !plain.trim().is_empty() {
+                    found = Some((plain, false));
+                }
+            }
+        }
+    }
+
+    // 2) Fallback: /api/search
+    if found.is_none() {
+        let search_url = format!(
+            "https://lrclib.net/api/search?track_name={}&artist_name={}",
+            url_encode(&title_q),
+            url_encode(&artist_q),
+        );
+        if let Some(body) = http_get(&search_url) {
+            if let Some(synced) = extract_json_string(&body, "syncedLyrics") {
+                if !synced.trim().is_empty() {
+                    found = Some((synced, true));
+                }
+            }
+            if found.is_none() {
+                if let Some(plain) = extract_json_string(&body, "plainLyrics") {
+                    if !plain.trim().is_empty() {
+                        found = Some((plain, false));
+                    }
+                }
+            }
+        }
+    }
+
+    let Some((raw_lyrics, is_synced)) = found else {
+        return Err("Lirik online tidak ditemukan untuk lagu ini.".to_string());
+    };
+    let lines = parse_lyrics(&raw_lyrics);
+    if lines.is_empty() {
+        return Err("Lirik online kosong.".to_string());
+    }
+
+    let ext = if is_synced { "lrc" } else { "txt" };
+    let sidecar = audio_path.with_extension(ext);
+    let _ = fs::write(&sidecar, &raw_lyrics);
+    let name = sidecar
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("online")
+        .to_string();
+    Ok((name, lines))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,5 +375,16 @@ mod tests {
         assert!((lines[0].time_secs.unwrap() - 0.0).abs() < 1e-6);
         assert_eq!(lines[1].text, "Line A");
         assert!((lines[1].time_secs.unwrap() - 9.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn extracts_json_string_and_cleans_query() {
+        let json = r#"{"id":1,"plainLyrics":null,"syncedLyrics":"[00:01.00]Hello \"world\"\n[00:02.00]Line 2"}"#;
+        assert_eq!(extract_json_string(json, "plainLyrics"), None);
+        assert_eq!(
+            extract_json_string(json, "syncedLyrics").as_deref(),
+            Some("[00:01.00]Hello \"world\"\n[00:02.00]Line 2")
+        );
+        assert_eq!(clean_query("My Song (Remastered) [FLAC]"), "My Song");
     }
 }
