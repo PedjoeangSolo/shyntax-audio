@@ -12,6 +12,10 @@ pub struct AppSettings {
     pub pitch_semitones: f32,
     pub band_view_31: bool,
     pub bit_perfect: bool,
+    pub output_device: String,
+    pub shuffle: bool,
+    pub repeat_mode: u8, // 0=Off, 1=All, 2=One
+    pub favorites: Vec<String>,
     pub selected_preset: String,
     pub dsp: DspParams,
     pub custom_presets: Vec<(String, [f32; BAND_COUNT])>,
@@ -33,6 +37,10 @@ impl Default for AppSettings {
             pitch_semitones: 0.0,
             band_view_31: true,
             bit_perfect: false,
+            output_device: String::new(),
+            shuffle: false,
+            repeat_mode: 1, // All
+            favorites: Vec::new(),
             selected_preset: "Flat".to_string(),
             dsp: DspParams::default(),
             custom_presets: Vec::new(),
@@ -134,6 +142,10 @@ pub fn serialize(s: &AppSettings) -> String {
     ));
     out.push_str(&format!("band_view_31={}\n", s.band_view_31));
     out.push_str(&format!("bit_perfect={}\n", s.bit_perfect));
+    let dev = s.output_device.replace(['\r', '\n'], "");
+    out.push_str(&format!("output_device={dev}\n"));
+    out.push_str(&format!("shuffle={}\n", s.shuffle));
+    out.push_str(&format!("repeat_mode={}\n", s.repeat_mode.min(2)));
     out.push_str(&format!("selected_preset={preset}\n"));
     out.push_str(&format!("eq_enabled={}\n", s.dsp.eq_enabled));
     out.push_str(&format!("limiter_enabled={}\n", s.dsp.limiter_enabled));
@@ -158,6 +170,12 @@ pub fn serialize(s: &AppSettings) -> String {
         s.dsp.loudness_pct.clamp(0.0, 100.0)
     ));
     out.push_str(&format!("bands_db={}\n", format_bands(&s.dsp.bands_db)));
+    for fav in &s.favorites {
+        let clean = fav.replace(['\r', '\n'], "");
+        if !clean.is_empty() {
+            out.push_str(&format!("favorite={clean}\n"));
+        }
+    }
     for (name, bands) in &s.custom_presets {
         let clean = sanitize_preset_name(name);
         if !clean.is_empty() {
@@ -223,6 +241,22 @@ pub fn parse(text: &str) -> AppSettings {
             "bit_perfect" => {
                 if let Ok(v) = val.parse::<bool>() {
                     s.bit_perfect = v;
+                }
+            }
+            "output_device" => s.output_device = val.to_string(),
+            "shuffle" => {
+                if let Ok(v) = val.parse::<bool>() {
+                    s.shuffle = v;
+                }
+            }
+            "repeat_mode" => {
+                if let Ok(v) = val.parse::<u8>() {
+                    s.repeat_mode = v.min(2);
+                }
+            }
+            "favorite" => {
+                if !val.is_empty() && !s.favorites.iter().any(|f| f == val) {
+                    s.favorites.push(val.to_string());
                 }
             }
             "selected_preset" => {

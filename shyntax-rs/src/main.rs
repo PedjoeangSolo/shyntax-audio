@@ -88,17 +88,31 @@ struct ShyntaxApp {
     lyrics_source: Option<String>,
     lyrics_lines: Vec<LyricLine>,
     show_lyrics: bool,
+    last_active_lyric: Option<usize>,
     bit_perfect: bool,
+    output_device: String,
+    output_devices: Vec<String>,
+    shuffle: bool,
+    repeat_mode: u8, // 0=Off, 1=All, 2=One
+    favorites: Vec<String>,
+    show_favorites_only: bool,
 }
 
 impl ShyntaxApp {
     fn new() -> Self {
         let loaded = settings::load();
+        let output_devices = audio::list_output_devices();
         let player = Player::new();
         player.set_volume(loaded.volume);
         player.set_speed(loaded.speed);
         player.set_pitch_semitones(loaded.pitch_semitones);
         player.set_dsp(loaded.dsp.clone());
+        let mut dev_err = None;
+        if !loaded.output_device.is_empty() {
+            if let Err(err) = player.set_output_device(Some(loaded.output_device.clone())) {
+                dev_err = Some(err);
+            }
+        }
         let mut bit_perfect = loaded.bit_perfect;
         let mut bp_err = None;
         if bit_perfect {
@@ -115,8 +129,8 @@ impl ShyntaxApp {
             Vec::new()
         };
 
-        let status = match (bp_err, &player.output_error) {
-            (Some(err), _) => format!("Bit-Perfect unavailable: {err}"),
+        let status = match (bp_err.or(dev_err), &player.output_error) {
+            (Some(err), _) => format!("Audio setup warning: {err}"),
             (None, Some(err)) => format!("Audio output unavailable: {err}"),
             (None, None) if !tracks.is_empty() => format!("Loaded {} audio tracks", tracks.len()),
             (None, None) => "Enter a music folder path and click Scan".to_string(),
@@ -144,7 +158,14 @@ impl ShyntaxApp {
             lyrics_source: None,
             lyrics_lines: Vec::new(),
             show_lyrics: false,
+            last_active_lyric: None,
             bit_perfect,
+            output_device: loaded.output_device,
+            output_devices,
+            shuffle: loaded.shuffle,
+            repeat_mode: loaded.repeat_mode,
+            favorites: loaded.favorites,
+            show_favorites_only: false,
         }
     }
 
@@ -156,6 +177,10 @@ impl ShyntaxApp {
             pitch_semitones: self.pitch_semitones,
             band_view_31: self.band_view_31,
             bit_perfect: self.bit_perfect,
+            output_device: self.output_device.clone(),
+            shuffle: self.shuffle,
+            repeat_mode: self.repeat_mode,
+            favorites: self.favorites.clone(),
             selected_preset: self.selected_preset.clone(),
             dsp: self.dsp.clone(),
             custom_presets: self.custom_presets.clone(),
@@ -217,15 +242,49 @@ impl ShyntaxApp {
         self.play_index(prev);
     }
 
+    fn pick_next_index(&self) -> Option<usize> {
+        let len = self.tracks.len();
+        if len == 0 {
+            return None;
+        }
+        if self.shuffle && len > 1 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos() as usize)
+                .unwrap_or(1);
+            let cur = self.current_index.unwrap_or(0);
+            let offset = 1 + (nanos % (len - 1));
+            return Some((cur + offset) % len);
+        }
+        match self.current_index {
+            Some(i) if i + 1 < len => Some(i + 1),
+            Some(_) if self.repeat_mode == 1 => Some(0), // Repeat All
+            None => Some(0),
+            Some(_) => None, // Repeat Off at end
+        }
+    }
+
     fn play_next(&mut self) {
-        if self.tracks.is_empty() {
+        if let Some(next) = self.pick_next_index() {
+            self.play_index(next);
+        }
+    }
+
+    fn handle_track_finished(&mut self) {
+        let Some(cur) = self.current_index else {
+            return;
+        };
+        if self.repeat_mode == 2 {
+            // Repeat One
+            self.player.seek_secs(0.0);
+            self.player.set_playing(true);
             return;
         }
-        let next = match self.current_index {
-            Some(i) => (i + 1) % self.tracks.len(),
-            None => 0,
-        };
-        self.play_index(next);
+        if let Some(next) = self.pick_next_index() {
+            if next != cur || self.repeat_mode == 1 {
+                self.play_index(next);
+            }
+        }
     }
 
     fn sync_dsp(&self) {
@@ -343,8 +402,8 @@ impl ShyntaxApp {
 impl eframe::App for ShyntaxApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let info = self.player.info();
-        if info.finished && self.current_index.is_some() && self.tracks.len() > 1 {
-            self.play_next();
+        if info.finished && self.current_index.is_some() {
+            self.handle_track_finished();
         }
         self.handle_shortcuts(ctx, info.position_secs, info.duration_secs);
         self.handle_dropped_files(ctx);
@@ -411,6 +470,20 @@ impl eframe::App for ShyntaxApp {
                             .color(MUTED)
                             .size(11.0),
                     );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .selectable_label(self.show_favorites_only, "★ Favs")
+                            .clicked()
+                        {
+                            self.show_favorites_only = true;
+                        }
+                        if ui
+                            .selectable_label(!self.show_favorites_only, "All")
+                            .clicked()
+                        {
+                            self.show_favorites_only = false;
+                        }
+                    });
                 });
                 ui.add_space(4.0);
                 ui.add(
@@ -422,28 +495,52 @@ impl eframe::App for ShyntaxApp {
 
                 let needle = self.search.to_lowercase();
                 let mut clicked = None;
+                let mut toggle_fav: Option<String> = None;
                 ScrollArea::vertical().show(ui, |ui| {
                     for (i, track) in self.tracks.iter().enumerate() {
+                        let path_key = track.path.to_string_lossy().into_owned();
+                        let is_fav = self.favorites.iter().any(|f| f == &path_key);
+                        if self.show_favorites_only && !is_fav {
+                            continue;
+                        }
                         if !needle.is_empty() && !track.title.to_lowercase().contains(&needle) {
                             continue;
                         }
                         let active = self.current_index == Some(i);
                         let label = format!("{}  [{}]", track.title, track.ext);
-                        if ui
-                            .selectable_label(
-                                active,
-                                RichText::new(label).color(if active {
-                                    ICE_BLUE
-                                } else {
-                                    Color32::WHITE
-                                }),
-                            )
-                            .clicked()
-                        {
-                            clicked = Some(i);
-                        }
+                        ui.horizontal(|ui| {
+                            let star = if is_fav { "★" } else { "☆" };
+                            let star_color = if is_fav { ICE_BLUE } else { MUTED };
+                            if ui
+                                .small_button(RichText::new(star).color(star_color))
+                                .clicked()
+                            {
+                                toggle_fav = Some(path_key);
+                            }
+                            if ui
+                                .selectable_label(
+                                    active,
+                                    RichText::new(label).color(if active {
+                                        ICE_BLUE
+                                    } else {
+                                        Color32::WHITE
+                                    }),
+                                )
+                                .clicked()
+                            {
+                                clicked = Some(i);
+                            }
+                        });
                     }
                 });
+                if let Some(fav_path) = toggle_fav {
+                    if let Some(pos) = self.favorites.iter().position(|f| f == &fav_path) {
+                        self.favorites.remove(pos);
+                    } else {
+                        self.favorites.push(fav_path);
+                    }
+                    self.persist_settings();
+                }
                 if let Some(i) = clicked {
                     self.play_index(i);
                 }
@@ -479,6 +576,16 @@ impl eframe::App for ShyntaxApp {
                                             .strong()
                                             .size(20.0),
                                     );
+                                    if self.current_index.is_some()
+                                        && (!info.artist.is_empty() || !info.album.is_empty())
+                                    {
+                                        let meta_line = match (info.artist.is_empty(), info.album.is_empty()) {
+                                            (false, false) => format!("{} • {}", info.artist, info.album),
+                                            (false, true) => info.artist.clone(),
+                                            _ => info.album.clone(),
+                                        };
+                                        ui.label(RichText::new(meta_line).color(ICE_BLUE).size(12.5));
+                                    }
                                     let fmt_info = if self.current_index.is_some() {
                                         format!(
                                             "{ext} • {} Hz • {}-bit • {} ch",
@@ -524,6 +631,63 @@ impl eframe::App for ShyntaxApp {
                                                 .color(badge_color)
                                                 .size(11.0),
                                         );
+                                        ui.horizontal(|ui| {
+                                            let current_label = if self.output_device.is_empty() {
+                                                "System default".to_string()
+                                            } else {
+                                                self.output_device.clone()
+                                            };
+                                            let mut next_dev: Option<String> = None;
+                                            egui::ComboBox::from_id_salt("output_device_picker")
+                                                .selected_text(current_label)
+                                                .width(190.0)
+                                                .show_ui(ui, |ui| {
+                                                    if ui
+                                                        .selectable_label(
+                                                            self.output_device.is_empty(),
+                                                            "System default",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        next_dev = Some(String::new());
+                                                    }
+                                                    for name in &self.output_devices {
+                                                        if ui
+                                                            .selectable_label(
+                                                                &self.output_device == name,
+                                                                name,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            next_dev = Some(name.clone());
+                                                        }
+                                                    }
+                                                });
+                                            if ui.small_button("↻").on_hover_text("Refresh output devices").clicked() {
+                                                self.output_devices = audio::list_output_devices();
+                                            }
+                                            if let Some(chosen) = next_dev {
+                                                self.output_device = chosen.clone();
+                                                let arg = if chosen.is_empty() {
+                                                    None
+                                                } else {
+                                                    Some(chosen.clone())
+                                                };
+                                                match self.player.set_output_device(arg) {
+                                                    Ok(()) => {
+                                                        self.status = if chosen.is_empty() {
+                                                            "Output: System default".to_string()
+                                                        } else {
+                                                            format!("Output: {chosen}")
+                                                        };
+                                                    }
+                                                    Err(err) => {
+                                                        self.status = format!("Output switch failed: {err}");
+                                                    }
+                                                }
+                                                self.persist_settings();
+                                            }
+                                        });
                                     });
                                 });
                             });
@@ -568,6 +732,25 @@ impl eframe::App for ShyntaxApp {
                                 }
                                 if ui.button("Next ⏭").clicked() {
                                     self.play_next();
+                                }
+                                ui.separator();
+                                let shuf_text = if self.shuffle {
+                                    RichText::new("Shuffle ON").color(ICE_BLUE).strong()
+                                } else {
+                                    RichText::new("Shuffle").color(MUTED)
+                                };
+                                if ui.selectable_label(self.shuffle, shuf_text).clicked() {
+                                    self.shuffle = !self.shuffle;
+                                    self.persist_settings();
+                                }
+                                let rep_label = match self.repeat_mode {
+                                    0 => "Repeat: Off",
+                                    1 => "Repeat: All",
+                                    _ => "Repeat: One",
+                                };
+                                if ui.button(rep_label).clicked() {
+                                    self.repeat_mode = (self.repeat_mode + 1) % 3;
+                                    self.persist_settings();
                                 }
                                 ui.separator();
                                 ui.add_enabled_ui(!self.bit_perfect, |ui| {
@@ -702,6 +885,8 @@ impl eframe::App for ShyntaxApp {
                                         &self.lyrics_lines,
                                         info.position_secs,
                                     );
+                                    let should_scroll = active != self.last_active_lyric;
+                                    self.last_active_lyric = active;
                                     let mut seek_to = None;
                                     ScrollArea::vertical()
                                         .id_salt("lyrics_scroll")
@@ -720,8 +905,11 @@ impl eframe::App for ShyntaxApp {
                                                     RichText::new(text).color(MUTED)
                                                 };
                                                 if let Some(t) = line.time_secs {
-                                                    if ui.selectable_label(is_active, rich).clicked()
-                                                    {
+                                                    let resp = ui.selectable_label(is_active, rich);
+                                                    if is_active && should_scroll {
+                                                        resp.scroll_to_me(Some(Align::Center));
+                                                    }
+                                                    if resp.clicked() {
                                                         seek_to = Some(t);
                                                     }
                                                 } else {

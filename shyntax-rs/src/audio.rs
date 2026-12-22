@@ -15,7 +15,7 @@ use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
-use symphonia::core::meta::MetadataOptions;
+use symphonia::core::meta::{MetadataOptions, StandardTagKey};
 use symphonia::core::probe::Hint;
 
 const SUPPORTED_EXTS: &[&str] = &["mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "aif", "aiff"];
@@ -66,6 +66,35 @@ pub struct Track {
     pub ext: String,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct TrackMeta {
+    pub artist: String,
+    pub album: String,
+}
+
+pub fn list_output_devices() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        crate::wasapi_exclusive::list_output_devices()
+    }
+    #[cfg(not(windows))]
+    {
+        let host = cpal::default_host();
+        let Ok(devs) = host.output_devices() else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        for d in devs {
+            if let Ok(name) = d.name() {
+                if !name.is_empty() && !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        names
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PlaybackInfo {
     pub sample_rate: u32,
@@ -76,6 +105,8 @@ pub struct PlaybackInfo {
     pub finished: bool,
     pub output_mode: String,
     pub is_exclusive_active: bool,
+    pub artist: String,
+    pub album: String,
 }
 
 pub const VIS_SAMPLES: usize = 256;
@@ -87,6 +118,7 @@ struct AudioState {
     sample_rate: u32,
     bit_depth: u16,
     source_channels: usize,
+    meta: TrackMeta,
     /// Current playback frame position (advances strictly by speed).
     frame_pos: f64,
     playing: bool,
@@ -106,6 +138,7 @@ impl Default for AudioState {
             sample_rate: 44_100,
             bit_depth: 16,
             source_channels: 2,
+            meta: TrackMeta::default(),
             frame_pos: 0.0,
             playing: false,
             volume: 0.85,
@@ -121,9 +154,10 @@ impl Default for AudioState {
 
 pub struct Player {
     state: Arc<Mutex<AudioState>>,
-    _stream: Option<Stream>,
+    stream: Mutex<Option<Stream>>,
     has_output: AtomicBool,
     pub output_error: Option<String>,
+    selected_device: Mutex<Option<String>>,
     bit_perfect: Mutex<bool>,
     raw_pcm: Mutex<Option<Arc<RawPcm>>>,
     exclusive_error: Arc<Mutex<Option<String>>>,
@@ -136,16 +170,17 @@ pub struct Player {
 impl Player {
     pub fn new() -> Self {
         let state = Arc::new(Mutex::new(AudioState::default()));
-        let (stream, output_error) = match Self::build_stream(Arc::clone(&state)) {
+        let (stream, output_error) = match Self::build_stream(Arc::clone(&state), None) {
             Ok(s) => (Some(s), None),
             Err(e) => (None, Some(e)),
         };
         let has_output = AtomicBool::new(stream.is_some());
         Self {
             state,
-            _stream: stream,
+            stream: Mutex::new(stream),
             has_output,
             output_error,
+            selected_device: Mutex::new(None),
             bit_perfect: Mutex::new(false),
             raw_pcm: Mutex::new(None),
             exclusive_error: Arc::new(Mutex::new(None)),
@@ -160,11 +195,43 @@ impl Player {
         self.has_output.load(Ordering::Relaxed)
     }
 
-    fn build_stream(state: Arc<Mutex<AudioState>>) -> Result<Stream, String> {
+    pub fn set_output_device(&self, name: Option<String>) -> Result<(), String> {
+        let clean = name.filter(|s| !s.trim().is_empty());
+        *self.selected_device.lock().unwrap() = clean.clone();
+
+        match Self::build_stream(Arc::clone(&self.state), clean.as_deref()) {
+            Ok(s) => {
+                *self.stream.lock().unwrap() = Some(s);
+                self.has_output.store(true, Ordering::Relaxed);
+            }
+            Err(e) => {
+                *self.stream.lock().unwrap() = None;
+                self.has_output.store(false, Ordering::Relaxed);
+                return Err(e);
+            }
+        }
+
+        // If Bit-Perfect is active, reopen the exclusive stream on the new device.
+        let bp = *self.bit_perfect.lock().unwrap();
+        if bp {
+            self.set_bit_perfect(true)?;
+        }
+        Ok(())
+    }
+
+    fn build_stream(
+        state: Arc<Mutex<AudioState>>,
+        device_name: Option<&str>,
+    ) -> Result<Stream, String> {
         let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or_else(|| "No default audio output device found".to_string())?;
+        let device = device_name
+            .and_then(|target| {
+                host.output_devices()
+                    .ok()?
+                    .find(|d| d.name().ok().as_deref() == Some(target))
+            })
+            .or_else(|| host.default_output_device())
+            .ok_or_else(|| "No audio output device found".to_string())?;
         let supported = device
             .default_output_config()
             .map_err(|e| format!("Failed to get output config: {e}"))?;
@@ -239,9 +306,11 @@ impl Player {
                     };
                     // Drop any previous exclusive handle before opening a new one.
                     *self.exclusive.lock().unwrap() = None;
+                    let dev_name = self.selected_device.lock().unwrap().clone();
                     let handle = ExclusiveHandle::start(
                         pcm,
                         sr,
+                        dev_name,
                         Arc::clone(&self.exclusive_vis),
                         Arc::clone(&self.exclusive_error),
                     )?;
@@ -276,7 +345,7 @@ impl Player {
     }
 
     pub fn load_file(&self, path: &Path) -> Result<(), String> {
-        let (raw, sample_rate, source_channels) = decode_track(path)?;
+        let (raw, sample_rate, source_channels, meta) = decode_track(path)?;
         let bit_depth = raw.bit_depth();
         let f32_samples = raw.to_stereo_f32();
         let raw_arc = Arc::new(raw);
@@ -294,14 +363,17 @@ impl Player {
                 st.sample_rate = sample_rate;
                 st.bit_depth = bit_depth;
                 st.source_channels = source_channels;
+                st.meta = meta;
                 st.frame_pos = 0.0;
                 st.finished = false;
                 st.playing = false;
                 drop(st);
 
+                let dev_name = self.selected_device.lock().unwrap().clone();
                 let handle = ExclusiveHandle::start(
                     raw_arc,
                     sample_rate,
+                    dev_name,
                     Arc::clone(&self.exclusive_vis),
                     Arc::clone(&self.exclusive_error),
                 )?;
@@ -318,6 +390,7 @@ impl Player {
         st.sample_rate = sample_rate;
         st.bit_depth = bit_depth;
         st.source_channels = source_channels;
+        st.meta = meta;
         st.frame_pos = 0.0;
         st.finished = false;
         st.playing = true;
@@ -415,6 +488,8 @@ impl Player {
             finished,
             output_mode,
             is_exclusive_active,
+            artist: st.meta.artist.clone(),
+            album: st.meta.album.clone(),
         }
     }
 
@@ -532,7 +607,36 @@ fn fill_buffer(
     }
 }
 
-pub fn decode_track(path: &Path) -> Result<(RawPcm, u32, usize), String> {
+fn read_meta_tags(
+    mut probed_meta: symphonia::core::probe::ProbedMetadata<'_>,
+    format_meta: &mut symphonia::core::meta::Metadata<'_>,
+) -> TrackMeta {
+    let mut meta = TrackMeta::default();
+    let mut apply = |rev: &symphonia::core::meta::MetadataRevision| {
+        for tag in rev.tags() {
+            match tag.std_key {
+                Some(StandardTagKey::Artist) if meta.artist.is_empty() => {
+                    meta.artist = tag.value.to_string();
+                }
+                Some(StandardTagKey::Album) if meta.album.is_empty() => {
+                    meta.album = tag.value.to_string();
+                }
+                _ => {}
+            }
+        }
+    };
+    if let Some(m) = probed_meta.get() {
+        if let Some(rev) = m.current() {
+            apply(rev);
+        }
+    }
+    if let Some(rev) = format_meta.current() {
+        apply(rev);
+    }
+    meta
+}
+
+pub fn decode_track(path: &Path) -> Result<(RawPcm, u32, usize, TrackMeta), String> {
     let file = File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
@@ -541,10 +645,11 @@ pub fn decode_track(path: &Path) -> Result<(RawPcm, u32, usize), String> {
         hint.with_extension(ext);
     }
 
-    let probed = symphonia::default::get_probe()
+    let mut probed = symphonia::default::get_probe()
         .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
         .map_err(|e| format!("Unsupported format: {e}"))?;
 
+    let meta = read_meta_tags(probed.metadata, &mut probed.format.metadata());
     let mut format = probed.format;
     let track = format
         .tracks()
@@ -653,7 +758,7 @@ pub fn decode_track(path: &Path) -> Result<(RawPcm, u32, usize), String> {
     if pcm.total_frames() == 0 {
         return Err("File decoded to zero audio samples".to_string());
     }
-    Ok((pcm, sample_rate, source_channels))
+    Ok((pcm, sample_rate, source_channels, meta))
 }
 
 pub fn scan_folder(root: &Path) -> Vec<Track> {

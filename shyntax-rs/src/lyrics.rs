@@ -29,11 +29,11 @@ pub fn load_sidecar(audio_path: &Path) -> Option<(String, Vec<LyricLine>)> {
     None
 }
 
-/// Parse LRC (time-synced) or plain TXT lyrics.
-/// shortcut: ignores [offset:ms] LRC metadata tag.
+/// Parse LRC (time-synced) or plain TXT lyrics, honoring `[offset:ms]` when present.
 pub fn parse_lyrics(content: &str) -> Vec<LyricLine> {
     let mut synced = Vec::new();
     let mut plain = Vec::new();
+    let mut offset_ms: f64 = 0.0;
 
     for raw_line in content.lines() {
         let line = raw_line.trim();
@@ -50,6 +50,10 @@ pub fn parse_lyrics(content: &str) -> Vec<LyricLine> {
             if let Some(secs) = parse_timestamp(tag) {
                 timestamps.push(secs);
                 rest = rest[end + 1..].trim_start();
+            } else if let Some(ms) = parse_offset_tag(tag) {
+                offset_ms = ms;
+                rest = "";
+                break;
             } else if is_metadata_tag(tag) {
                 rest = "";
                 break;
@@ -75,11 +79,28 @@ pub fn parse_lyrics(content: &str) -> Vec<LyricLine> {
     }
 
     if !synced.is_empty() {
+        let offset_secs = offset_ms / 1000.0;
+        if offset_secs.abs() > 1e-6 {
+            for line in &mut synced {
+                if let Some(t) = &mut line.time_secs {
+                    // Per LRC spec, positive offset shifts lyrics earlier.
+                    *t = (*t - offset_secs).max(0.0);
+                }
+            }
+        }
         synced.sort_by(|a, b| a.time_secs.partial_cmp(&b.time_secs).unwrap_or(std::cmp::Ordering::Equal));
         synced
     } else {
         plain
     }
+}
+
+fn parse_offset_tag(tag: &str) -> Option<f64> {
+    let (k, v) = tag.split_once(':')?;
+    if !k.trim().eq_ignore_ascii_case("offset") {
+        return None;
+    }
+    v.trim().parse::<f64>().ok().filter(|n| n.is_finite())
 }
 
 /// Return index of the last synced line with timestamp <= position_secs.
@@ -169,5 +190,16 @@ mod tests {
         assert_eq!(name, "track.lrc");
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].text, "Hello world");
+    }
+
+    #[test]
+    fn parses_lrc_offset_tag() {
+        let lrc = "[offset:500]\n[00:10.00]Line A\n[00:00.20]Line B\n";
+        let lines = parse_lyrics(lrc);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "Line B");
+        assert!((lines[0].time_secs.unwrap() - 0.0).abs() < 1e-6);
+        assert_eq!(lines[1].text, "Line A");
+        assert!((lines[1].time_secs.unwrap() - 9.5).abs() < 1e-6);
     }
 }

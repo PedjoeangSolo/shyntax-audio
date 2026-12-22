@@ -7,8 +7,51 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use wasapi::{
-    initialize_mta, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat,
+    initialize_mta, Device, DeviceEnumerator, DeviceState, Direction, SampleType, StreamMode,
+    WaveFormat,
 };
+
+pub fn list_output_devices() -> Vec<String> {
+    let _ = initialize_mta();
+    let Ok(enumerator) = DeviceEnumerator::new() else {
+        return Vec::new();
+    };
+    let Ok(coll) = enumerator.get_device_collection(Direction::Render) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    let count = coll.get_nbr_devices().unwrap_or(0);
+    for i in 0..count {
+        if let Ok(dev) = coll.get_device_at_index(i) {
+            if matches!(dev.get_state(), Ok(DeviceState::Active)) {
+                if let Ok(name) = dev.get_friendlyname() {
+                    if !name.is_empty() && !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
+fn find_render_device(enumerator: &DeviceEnumerator, name: Option<&str>) -> Result<Device, String> {
+    if let Some(target) = name.filter(|s| !s.is_empty()) {
+        if let Ok(coll) = enumerator.get_device_collection(Direction::Render) {
+            let count = coll.get_nbr_devices().unwrap_or(0);
+            for i in 0..count {
+                if let Ok(dev) = coll.get_device_at_index(i) {
+                    if dev.get_friendlyname().ok().as_deref() == Some(target) {
+                        return Ok(dev);
+                    }
+                }
+            }
+        }
+    }
+    enumerator
+        .get_default_device(Direction::Render)
+        .map_err(|e| format!("WASAPI default device: {e}"))
+}
 
 pub struct ExclusiveHandle {
     stop: Arc<AtomicBool>,
@@ -24,6 +67,7 @@ impl ExclusiveHandle {
     pub fn start(
         pcm: Arc<RawPcm>,
         sample_rate: u32,
+        device_name: Option<String>,
         vis_ring: Arc<Mutex<[f32; VIS_SAMPLES]>>,
         error_out: Arc<Mutex<Option<String>>>,
     ) -> Result<Self, String> {
@@ -46,6 +90,7 @@ impl ExclusiveHandle {
             if let Err(e) = run_exclusive(
                 pcm,
                 sample_rate,
+                device_name,
                 vis_ring,
                 stop_t,
                 playing_t,
@@ -157,6 +202,7 @@ fn candidate_formats(pcm: &RawPcm, sample_rate: u32) -> Vec<(WaveFormat, u16, u1
 fn run_exclusive(
     pcm: Arc<RawPcm>,
     sample_rate: u32,
+    device_name: Option<String>,
     vis_ring: Arc<Mutex<[f32; VIS_SAMPLES]>>,
     stop: Arc<AtomicBool>,
     playing: Arc<AtomicBool>,
@@ -166,9 +212,7 @@ fn run_exclusive(
     init_tx: std::sync::mpsc::Sender<Result<String, String>>,
 ) -> Result<(), String> {
     let enumerator = DeviceEnumerator::new().map_err(|e| format!("WASAPI enumerator: {e}"))?;
-    let device = enumerator
-        .get_default_device(Direction::Render)
-        .map_err(|e| format!("WASAPI default device: {e}"))?;
+    let device = find_render_device(&enumerator, device_name.as_deref())?;
     let mut audio_client = device
         .get_iaudioclient()
         .map_err(|e| format!("WASAPI IAudioClient: {e}"))?;
