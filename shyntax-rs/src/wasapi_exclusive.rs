@@ -105,46 +105,46 @@ fn candidate_formats(pcm: &RawPcm, sample_rate: u32) -> Vec<(WaveFormat, u16, u1
     match pcm {
         // (WaveFormat, store_bits, valid_bits, is_float)
         RawPcm::Int16(_) => vec![(
-            WaveFormat::new(16, 16, &SampleType::Int, sr, 2, None),
+            WaveFormat::new(16, 16, SampleType::Int, sr, 2, None),
             16,
             16,
             false,
         )],
         RawPcm::Int24(_) => vec![
             (
-                WaveFormat::new(24, 24, &SampleType::Int, sr, 2, None),
+                WaveFormat::new(24, 24, SampleType::Int, sr, 2, None),
                 24,
                 24,
                 false,
             ),
             (
-                WaveFormat::new(32, 24, &SampleType::Int, sr, 2, None),
+                WaveFormat::new(32, 24, SampleType::Int, sr, 2, None),
                 32,
                 24,
                 false,
             ),
             (
-                WaveFormat::new(32, 32, &SampleType::Int, sr, 2, None),
+                WaveFormat::new(32, 32, SampleType::Int, sr, 2, None),
                 32,
                 32,
                 false,
             ),
         ],
         RawPcm::Int32(_) => vec![(
-            WaveFormat::new(32, 32, &SampleType::Int, sr, 2, None),
+            WaveFormat::new(32, 32, SampleType::Int, sr, 2, None),
             32,
             32,
             false,
         )],
         RawPcm::Float32(_) => vec![
             (
-                WaveFormat::new(32, 32, &SampleType::Float, sr, 2, None),
+                WaveFormat::new(32, 32, SampleType::Float, sr, 2, None),
                 32,
                 32,
                 true,
             ),
             (
-                WaveFormat::new(32, 32, &SampleType::Int, sr, 2, None),
+                WaveFormat::new(32, 32, SampleType::Int, sr, 2, None),
                 32,
                 32,
                 false,
@@ -265,7 +265,6 @@ fn run_exclusive(
         let _ = render_client.write_to_device(
             buffer_frames,
             &byte_buf[..buffer_frames * bytes_per_frame],
-            None,
         );
     }
 
@@ -325,7 +324,7 @@ fn run_exclusive(
             }
         }
 
-        let _ = render_client.write_to_device(avail, &byte_buf[..chunk_bytes], None);
+        let _ = render_client.write_to_device(avail, &byte_buf[..chunk_bytes]);
     }
 
     let _ = audio_client.stop_stream();

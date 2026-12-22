@@ -462,8 +462,8 @@ impl eframe::App for ShyntaxApp {
                             let (title, ext) = self
                                 .current_index
                                 .and_then(|i| self.tracks.get(i))
-                                .map(|t| (t.title.as_str(), t.ext.as_str()))
-                                .unwrap_or(("No track loaded", "—"));
+                                .map(|t| (t.title.clone(), t.ext.clone()))
+                                .unwrap_or_else(|| ("No track loaded".to_string(), "—".to_string()));
                             ui.horizontal(|ui| {
                                 ui.vertical(|ui| {
                                     ui.label(
@@ -473,7 +473,7 @@ impl eframe::App for ShyntaxApp {
                                             .size(10.0),
                                     );
                                     ui.label(
-                                        RichText::new(title)
+                                        RichText::new(&title)
                                             .color(Color32::WHITE)
                                             .strong()
                                             .size(20.0),
@@ -491,18 +491,11 @@ impl eframe::App for ShyntaxApp {
                                 ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
                                     ui.vertical(|ui| {
                                         let prev = self.bit_perfect;
-                                        if ui
-                                            .checkbox(
-                                                &mut self.bit_perfect,
-                                                RichText::new("Bit-Perfect (WASAPI Exclusive)")
-                                                    .color(if self.bit_perfect {
-                                                        ICE_BLUE
-                                                    } else {
-                                                        MUTED
-                                                    })
-                                                    .strong(),
-                                            )
-                                            .changed()
+                                        let bp_label =
+                                            RichText::new("Bit-Perfect (WASAPI Exclusive)")
+                                                .color(if prev { ICE_BLUE } else { MUTED })
+                                                .strong();
+                                        if ui.checkbox(&mut self.bit_perfect, bp_label).changed()
                                             && self.bit_perfect != prev
                                         {
                                             match self.player.set_bit_perfect(self.bit_perfect) {
