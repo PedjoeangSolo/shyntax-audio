@@ -4,7 +4,7 @@ mod audio;
 mod dsp;
 mod settings;
 
-use audio::{compute_spectrum_bars, scan_folder, Player, Track, VIS_SAMPLES};
+use audio::{compute_spectrum_bars, is_supported_audio, scan_folder, Player, Track, VIS_SAMPLES};
 use dsp::{
     expand_10_to_31, DspParams, BAND_COUNT, EQ_LABELS, PRESETS, TEN_BAND_INDICES, TEN_BAND_LABELS,
 };
@@ -79,6 +79,7 @@ struct ShyntaxApp {
     custom_preset_name: String,
     vis_mode: VisualizerMode,
     vis_bars: [f32; VIS_BARS],
+    pre_mute_volume: f32,
 }
 
 impl ShyntaxApp {
@@ -103,6 +104,7 @@ impl ShyntaxApp {
             None => "Enter a music folder path and click Scan".to_string(),
         };
 
+        let pre_mute_volume = loaded.volume.max(0.5);
         Self {
             player,
             folder_input: loaded.folder,
@@ -120,6 +122,7 @@ impl ShyntaxApp {
             custom_preset_name: String::new(),
             vis_mode: VisualizerMode::Spectrum,
             vis_bars: [0.0; VIS_BARS],
+            pre_mute_volume,
         }
     }
 
@@ -195,6 +198,113 @@ impl ShyntaxApp {
     fn sync_dsp(&self) {
         self.player.set_dsp(self.dsp.clone());
     }
+
+    fn toggle_play(&mut self) {
+        let playing = self.player.is_playing();
+        if self.current_index.is_none() && !self.tracks.is_empty() {
+            self.play_index(0);
+        } else {
+            self.player.set_playing(!playing);
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context, pos_secs: f64, dur_secs: f64) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let (space, left, right, up, down, next, prev, mute) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::Space),
+                i.key_pressed(egui::Key::ArrowLeft),
+                i.key_pressed(egui::Key::ArrowRight),
+                i.key_pressed(egui::Key::ArrowUp),
+                i.key_pressed(egui::Key::ArrowDown),
+                i.key_pressed(egui::Key::N),
+                i.key_pressed(egui::Key::P),
+                i.key_pressed(egui::Key::M),
+            )
+        });
+        if space {
+            self.toggle_play();
+        }
+        if left && self.current_index.is_some() {
+            self.player.seek_secs((pos_secs - 5.0).max(0.0));
+        }
+        if right && self.current_index.is_some() {
+            self.player.seek_secs((pos_secs + 5.0).min(dur_secs));
+        }
+        if up {
+            self.volume = (self.volume + 0.05).clamp(0.0, 1.0);
+            self.player.set_volume(self.volume);
+        }
+        if down {
+            self.volume = (self.volume - 0.05).clamp(0.0, 1.0);
+            self.player.set_volume(self.volume);
+        }
+        if next {
+            self.play_next();
+        }
+        if prev {
+            self.play_prev();
+        }
+        if mute {
+            if self.volume > 0.0 {
+                self.pre_mute_volume = self.volume;
+                self.volume = 0.0;
+            } else {
+                self.volume = self.pre_mute_volume.max(0.05);
+            }
+            self.player.set_volume(self.volume);
+        }
+    }
+
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if dropped.is_empty() {
+            return;
+        }
+        let mut first_new: Option<usize> = None;
+        let mut added = 0usize;
+        for file in dropped {
+            let Some(path) = file.path else {
+                continue;
+            };
+            if path.is_dir() {
+                self.folder_input = path.to_string_lossy().into_owned();
+                self.scan();
+                return;
+            }
+            if !is_supported_audio(&path) {
+                continue;
+            }
+            let idx = if let Some(existing) = self.tracks.iter().position(|t| t.path == path) {
+                existing
+            } else {
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_uppercase();
+                let title = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Unknown")
+                    .to_string();
+                self.tracks.push(Track { path, title, ext });
+                added += 1;
+                self.tracks.len() - 1
+            };
+            if first_new.is_none() {
+                first_new = Some(idx);
+            }
+        }
+        if let Some(idx) = first_new {
+            self.play_index(idx);
+            if added > 1 {
+                self.status = format!("Added {added} dropped tracks");
+            }
+        }
+    }
 }
 
 impl eframe::App for ShyntaxApp {
@@ -203,6 +313,8 @@ impl eframe::App for ShyntaxApp {
         if info.finished && self.current_index.is_some() && self.tracks.len() > 1 {
             self.play_next();
         }
+        self.handle_shortcuts(ctx, info.position_secs, info.duration_secs);
+        self.handle_dropped_files(ctx);
         if self.player.is_playing() {
             let ms = if self.vis_mode == VisualizerMode::Off {
                 100
@@ -210,6 +322,22 @@ impl eframe::App for ShyntaxApp {
                 33
             };
             ctx.request_repaint_after(Duration::from_millis(ms));
+        }
+
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("drop_overlay"),
+            ));
+            let screen = ctx.screen_rect();
+            painter.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(170));
+            painter.text(
+                screen.center(),
+                egui::Align2::CENTER_CENTER,
+                "Drop folder or audio files to play",
+                egui::FontId::proportional(24.0),
+                ICE_BLUE,
+            );
         }
 
         // Top bar: brand + folder scan

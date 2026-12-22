@@ -422,6 +422,13 @@ pub fn scan_folder(root: &Path) -> Vec<Track> {
     tracks
 }
 
+pub fn is_supported_audio(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| SUPPORTED_EXTS.contains(&ext.to_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
 fn scan_dir(dir: &Path, depth: usize, out: &mut Vec<Track>) {
     if depth > 6 {
         return;
@@ -435,23 +442,20 @@ fn scan_dir(dir: &Path, depth: usize, out: &mut Vec<Track>) {
             scan_dir(&path, depth + 1, out);
             continue;
         }
-        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-            continue;
-        };
-        let ext_lower = ext.to_lowercase();
-        if !SUPPORTED_EXTS.contains(&ext_lower.as_str()) {
+        if !is_supported_audio(&path) {
             continue;
         }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_uppercase();
         let title = path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("Unknown")
             .to_string();
-        out.push(Track {
-            path,
-            title,
-            ext: ext_lower.to_uppercase(),
-        });
+        out.push(Track { path, title, ext });
     }
 }
 
