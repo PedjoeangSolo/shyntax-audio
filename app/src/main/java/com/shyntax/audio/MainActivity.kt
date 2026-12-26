@@ -3301,6 +3301,7 @@ MainBottomBar(
             onSearch = { showSoundEngine = false; searchMode = true; tab = "Lagu"; showLibraryChoice = true },
             onMoreSettings = { showSettings = true }
         )
+    }
     } else {
         val activeIndex = playingTrackIndex.takeIf { it in tracks.indices } ?: -1
         val activeTrack = tracks.getOrNull(activeIndex)
