@@ -3787,7 +3787,6 @@ MainBottomBar(
             }
         }
     }
-    }
 }
 
 @Composable
