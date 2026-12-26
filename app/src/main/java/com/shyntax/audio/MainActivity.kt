@@ -1528,24 +1528,6 @@ class MainActivity : ComponentActivity() {
             parametricFrequencies = parametricFrequencies,
             parametricGains = parametricGains,
             parametricQs = parametricQs
-            bottomBar = { MainBottomBar(
-                selected = "Equalizer",
-                showMiniPlayer = true,
-                artwork = artwork,
-                title = title,
-                artist = tracks.getOrNull(playingTrackIndex)?.artist ?: "",
-                playing = playing,
-                position = position,
-                duration = duration,
-                onMiniClick = { onShowEqualizer(false); showSettings = false; showSoundEngine = false; showLibraryChoice = false },
-                onPlayPause = onPlayPause,
-                onSeek = onSeek,
-                onLibrary = { onShowEqualizer(false); showSettings = false; showSoundEngine = false; searchMode = false; tab = "Beranda"; showLibraryChoice = true },
-                onEqualizer = { showSettings = false; eqInitialTab = 0; onShowEqualizer(true) },
-                onSearch = { onShowEqualizer(false); showSettings = false; showSoundEngine = false; searchMode = true; tab = "Lagu"; showLibraryChoice = true },
-                onMoreSettings = { onShowEqualizer(false); showSettings = true }
-            ) }
-        ).normalized()
     }
 
     private fun persistAndDispatchAudioEffects(saveDsp: Boolean = false, saveEq: Boolean = false) {
