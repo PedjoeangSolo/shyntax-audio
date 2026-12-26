@@ -3780,6 +3780,7 @@ MainBottomBar(
                         }
                     }
                     Spacer(Modifier.height(8.dp))
+                }
                 // Bilah bawah 4 ikon referensi King: daftar pustaka,
                 // equalizer, cari lagu, pengaturan lainnya.
                 MainBottomBar(
@@ -3801,7 +3802,9 @@ MainBottomBar(
         )
             }
         }
-    }}
+    }
+    }
+}
 
 @Composable
 private fun TransportToggleIconButton(
