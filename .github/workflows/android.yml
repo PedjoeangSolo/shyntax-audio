@@ -102,6 +102,27 @@ jobs:
         shell: bash
         run: NDK_PATH="$ANDROID_HOME/ndk/26.1.10909125" bash scripts/build-rust-dsp.sh
 
+      # projectM (Milkdrop) native libraries, cached like Media3 FFmpeg:
+      # the finished .so files survive between runs, keyed on the build
+      # script and JNI shim so flag/shim changes rebuild automatically.
+      - name: Restore projectM cache
+        id: projectm-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .projectm-cache/outputs
+          key: projectm-v4.1.8-ndk26.1.10909125-api26-${{ runner.os }}-${{ hashFiles('scripts/build-projectm.sh', 'app/src/main/cpp/milkdrop_jni.cpp') }}
+
+      - name: Build projectM Milkdrop native libraries (arm64-v8a, armeabi-v7a, x86_64)
+        shell: bash
+        run: NDK_PATH="$ANDROID_HOME/ndk/26.1.10909125" bash scripts/build-projectm.sh
+
+      - name: Save projectM cache
+        if: steps.projectm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .projectm-cache/outputs
+          key: projectm-v4.1.8-ndk26.1.10909125-api26-${{ runner.os }}-${{ hashFiles('scripts/build-projectm.sh', 'app/src/main/cpp/milkdrop_jni.cpp') }}
+
       - name: Build debug and signed release APKs
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -109,7 +130,7 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --stacktrace
 
-      - name: Verify Rust DSP native library in APKs
+      - name: Verify native libraries in APKs (Rust DSP + projectM Milkdrop)
         shell: bash
         run: |
           bash scripts/verify-native-in-apk.sh \

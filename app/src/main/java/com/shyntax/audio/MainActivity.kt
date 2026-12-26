@@ -62,6 +62,13 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.foundation.Image
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -175,9 +182,16 @@ class MainActivity : ComponentActivity() {
     private var lyricsOnlineStatus by mutableStateOf("")
     private var playbackSpeed by mutableFloatStateOf(1f)
     private var pitchSemitones by mutableIntStateOf(0)
-    // showVisualizer sekarang berarti visualizer fullscreen; panelnya
-    // sendiri selalu menyatu di tab Putar.
-    private var showVisualizer by mutableStateOf(false)
+    // Visualizer jadi background layar Putar dengan 3 mode tampilan
+    // (Mati/Background/Background-lalu-fullscreen), menggantikan panel
+    // terpisah beta.3. Pengaturannya dialog, bukan layar fullscreen lama.
+    private var showVisualizerSettings by mutableStateOf(false)
+    private var visualizerDisplayState by mutableStateOf(VisualizerDisplayState())
+    private var milkdropPresets by mutableStateOf<List<MilkdropPreset>>(emptyList())
+    private var milkdropSelectedPresetId by mutableStateOf<String?>(null)
+    private var milkdropLastGoodPresetId by mutableStateOf<String?>(null)
+    private var milkdropPresetMessage by mutableStateOf("")
+    private var milkdropEngineUnavailable by mutableStateOf(false)
     private var visualizerController: PcmVisualizerController? = null
     private var visualizerWave by mutableStateOf(FloatArray(0))
     private var visualizerFft by mutableStateOf(FloatArray(0))
@@ -269,6 +283,10 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val milkdropPresetPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) importMilkdropPreset(uri)
+    }
+
     private val picker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isEmpty()) return@registerForActivityResult
         uris.forEach { uri ->
@@ -317,6 +335,13 @@ class MainActivity : ComponentActivity() {
         visualizerMode = visualPrefs.getString("mode", "Waveform") ?: "Waveform"
         visualizerFps = visualPrefs.getInt("fps", 30).coerceIn(15, 60)
         visualizerQuality = visualPrefs.getInt("quality", 64).coerceIn(32, 128)
+        visualizerDisplayState = VisualizerDisplayState(
+            mode = VisualizerDisplayMode.fromPref(visualPrefs.getString("display_mode", null)),
+            lastTouchMs = android.os.SystemClock.elapsedRealtime()
+        )
+        milkdropSelectedPresetId = visualPrefs.getString("milkdrop_preset_id", null)
+        milkdropLastGoodPresetId = milkdropSelectedPresetId
+        refreshMilkdropPresets()
         // Visualizer dari PCM internal analyzer: tanpa izin mikrofon,
         // aktif otomatis mengikuti pemutaran (lihat onIsPlayingChanged).
         visualizerController = PcmVisualizerController(
@@ -343,7 +368,7 @@ class MainActivity : ComponentActivity() {
             controller?.let {
                 registerPlaybackListener(it)
                 playing = it.isPlaying
-                visualizerController?.onPlayingChanged(it.isPlaying)
+                refreshVisualizerController()
             }
             // Keep an existing MediaSession queue intact. Restore the last track only
             // when the service/player was recreated and its queue is empty.
@@ -467,7 +492,62 @@ class MainActivity : ComponentActivity() {
                     eqParametricActive = eqParametricActive,
                     showEqualizer = showEqualizer, onShowEqualizer = { showEqualizer = it },
                     showDsp = showDsp, onShowDsp = { showDsp = it },
-                    showVisualizer = showVisualizer, onShowVisualizer = { showVisualizer = it },
+                    showVisualizerSettings = showVisualizerSettings,
+                    onShowVisualizerSettings = { showVisualizerSettings = it },
+                    visualizerDisplayState = visualizerDisplayState,
+                    onVisualizerDisplayMode = { setVisualizerDisplayMode(it) },
+                    onVisualizerTouch = {
+                        visualizerDisplayState = visualizerDisplayState.onTouch(
+                            android.os.SystemClock.elapsedRealtime()
+                        )
+                    },
+                    onVisualizerFadeTimer = {
+                        visualizerDisplayState = visualizerDisplayState.onTimerElapsed(
+                            android.os.SystemClock.elapsedRealtime()
+                        )
+                    },
+                    onVisualizerBack = {
+                        val next = visualizerDisplayState.onBack(
+                            android.os.SystemClock.elapsedRealtime()
+                        )
+                        if (next != null) {
+                            applyVisualizerDisplayState(next)
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                    milkdropPresets = milkdropPresets,
+                    milkdropSelectedPreset = selectedMilkdropPreset(),
+                    milkdropPresetMessage = milkdropPresetMessage,
+                    onSelectMilkdropPreset = { selectMilkdropPreset(it) },
+                    onPreviousMilkdropPreset = {
+                        stepMilkdropPreset { current, size ->
+                            MilkdropPresetStore.previousIndex(current, size)
+                        }
+                    },
+                    onNextMilkdropPreset = {
+                        stepMilkdropPreset { current, size ->
+                            MilkdropPresetStore.nextIndex(current, size)
+                        }
+                    },
+                    onRandomMilkdropPreset = {
+                        stepMilkdropPreset { current, size ->
+                            MilkdropPresetStore.randomIndex(current, size)
+                        }
+                    },
+                    onImportMilkdropPreset = {
+                        milkdropPresetPicker.launch(arrayOf("*/*"))
+                    },
+                    onDeleteMilkdropPreset = { deleteMilkdropPreset(it) },
+                    onMilkdropPresetResult = { preset, success ->
+                        onMilkdropPresetLoadResult(preset, success)
+                    },
+                    onMilkdropUnavailable = {
+                        milkdropEngineUnavailable = true
+                        milkdropPresetMessage =
+                            "Milkdrop tidak tersedia di perangkat ini (library projectM gagal dimuat)."
+                    },
                     diagnostics = diagnostics, artwork = currentArtwork,
                     showBackupDialog = showBackupDialog, onShowBackupDialog = { showBackupDialog = it }, backupStatus = backupStatus,
                     showAudioOutputSettings = showAudioOutputSettings, onShowAudioOutputSettings = { showAudioOutputSettings = it },
@@ -475,8 +555,8 @@ class MainActivity : ComponentActivity() {
                     onImportBackup = { backupImportPicker.launch(arrayOf("application/zip", "application/octet-stream")) },
                     onRefreshSourceMetadata = { refreshSourceMetadata() },
                     visualizerMode = visualizerMode, visualizerWave = visualizerWave, visualizerFft = visualizerFft,
-                    visualizerFps = visualizerFps, visualizerQuality = visualizerQuality, visualizerStatus = visualizerStatus,
-                    onVisualizerMode = { visualizerMode = it; getSharedPreferences("shyntax_visualizer", MODE_PRIVATE).edit().putString("mode", it).apply() },
+                    visualizerFps = visualizerFps, visualizerQuality = visualizerQuality, visualizerStatus = visualizerStatusText(),
+                    onVisualizerMode = { visualizerMode = it; getSharedPreferences("shyntax_visualizer", MODE_PRIVATE).edit().putString("mode", it).apply(); refreshVisualizerController() },
                     onVisualizerFps = { visualizerFps = it; getSharedPreferences("shyntax_visualizer", MODE_PRIVATE).edit().putInt("fps", it).apply(); visualizerController?.setFrameRate(it) },
                     onVisualizerQuality = { visualizerQuality = it; getSharedPreferences("shyntax_visualizer", MODE_PRIVATE).edit().putInt("quality", it).apply(); visualizerController?.setQuality(it) },
                     dspBass = dspBass, dspTreble = dspTreble, dspWidth = dspWidth, dspLoudness = dspLoudness, reverb = reverbSettings,
@@ -918,7 +998,7 @@ class MainActivity : ComponentActivity() {
         player.addListener(object : androidx.media3.common.Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 playing = isPlaying
-                visualizerController?.onPlayingChanged(isPlaying)
+                refreshVisualizerController()
                 if (!isPlaying) persistLastPlayback(player)
             }
             override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
@@ -1154,6 +1234,195 @@ class MainActivity : ComponentActivity() {
             .putFloat("speed", playbackSpeed).putInt("pitch", pitchSemitones).apply()
     }
 
+    // --- Visualizer background + Milkdrop ---
+
+    /**
+     * Loop FFT canvas hanya jalan bila benar-benar dibutuhkan: mode
+     * tampilan bukan Mati, mode visual bukan Milkdrop (Milkdrop membaca
+     * PCM langsung dari feed), dan lagu sedang diputar.
+     */
+    private fun refreshVisualizerController() {
+        val active = playing &&
+            visualizerDisplayState.visualizerActive &&
+            visualizerMode != VISUALIZER_MODE_MILKDROP
+        visualizerController?.onPlayingChanged(active)
+    }
+
+    private fun visualizerStatusText(): String = when {
+        !visualizerDisplayState.visualizerActive -> "Visualizer mati"
+        visualizerMode == VISUALIZER_MODE_MILKDROP && milkdropEngineUnavailable ->
+            "Milkdrop tidak tersedia di perangkat ini (library projectM gagal dimuat)"
+        visualizerMode == VISUALIZER_MODE_MILKDROP ->
+            selectedMilkdropPreset()?.let { "Milkdrop: ${it.displayName}" } ?: "Milkdrop (projectM)"
+        else -> visualizerStatus
+    }
+
+    private fun selectedMilkdropPreset(): MilkdropPreset? {
+        val index = MilkdropPresetStore.indexOfId(milkdropPresets, milkdropSelectedPresetId)
+        return milkdropPresets.getOrNull(index)
+    }
+
+    private fun setVisualizerDisplayMode(mode: VisualizerDisplayMode) {
+        applyVisualizerDisplayState(
+            visualizerDisplayState.onModeSelected(
+                mode, android.os.SystemClock.elapsedRealtime()
+            )
+        )
+    }
+
+    private fun applyVisualizerDisplayState(state: VisualizerDisplayState) {
+        visualizerDisplayState = state
+        getSharedPreferences("shyntax_visualizer", MODE_PRIVATE).edit()
+            .putString("display_mode", state.mode.prefValue).apply()
+        refreshVisualizerController()
+    }
+
+    /** Ekstrak preset bawaan + pindai preset pengguna, di luar main thread. */
+    private fun refreshMilkdropPresets(selectId: String? = null) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            val bundled = MilkdropBundledPresets.extract(this@MainActivity)
+            val user = MilkdropPresetStore.scanUserPresets(
+                MilkdropBundledPresets.userDir(this@MainActivity)
+            )
+            withContext(Dispatchers.Main) {
+                milkdropPresets = bundled + user
+                if (selectId != null) {
+                    milkdropSelectedPresetId = selectId
+                } else if (milkdropPresets.none { it.id == milkdropSelectedPresetId }) {
+                    milkdropSelectedPresetId = milkdropPresets.firstOrNull()?.id
+                }
+            }
+        }
+    }
+
+    private fun selectMilkdropPreset(preset: MilkdropPreset) {
+        milkdropSelectedPresetId = preset.id
+        milkdropPresetMessage = ""
+        getSharedPreferences("shyntax_visualizer", MODE_PRIVATE).edit()
+            .putString("milkdrop_preset_id", preset.id).apply()
+    }
+
+    private fun stepMilkdropPreset(step: (Int, Int) -> Int) {
+        if (milkdropPresets.isEmpty()) return
+        val current = MilkdropPresetStore.indexOfId(milkdropPresets, milkdropSelectedPresetId)
+        val next = step(current, milkdropPresets.size)
+        milkdropPresets.getOrNull(next)?.let { selectMilkdropPreset(it) }
+    }
+
+    private fun onMilkdropPresetLoadResult(preset: MilkdropPreset, success: Boolean) {
+        if (success) {
+            milkdropLastGoodPresetId = preset.id
+            milkdropEngineUnavailable = false
+            if (milkdropPresetMessage.startsWith("Preset")) milkdropPresetMessage = ""
+        } else {
+            milkdropPresetMessage =
+                "Preset \"${preset.displayName}\" gagal dimuat; preset sebelumnya tetap jalan."
+            // Kembalikan pilihan ke preset terakhir yang terbukti jalan.
+            val lastGood = milkdropLastGoodPresetId
+            if (lastGood != null && lastGood != preset.id &&
+                milkdropPresets.any { it.id == lastGood }
+            ) {
+                milkdropSelectedPresetId = lastGood
+                getSharedPreferences("shyntax_visualizer", MODE_PRIVATE).edit()
+                    .putString("milkdrop_preset_id", lastGood).apply()
+            }
+        }
+    }
+
+    private fun deleteMilkdropPreset(preset: MilkdropPreset) {
+        if (!preset.isUser) return
+        lifecycleScope.launch(Dispatchers.IO) {
+            val deleted = runCatching { preset.file.delete() }.getOrDefault(false)
+            withContext(Dispatchers.Main) {
+                milkdropPresetMessage = if (deleted) {
+                    "Preset \"${preset.displayName}\" dihapus."
+                } else {
+                    "Preset \"${preset.displayName}\" gagal dihapus."
+                }
+                if (milkdropSelectedPresetId == preset.id) {
+                    milkdropSelectedPresetId =
+                        milkdropPresets.firstOrNull { it.id != preset.id }?.id
+                }
+                refreshMilkdropPresets(selectId = milkdropSelectedPresetId)
+            }
+        }
+    }
+
+    /** Impor preset pengguna (.milk atau .zip berisi .milk) dari pemilih berkas. */
+    private fun importMilkdropPreset(uri: Uri) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            val displayName = queryDisplayName(uri)
+                ?: uri.lastPathSegment?.substringAfterLast('/')
+                ?: "preset.milk"
+            val userDir = MilkdropBundledPresets.userDir(this@MainActivity)
+            val result = try {
+                when {
+                    MilkdropPresetStore.isZipFileName(displayName) -> {
+                        val stream = contentResolver.openInputStream(uri)
+                        if (stream == null) {
+                            MilkdropImportResult(emptyList(), "Berkas zip tidak bisa dibuka.")
+                        } else {
+                            stream.use { MilkdropPresetStore.importZip(it, userDir) }
+                        }
+                    }
+                    MilkdropPresetStore.isMilkFileName(displayName) -> {
+                        val bytes = contentResolver.openInputStream(uri)?.use { input ->
+                            val limit = MilkdropPresetStore.MAX_PRESET_BYTES + 1
+                            val buffer = ByteArray(8192)
+                            val out = java.io.ByteArrayOutputStream()
+                            var total = 0L
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                total += read
+                                if (total > limit) break
+                                out.write(buffer, 0, read)
+                            }
+                            out.toByteArray()
+                        }
+                        if (bytes == null) {
+                            MilkdropImportResult(emptyList(), "Berkas preset tidak bisa dibuka.")
+                        } else {
+                            MilkdropPresetStore.importMilkBytes(displayName, bytes, userDir)
+                        }
+                    }
+                    else -> MilkdropImportResult(
+                        emptyList(),
+                        "Pilih berkas .milk atau .zip berisi preset .milk."
+                    )
+                }
+            } catch (error: Exception) {
+                MilkdropImportResult(emptyList(), "Impor preset gagal: ${error.message}")
+            }
+            withContext(Dispatchers.Main) {
+                milkdropPresetMessage = result.message
+                val firstImported = result.imported.firstOrNull()
+                if (firstImported != null) {
+                    // Langsung pakai preset yang baru diimpor supaya King
+                    // melihat hasilnya; mode visual pindah ke Milkdrop.
+                    visualizerMode = VISUALIZER_MODE_MILKDROP
+                    getSharedPreferences("shyntax_visualizer", MODE_PRIVATE).edit()
+                        .putString("mode", VISUALIZER_MODE_MILKDROP).apply()
+                    refreshVisualizerController()
+                    refreshMilkdropPresets(selectId = firstImported.id)
+                    getSharedPreferences("shyntax_visualizer", MODE_PRIVATE).edit()
+                        .putString("milkdrop_preset_id", firstImported.id).apply()
+                } else {
+                    refreshMilkdropPresets()
+                }
+            }
+        }
+    }
+
+    private fun queryDisplayName(uri: Uri): String? = try {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+    } catch (error: Exception) {
+        null
+    }
+
     private fun reloadUiPreferencesAfterRestore() {
         themeMode = ShyntaxThemeSettings.load(this)
         onlineMetadataEnabled = OnlineMetadataSettings.isEnabled(this)
@@ -1167,8 +1436,16 @@ class MainActivity : ComponentActivity() {
         visualizerMode = visualPrefs.getString("mode", "Waveform") ?: "Waveform"
         visualizerFps = visualPrefs.getInt("fps", 30).coerceIn(15, 60)
         visualizerQuality = visualPrefs.getInt("quality", 64).coerceIn(32, 128)
+        visualizerDisplayState = VisualizerDisplayState(
+            mode = VisualizerDisplayMode.fromPref(visualPrefs.getString("display_mode", null)),
+            lastTouchMs = android.os.SystemClock.elapsedRealtime()
+        )
+        milkdropSelectedPresetId = visualPrefs.getString("milkdrop_preset_id", null)
+        milkdropLastGoodPresetId = milkdropSelectedPresetId
+        refreshMilkdropPresets()
         visualizerController?.setFrameRate(visualizerFps)
         visualizerController?.setQuality(visualizerQuality)
+        refreshVisualizerController()
         val playbackPrefs = getSharedPreferences("shyntax_playback", MODE_PRIVATE)
         playbackSpeed = playbackPrefs.getFloat("speed", 1f).coerceIn(0.5f, 2f)
         pitchSemitones = playbackPrefs.getInt("pitch", 0).coerceIn(-12, 12)
@@ -1927,7 +2204,23 @@ private fun AudioHome(
     onImportLyrics: () -> Unit, lyricsOnlineStatus: String, onFetchOnlineLyrics: () -> Unit,
     onSpeedChange: (Float) -> Unit, onPitchChange: (Int) -> Unit, onResetPlayback: () -> Unit,
     showDsp: Boolean, onShowDsp: (Boolean) -> Unit,
-    showVisualizer: Boolean, onShowVisualizer: (Boolean) -> Unit,
+    showVisualizerSettings: Boolean, onShowVisualizerSettings: (Boolean) -> Unit,
+    visualizerDisplayState: VisualizerDisplayState,
+    onVisualizerDisplayMode: (VisualizerDisplayMode) -> Unit,
+    onVisualizerTouch: () -> Unit,
+    onVisualizerFadeTimer: () -> Unit,
+    onVisualizerBack: () -> Boolean,
+    milkdropPresets: List<MilkdropPreset>,
+    milkdropSelectedPreset: MilkdropPreset?,
+    milkdropPresetMessage: String,
+    onSelectMilkdropPreset: (MilkdropPreset) -> Unit,
+    onPreviousMilkdropPreset: () -> Unit,
+    onNextMilkdropPreset: () -> Unit,
+    onRandomMilkdropPreset: () -> Unit,
+    onImportMilkdropPreset: () -> Unit,
+    onDeleteMilkdropPreset: (MilkdropPreset) -> Unit,
+    onMilkdropPresetResult: (MilkdropPreset, Boolean) -> Unit,
+    onMilkdropUnavailable: () -> Unit,
     diagnostics: AudioDiagnosticSnapshot, artwork: Bitmap?, onRefreshSourceMetadata: () -> Unit,
     showBackupDialog: Boolean, onShowBackupDialog: (Boolean) -> Unit, backupStatus: String,
     showAudioOutputSettings: Boolean, onShowAudioOutputSettings: (Boolean) -> Unit,
@@ -2144,14 +2437,28 @@ private fun AudioHome(
             onShowDsp(false)
         }
     }
-    if (showVisualizer) {
-        VisualizerFullscreen(
-            mode = visualizerMode, waveform = visualizerWave, fft = visualizerFft,
-            fps = visualizerFps, quality = visualizerQuality, status = visualizerStatus,
-            onMode = onVisualizerMode, onFps = onVisualizerFps, onQuality = onVisualizerQuality,
-            onExit = { onShowVisualizer(false) }
+    if (showVisualizerSettings) {
+        VisualizerSettingsDialog(
+            displayMode = visualizerDisplayState.mode,
+            onDisplayMode = onVisualizerDisplayMode,
+            mode = visualizerMode,
+            fps = visualizerFps,
+            quality = visualizerQuality,
+            status = visualizerStatus,
+            onMode = onVisualizerMode,
+            onFps = onVisualizerFps,
+            onQuality = onVisualizerQuality,
+            presets = milkdropPresets,
+            selectedPreset = milkdropSelectedPreset,
+            presetMessage = milkdropPresetMessage,
+            onSelectPreset = onSelectMilkdropPreset,
+            onPreviousPreset = onPreviousMilkdropPreset,
+            onNextPreset = onNextMilkdropPreset,
+            onRandomPreset = onRandomMilkdropPreset,
+            onImportPreset = onImportMilkdropPreset,
+            onDeletePreset = onDeleteMilkdropPreset,
+            onDismiss = { onShowVisualizerSettings(false) }
         )
-        return
     }
     if (showBackupDialog) {
         BackupDialog(status = backupStatus, onExport = onExportBackup, onImport = onImportBackup,
@@ -2213,7 +2520,7 @@ private fun AudioHome(
             onOpenDiagnostics = { showSettings = false; openSoundEngine(1) },
             onOpenEqualizer = { showSettings = false; eqInitialTab = 0; onShowEqualizer(true) },
             onOpenDsp = { showSettings = false; onShowDsp(true) },
-            onOpenVisualizer = { showSettings = false; showLibraryChoice = false; onShowVisualizer(true) },
+            onOpenVisualizer = { showSettings = false; showLibraryChoice = false; onShowVisualizerSettings(true) },
             onOpenAudioOutput = { showSettings = false; onShowAudioOutputSettings(true) },
             onOpenLyrics = { showSettings = false; onShowLyricsControls(true) },
             onScan = { showSettings = false; onScan() },
@@ -2268,7 +2575,7 @@ private fun AudioHome(
             onOpenEqualizer = { eqInitialTab = 0; onShowEqualizer(true) },
             onOpenDspEffects = { eqInitialTab = 3; onShowEqualizer(true) },
             onOpenTempoPitch = { eqInitialTab = 2; onShowEqualizer(true) },
-            onOpenVisualizer = { showSoundEngine = false; showLibraryChoice = false; onShowVisualizer(true) },
+            onOpenVisualizer = { showSoundEngine = false; showLibraryChoice = false; onShowVisualizerSettings(true) },
             onOpenAudioOutputSettings = { onShowAudioOutputSettings(true) },
             bottomBar = {
                 ShyntaxBottomBar(
@@ -2437,7 +2744,7 @@ private fun AudioHome(
             ShyntaxActionChip(
                 label = "Visualizer",
                 icon = Icons.Default.Waves,
-                onClick = { onShowVisualizer(true) }
+                onClick = { onShowVisualizerSettings(true) }
             )
         }
         Text(
@@ -2873,17 +3180,90 @@ private fun AudioHome(
             val total = (ms.coerceAtLeast(0L) / 1000L).toInt()
             return "%02d:%02d".format(total / 60, total % 60)
         }
+        // Mode Background-lalu-fullscreen: UI fade out sesudah 2 detik tanpa
+        // sentuhan, system bar sembunyi; sentuh layar memunculkan UI lagi
+        // dan timer mulai ulang; Back keluar ke mode Background.
+        val visualizerUiAlpha by animateFloatAsState(
+            targetValue = if (visualizerDisplayState.uiVisible) 1f else 0f,
+            label = "visualizerUiAlpha"
+        )
+        val visualizerScrimAlpha by animateFloatAsState(
+            targetValue = if (visualizerDisplayState.uiVisible) 0.48f else 0f,
+            label = "visualizerScrimAlpha"
+        )
+        LaunchedEffect(
+            visualizerDisplayState.mode,
+            visualizerDisplayState.uiVisible,
+            visualizerDisplayState.lastTouchMs
+        ) {
+            if (visualizerDisplayState.mode == VisualizerDisplayMode.BackgroundFullscreen &&
+                visualizerDisplayState.uiVisible
+            ) {
+                delay(VisualizerDisplayState.FADE_DELAY_MS)
+                onVisualizerFadeTimer()
+            }
+        }
+        BackHandler(enabled = visualizerDisplayState.isFullscreenHidden) {
+            onVisualizerBack()
+        }
+        val nowPlayingView = LocalView.current
+        val fullscreenHidden = visualizerDisplayState.isFullscreenHidden
+        DisposableEffect(fullscreenHidden) {
+            val window = (nowPlayingView.context as? android.app.Activity)?.window
+            val controller = window?.let { WindowCompat.getInsetsController(it, nowPlayingView) }
+            if (fullscreenHidden) {
+                controller?.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller?.hide(WindowInsetsCompat.Type.systemBars())
+            }
+            onDispose {
+                if (fullscreenHidden) controller?.show(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+        val fullscreenHiddenState = rememberUpdatedState(fullscreenHidden)
+        val visualizerTouchState = rememberUpdatedState(onVisualizerTouch)
         Box(
             Modifier
                 .fillMaxSize()
                 .background(Background)
                 .testTag(ShyntaxTestTags.NOW_PLAYING_SCREEN)
+                .pointerInput(visualizerDisplayState.mode) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            val pressed = event.changes.any { it.pressed && !it.previousPressed }
+                            if (pressed) {
+                                // Sentuhan saat fullscreen tersembunyi hanya
+                                // memunculkan UI, tidak menekan tombol di bawahnya.
+                                if (fullscreenHiddenState.value) {
+                                    event.changes.forEach { it.consume() }
+                                }
+                                visualizerTouchState.value()
+                            }
+                        }
+                    }
+                }
         ) {
-            if (dynamicBackground && artwork != null) {
+            if (visualizerDisplayState.visualizerActive) {
+                VisualizerBackground(
+                    mode = visualizerMode,
+                    waveform = visualizerWave,
+                    fft = visualizerFft,
+                    fps = visualizerFps,
+                    quality = visualizerQuality,
+                    milkdropPreset = milkdropSelectedPreset,
+                    onMilkdropPresetResult = onMilkdropPresetResult,
+                    onMilkdropUnavailable = onMilkdropUnavailable,
+                    modifier = Modifier.fillMaxSize()
+                )
+                // Gelapkan latar seperlunya supaya kontrol tetap terbaca;
+                // scrim hilang bersama UI saat fullscreen.
+                Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = visualizerScrimAlpha)))
+            } else if (dynamicBackground && artwork != null) {
                 Image(artwork.asImageBitmap(), null, Modifier.fillMaxSize().blur(42.dp), contentScale = ContentScale.Crop, alpha = 0.36f)
                 Box(Modifier.fillMaxSize().background(ShyntaxArtworkScrim))
             }
-            Column(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize().graphicsLayer { alpha = visualizerUiAlpha }) {
                 Column(
                     modifier = Modifier
                         .weight(1f)
@@ -2939,7 +3319,7 @@ private fun AudioHome(
                                 DropdownMenuItem(text = { Text("Mesin Suara") }, onClick = { menuExpanded = false; openSoundEngine(0) })
                                 DropdownMenuItem(text = { Text("Diagnostik Audio") }, onClick = { menuExpanded = false; openSoundEngine(1) })
                                 DropdownMenuItem(text = { Text("Equalizer & DSP") }, onClick = { menuExpanded = false; eqInitialTab = 0; onShowEqualizer(true) })
-                                DropdownMenuItem(text = { Text("Visualizer") }, onClick = { menuExpanded = false; onShowVisualizer(true) })
+                                DropdownMenuItem(text = { Text("Visualizer") }, onClick = { menuExpanded = false; onShowVisualizerSettings(true) })
                                 DropdownMenuItem(text = { Text("Pengaturan Output Audio") }, onClick = { menuExpanded = false; onShowAudioOutputSettings(true) })
                                 DropdownMenuItem(text = { Text("Pengaturan") }, onClick = { menuExpanded = false; showSettings = true })
                             }
@@ -2975,13 +3355,13 @@ private fun AudioHome(
 
                     Spacer(Modifier.height(12.dp))
 
-                    // Visualizer menyatu di tab Putar, aktif otomatis dari
-                    // PCM internal. Ketuk untuk fullscreen.
-                    VisualizerPanel(
-                        mode = visualizerMode, waveform = visualizerWave, fft = visualizerFft,
-                        fps = visualizerFps, quality = visualizerQuality, status = visualizerStatus,
-                        onMode = onVisualizerMode, onFps = onVisualizerFps, onQuality = onVisualizerQuality,
-                        onFullscreen = { onShowVisualizer(true) }
+                    // Tombol 3 mode visualizer: Mati / Background /
+                    // Fullscreen. Visualizernya sendiri jadi latar layar
+                    // ini, bukan panel terpisah lagi.
+                    VisualizerDisplayModeBar(
+                        displayMode = visualizerDisplayState.mode,
+                        onDisplayMode = onVisualizerDisplayMode,
+                        onOpenSettings = { onShowVisualizerSettings(true) }
                     )
 
                     Spacer(Modifier.height(12.dp))
@@ -3239,7 +3619,7 @@ private fun AudioHome(
                             label = "Visual",
                             icon = Icons.Default.Waves,
                             active = false,
-                            onClick = { onShowVisualizer(true) },
+                            onClick = { onShowVisualizerSettings(true) },
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -3586,7 +3966,7 @@ private fun ShyntaxSettingsDialog(
                     ShyntaxActionRow(Icons.Default.Info, "Diagnostik Audio", "Info sumber, proses DSP, rute output & batas Android", onOpenDiagnostics)
                     ShyntaxActionRow(Icons.Default.Tune, "Equalizer", "EQ grafis 10/31 band, parametrik, dan preset", onOpenEqualizer)
                     ShyntaxActionRow(Icons.Default.GraphicEq, "DSP Lanjutan", "Bass, treble, stereo width, loudness, dan reverb", onOpenDsp)
-                    ShyntaxActionRow(Icons.Default.Waves, "Visualizer", "Waveform, spektrum, sirkular, dan partikel", onOpenVisualizer)
+                    ShyntaxActionRow(Icons.Default.Waves, "Visualizer", "Mati/Background/Fullscreen, Milkdrop, waveform, spektrum", onOpenVisualizer)
                     ShyntaxActionRow(Icons.Default.Headphones, "Output Audio", "Driver, resampler, dan preferensi format sampel", onOpenAudioOutput)
                 }
                 SettingsSection("PUSTAKA") {

@@ -5,6 +5,15 @@ EXPECTED_ENTRIES=(
   "lib/arm64-v8a/libshyntax_rust_dsp.so"
   "lib/armeabi-v7a/libshyntax_rust_dsp.so"
   "lib/x86_64/libshyntax_rust_dsp.so"
+  "lib/arm64-v8a/libprojectM-4.so"
+  "lib/armeabi-v7a/libprojectM-4.so"
+  "lib/x86_64/libprojectM-4.so"
+  "lib/arm64-v8a/libshyntax_milkdrop.so"
+  "lib/armeabi-v7a/libshyntax_milkdrop.so"
+  "lib/x86_64/libshyntax_milkdrop.so"
+  "lib/arm64-v8a/libc++_shared.so"
+  "lib/armeabi-v7a/libc++_shared.so"
+  "lib/x86_64/libc++_shared.so"
 )
 
 if [ "$#" -lt 1 ]; then

@@ -9,3 +9,6 @@
 /build/
 /app/build/
 /local.properties
+
+# projectM build cache (scripts/build-projectm.sh)
+/.projectm-cache/

@@ -10,8 +10,8 @@ android {
         applicationId = "com.shyntax.audio"
         minSdk = 26
         targetSdk = 35
-        versionCode = 23
-        versionName = "2.0.0-beta.3"
+        versionCode = 24
+        versionName = "2.0.0-beta.4"
         // Batch 1+2 automated tests (instrumented). Test-only setting; it
         // does not change the shipped app.
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

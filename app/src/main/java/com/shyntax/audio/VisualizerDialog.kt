@@ -1,17 +1,22 @@
 package com.shyntax.audio
 
-import android.app.Activity
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Fullscreen
-import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.Shuffle
+import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
@@ -31,11 +36,12 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.unit.dp
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.floor
@@ -49,151 +55,403 @@ import kotlinx.coroutines.delay
 private val VisualIce = Color(0xFF62D9FF)
 private val VisualBg = Color(0xFF000000)
 
+const val VISUALIZER_MODE_MILKDROP = "Milkdrop"
+
+val VisualizerModes = listOf(
+    "Waveform", "Spectrum", "Circular", "Oscilloscope", "Particles", VISUALIZER_MODE_MILKDROP
+)
+
 /** Deterministic 0..1 pseudo-random per (particle, salt) so particles keep stable identities. */
 private fun particleHash(index: Int, salt: Int): Float {
     val x = sin(index * 127.1 + salt * 311.7) * 43758.5453
     return (x - floor(x)).toFloat()
 }
 
-private val VisualizerModes = listOf("Waveform", "Spectrum", "Circular", "Oscilloscope", "Particles")
-
 /**
- * Visualizer menyatu di tab Putar: strip di bawah sampul, aktif otomatis
- * dari PCM internal saat lagu diputar. Ketuk canvas untuk fullscreen.
- * Pengaturan mode/FPS/kualitas ringkas di balik tombol Tune.
+ * Latar visualizer layar Putar (menggantikan panel terpisah beta.3):
+ * mode Milkdrop dirender projectM lewat GLSurfaceView, mode lama tetap
+ * canvas Compose. Hanya dikomposisikan saat mode tampilan bukan Mati,
+ * jadi mode Mati benar-benar menghentikan render.
  */
 @Composable
-fun VisualizerPanel(
+fun VisualizerBackground(
     mode: String,
     waveform: FloatArray,
     fft: FloatArray,
     fps: Int,
     quality: Int,
-    status: String,
-    onMode: (String) -> Unit,
-    onFps: (Int) -> Unit,
-    onQuality: (Int) -> Unit,
-    onFullscreen: () -> Unit,
+    milkdropPreset: MilkdropPreset?,
+    onMilkdropPresetResult: (MilkdropPreset, Boolean) -> Unit,
+    onMilkdropUnavailable: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var showSettings by remember { mutableStateOf(false) }
+    if (mode == VISUALIZER_MODE_MILKDROP) {
+        MilkdropSurface(
+            preset = milkdropPreset,
+            fps = fps,
+            onPresetResult = onMilkdropPresetResult,
+            onUnavailable = onMilkdropUnavailable,
+            modifier = modifier
+        )
+    } else {
+        VisualizerCanvas(mode, waveform, fft, fps, quality, modifier)
+    }
+}
+
+@Composable
+private fun MilkdropSurface(
+    preset: MilkdropPreset?,
+    fps: Int,
+    onPresetResult: (MilkdropPreset, Boolean) -> Unit,
+    onUnavailable: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val view = remember { MilkdropView(context) }
+    val resultCallback = rememberUpdatedState(onPresetResult)
+    val unavailableCallback = rememberUpdatedState(onUnavailable)
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(view, lifecycleOwner) {
+        view.onPresetLoadResult = { loaded, success -> resultCallback.value(loaded, success) }
+        view.onEngineUnavailable = { unavailableCallback.value() }
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> view.onResume()
+                Lifecycle.Event.ON_PAUSE -> view.onPause()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        view.onResume()
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            view.onPause()
+        }
+    }
+    LaunchedEffect(view, fps) { view.setFps(fps) }
+    LaunchedEffect(view, preset?.id) {
+        preset?.let { view.loadPreset(it) }
+    }
+    AndroidView(factory = { view }, modifier = modifier.background(VisualBg))
+}
+
+/**
+ * Tombol 3 mode tampilan visualizer di layar Putar:
+ * Mati / Background / Fullscreen (background lalu fullscreen sesudah
+ * 2 detik tanpa sentuhan), plus tombol pengaturan visualizer.
+ */
+@Composable
+fun VisualizerDisplayModeBar(
+    displayMode: VisualizerDisplayMode,
+    onDisplayMode: (VisualizerDisplayMode) -> Unit,
+    onOpenSettings: () -> Unit,
+    modifier: Modifier = Modifier
+) {
     Surface(
-        color = ShyntaxPanel,
-        shape = RoundedCornerShape(16.dp),
+        color = ShyntaxPanel.copy(alpha = 0.82f),
+        shape = RoundedCornerShape(14.dp),
         modifier = modifier.fillMaxWidth()
     ) {
-        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("VISUALIZER", color = ShyntaxIce, style = MaterialTheme.typography.labelLarge)
-                    Text(status, color = ShyntaxMuted, style = MaterialTheme.typography.labelSmall, maxLines = 1)
-                }
-                IconButton(onClick = { showSettings = !showSettings }) {
-                    Icon(Icons.Default.Tune, contentDescription = "Pengaturan visualizer", tint = ShyntaxIce)
-                }
-                IconButton(onClick = onFullscreen) {
-                    Icon(Icons.Default.Fullscreen, contentDescription = "Visualizer layar penuh", tint = ShyntaxIce)
-                }
+        Row(
+            Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                "VISUALIZER",
+                color = ShyntaxIce,
+                style = MaterialTheme.typography.labelMedium,
+                modifier = Modifier.weight(1f)
+            )
+            VisualizerDisplayMode.entries.forEach { mode ->
+                FilterChip(
+                    selected = displayMode == mode,
+                    onClick = { onDisplayMode(mode) },
+                    label = { Text(mode.label) }
+                )
             }
-            Box(Modifier.fillMaxWidth().height(130.dp).clickable { onFullscreen() }) {
-                VisualizerCanvas(mode, waveform, fft, fps, quality, Modifier.fillMaxSize())
-            }
-            if (showSettings) {
-                VisualizerSettings(mode, fps, quality, onMode, onFps, onQuality)
+            IconButton(onClick = onOpenSettings) {
+                Icon(Icons.Default.Tune, contentDescription = "Pengaturan visualizer", tint = ShyntaxIce)
             }
         }
     }
 }
 
-/** Fullscreen visualizer: ketuk atau Back untuk keluar, system bar disembunyikan. */
+/**
+ * Pengaturan visualizer: mode tampilan, mode visual (termasuk Milkdrop),
+ * FPS, kualitas, dan untuk Milkdrop: ganti preset (sebelumnya/berikutnya/
+ * acak/daftar), impor preset sendiri, hapus preset saya, dan lisensi.
+ */
 @Composable
-fun VisualizerFullscreen(
+fun VisualizerSettingsDialog(
+    displayMode: VisualizerDisplayMode,
+    onDisplayMode: (VisualizerDisplayMode) -> Unit,
     mode: String,
-    waveform: FloatArray,
-    fft: FloatArray,
     fps: Int,
     quality: Int,
     status: String,
     onMode: (String) -> Unit,
     onFps: (Int) -> Unit,
     onQuality: (Int) -> Unit,
-    onExit: () -> Unit
+    presets: List<MilkdropPreset>,
+    selectedPreset: MilkdropPreset?,
+    presetMessage: String,
+    onSelectPreset: (MilkdropPreset) -> Unit,
+    onPreviousPreset: () -> Unit,
+    onNextPreset: () -> Unit,
+    onRandomPreset: () -> Unit,
+    onImportPreset: () -> Unit,
+    onDeletePreset: (MilkdropPreset) -> Unit,
+    onDismiss: () -> Unit
 ) {
-    val view = LocalView.current
-    DisposableEffect(Unit) {
-        val window = (view.context as? Activity)?.window
-        val controller = window?.let { WindowCompat.getInsetsController(it, view) }
-        controller?.systemBarsBehavior =
-            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        controller?.hide(WindowInsetsCompat.Type.systemBars())
-        onDispose {
-            controller?.show(WindowInsetsCompat.Type.systemBars())
-        }
-    }
-    BackHandler { onExit() }
-    var showSettings by remember { mutableStateOf(false) }
-    Box(Modifier.fillMaxSize().background(VisualBg)) {
-        Box(Modifier.fillMaxSize().clickable { onExit() }) {
-            VisualizerCanvas(mode, waveform, fft, fps, quality, Modifier.fillMaxSize())
-        }
-        Row(
-            Modifier.align(Alignment.TopEnd).padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(onClick = { showSettings = !showSettings }) {
-                Icon(Icons.Default.Tune, contentDescription = "Pengaturan visualizer", tint = ShyntaxIce)
-            }
-            IconButton(onClick = onExit) {
-                Icon(Icons.Default.FullscreenExit, contentDescription = "Keluar layar penuh", tint = ShyntaxIce)
-            }
-        }
-        if (showSettings) {
-            Surface(
-                color = ShyntaxPanel,
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(12.dp)
+    var showPresetList by remember { mutableStateOf(false) }
+    var showLicense by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ShyntaxPanel,
+        title = { Text("Visualizer", color = ShyntaxText) },
+        text = {
+            Column(
+                Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(status, color = ShyntaxMuted, style = MaterialTheme.typography.bodySmall)
-                    VisualizerSettings(mode, fps, quality, onMode, onFps, onQuality)
+                Text(status, color = ShyntaxMuted, style = MaterialTheme.typography.bodySmall)
+                Text("Tampilan di layar Putar", color = ShyntaxText, style = MaterialTheme.typography.labelLarge)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    VisualizerDisplayMode.entries.forEach { display ->
+                        FilterChip(
+                            selected = displayMode == display,
+                            onClick = { onDisplayMode(display) },
+                            label = { Text(display.label) }
+                        )
+                    }
+                }
+                Text(
+                    "Mati: pemutar biasa, visualizer berhenti total. Background: visualizer " +
+                        "di belakang UI pemutar. Fullscreen: background, lalu UI hilang " +
+                        "sesudah 2 detik tanpa sentuhan; sentuh layar untuk memunculkannya, " +
+                        "Back kembali ke Background.",
+                    color = ShyntaxMuted,
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Text("Mode visual", color = ShyntaxText, style = MaterialTheme.typography.labelLarge)
+                Row(
+                    Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    VisualizerModes.forEach {
+                        FilterChip(selected = mode == it, onClick = { onMode(it) }, label = { Text(it) })
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("${fps} FPS", color = ShyntaxText, style = MaterialTheme.typography.labelMedium)
+                    listOf(15, 30, 60).forEach { value ->
+                        FilterChip(selected = fps == value, onClick = { onFps(value) }, label = { Text("$value") })
+                    }
+                }
+                if (mode != VISUALIZER_MODE_MILKDROP) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("${quality} BINS", color = ShyntaxText, style = MaterialTheme.typography.labelMedium)
+                        Slider(
+                            value = quality.toFloat(),
+                            onValueChange = { onQuality((it.toInt() / 32 * 32).coerceIn(32, 128)) },
+                            valueRange = 32f..128f, steps = 2,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                if (mode == VISUALIZER_MODE_MILKDROP) {
+                    HorizontalDivider(color = ShyntaxBorder)
+                    Text("Preset Milkdrop", color = ShyntaxText, style = MaterialTheme.typography.labelLarge)
+                    Text(
+                        selectedPreset?.let {
+                            "${it.displayName}  •  ${if (it.isUser) "Saya" else it.category}"
+                        } ?: "Belum ada preset",
+                        color = ShyntaxMuted,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        IconButton(onClick = onPreviousPreset) {
+                            Icon(Icons.Default.SkipPrevious, contentDescription = "Preset sebelumnya", tint = ShyntaxIce)
+                        }
+                        IconButton(onClick = onRandomPreset) {
+                            Icon(Icons.Default.Shuffle, contentDescription = "Preset acak", tint = ShyntaxIce)
+                        }
+                        IconButton(onClick = onNextPreset) {
+                            Icon(Icons.Default.SkipNext, contentDescription = "Preset berikutnya", tint = ShyntaxIce)
+                        }
+                        TextButton(onClick = { showPresetList = true }) {
+                            Icon(Icons.Default.List, contentDescription = null, tint = ShyntaxIce)
+                            Spacer(Modifier.width(4.dp))
+                            Text("Daftar preset", color = ShyntaxIce)
+                        }
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        TextButton(onClick = onImportPreset) {
+                            Icon(Icons.Default.Add, contentDescription = null, tint = ShyntaxIce)
+                            Spacer(Modifier.width(4.dp))
+                            Text("Tambah preset saya (.milk/.zip)", color = ShyntaxIce)
+                        }
+                        if (selectedPreset?.isUser == true) {
+                            TextButton(onClick = { onDeletePreset(selectedPreset) }) {
+                                Icon(Icons.Default.Delete, contentDescription = null, tint = ShyntaxDanger)
+                                Spacer(Modifier.width(4.dp))
+                                Text("Hapus preset ini", color = ShyntaxDanger)
+                            }
+                        }
+                    }
+                    if (presetMessage.isNotBlank()) {
+                        Text(presetMessage, color = ShyntaxMuted, style = MaterialTheme.typography.bodySmall)
+                    }
+                    TextButton(onClick = { showLicense = true }) {
+                        Text("Lisensi projectM & preset", color = ShyntaxIce)
+                    }
                 }
             }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Tutup", color = ShyntaxIce) }
         }
+    )
+    if (showPresetList) {
+        MilkdropPresetListDialog(
+            presets = presets,
+            selectedId = selectedPreset?.id,
+            onSelect = {
+                onSelectPreset(it)
+                showPresetList = false
+            },
+            onDelete = onDeletePreset,
+            onDismiss = { showPresetList = false }
+        )
+    }
+    if (showLicense) {
+        MilkdropLicenseDialog(onDismiss = { showLicense = false })
     }
 }
 
 @Composable
-private fun VisualizerSettings(
-    mode: String,
-    fps: Int,
-    quality: Int,
-    onMode: (String) -> Unit,
-    onFps: (Int) -> Unit,
-    onQuality: (Int) -> Unit
+private fun MilkdropPresetListDialog(
+    presets: List<MilkdropPreset>,
+    selectedId: String?,
+    onSelect: (MilkdropPreset) -> Unit,
+    onDelete: (MilkdropPreset) -> Unit,
+    onDismiss: () -> Unit
 ) {
-    Row(
-        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        VisualizerModes.forEach {
-            FilterChip(selected = mode == it, onClick = { onMode(it) }, label = { Text(it) })
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ShyntaxPanel,
+        title = { Text("Pilih preset Milkdrop", color = ShyntaxText) },
+        text = {
+            if (presets.isEmpty()) {
+                Text("Belum ada preset.", color = ShyntaxMuted)
+            } else {
+                LazyColumn(Modifier.heightIn(max = 420.dp)) {
+                    items(presets, key = { it.id }) { preset ->
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable { onSelect(preset) }
+                                .padding(vertical = 8.dp, horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    preset.displayName,
+                                    color = if (preset.id == selectedId) ShyntaxIce else ShyntaxText,
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                                Text(
+                                    if (preset.isUser) "Saya" else preset.category,
+                                    color = ShyntaxMuted,
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                            if (preset.isUser) {
+                                IconButton(onClick = { onDelete(preset) }) {
+                                    Icon(
+                                        Icons.Default.Delete,
+                                        contentDescription = "Hapus preset ${preset.displayName}",
+                                        tint = ShyntaxDanger
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Tutup", color = ShyntaxIce) }
         }
-    }
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("${fps} FPS", color = ShyntaxText, style = MaterialTheme.typography.labelMedium)
-        listOf(15, 30, 60).forEach { value ->
-            FilterChip(selected = fps == value, onClick = { onFps(value) }, label = { Text("$value") })
+    )
+}
+
+/** Atribusi + lisensi projectM (LGPL-2.1) dan preset cream-of-the-crop. */
+@Composable
+private fun MilkdropLicenseDialog(onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ShyntaxPanel,
+        title = { Text("Lisensi Milkdrop", color = ShyntaxText) },
+        text = {
+            Column(
+                Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    "Mesin visualisasi Milkdrop adalah projectM 4.1.8 " +
+                        "(projectM-visualizer/projectm), dilisensikan di bawah GNU Lesser " +
+                        "General Public License versi 2.1 (LGPL-2.1). Library-nya dibundel " +
+                        "sebagai berkas terpisah libprojectM-4.so yang bisa diganti dengan " +
+                        "build projectM lain yang kompatibel; kode sumbernya tersedia di " +
+                        "github.com/projectM-visualizer/projectm. Teks lisensi lengkap ada " +
+                        "di docs/THIRD_PARTY.md pada repositori Shyntax Audio.",
+                    color = ShyntaxMuted,
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Text(
+                    "Preset bawaan adalah subset dari \"Cream of the Crop\" " +
+                        "(projectM-visualizer/presets-cream-of-the-crop, dikurasi ISOSCELES); " +
+                        "nama berkas preset dipertahankan apa adanya untuk atribusi penulisnya. " +
+                        "LICENSE.md dari paket itu disertakan apa adanya di aplikasi " +
+                        "(assets/milkdrop/LICENSE.md) dan berbunyi:",
+                    color = ShyntaxMuted,
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Text(
+                    "\"Milkdrop presets were, in almost all cases, not released under any " +
+                        "specific license. Theoretically, each preset author holds the full " +
+                        "copyright on any released presets. Since the presets were freely " +
+                        "released and have been used in so many packages and applications in " +
+                        "the past two decades, it is safe to assume them to be in the public " +
+                        "domain.\n\nIf any preset author doesn't want their own creation in " +
+                        "this repository, please contact the projectM team and we will remove " +
+                        "the preset(s) from future releases.\"",
+                    color = ShyntaxMuted,
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Text(
+                    "Penulis preset yang keberatan presetnya disertakan dapat menghubungi " +
+                        "tim projectM untuk penghapusan dari rilis berikutnya, atau membuka " +
+                        "issue di repositori Shyntax Audio agar preset itu dicabut dari " +
+                        "aplikasi ini.",
+                    color = ShyntaxMuted,
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Tutup", color = ShyntaxIce) }
         }
-    }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("${quality} BINS", color = ShyntaxText, style = MaterialTheme.typography.labelMedium)
-        Slider(
-            value = quality.toFloat(),
-            onValueChange = { onQuality((it.toInt() / 32 * 32).coerceIn(32, 128)) },
-            valueRange = 32f..128f, steps = 2,
-            modifier = Modifier.weight(1f)
-        )
-    }
+    )
 }
 
 @Composable
@@ -262,7 +520,7 @@ private fun VisualizerCanvas(
         }
     }
 
-    Canvas(modifier.background(VisualBg, RoundedCornerShape(16.dp))) {
+    Canvas(modifier.background(VisualBg)) {
         // Read once per scheduled frame to invalidate the drawing layer without per-bin Compose state.
         frameVersion
         val w = size.width
