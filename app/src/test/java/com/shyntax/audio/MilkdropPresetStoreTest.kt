@@ -46,6 +46,36 @@ class MilkdropPresetStoreTest {
     }
 
     @Test
+    fun bundledIndexListsAllFortyPresetsAndEveryFileExists() {
+        // Daftar preset yang ditampilkan ke pengguna berasal dari indeks
+        // ini; beta.5 memastikan tidak ada preset bawaan yang hilang
+        // dari daftar (King hanya melihat 6 mode visual, bukan preset).
+        val indexFile = File("src/main/assets/milkdrop/presets.txt")
+        assertTrue("indeks preset tidak ketemu: ${indexFile.absolutePath}", indexFile.isFile)
+        val presets = MilkdropPresetStore.parseBundledIndex(
+            indexFile.readText(), userDir
+        )
+        assertEquals(40, presets.size)
+        assertEquals(40, presets.map { it.id }.toSet().size)
+        presets.forEach { preset ->
+            assertFalse(preset.isUser)
+            assertTrue(preset.displayName.isNotBlank())
+            val asset = File("src/main/assets/milkdrop/presets", preset.fileName)
+            assertTrue("berkas preset hilang: ${preset.fileName}", asset.isFile)
+            assertTrue(asset.length() > 0L)
+        }
+        // Prev/next menjangkau seluruh daftar, bukan sebagian.
+        var index = 0
+        val visited = mutableSetOf<Int>()
+        repeat(presets.size) {
+            visited += index
+            index = MilkdropPresetStore.nextIndex(index, presets.size)
+        }
+        assertEquals(presets.size, visited.size)
+        assertEquals(0, index)
+    }
+
+    @Test
     fun importMilkAcceptsValidPresetAndPersistsInScan() {
         val result = MilkdropPresetStore.importMilkBytes("Geiss - Test.milk", milkBytes(), userDir)
         assertEquals(1, result.imported.size)

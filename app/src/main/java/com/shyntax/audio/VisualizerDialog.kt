@@ -2,6 +2,8 @@ package com.shyntax.audio
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -12,6 +14,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.Waves
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Shuffle
@@ -137,43 +142,50 @@ private fun MilkdropSurface(
 }
 
 /**
- * Tombol 3 mode tampilan visualizer di layar Putar:
- * Mati / Background / Fullscreen (background lalu fullscreen sesudah
- * 2 detik tanpa sentuhan), plus tombol pengaturan visualizer.
+ * Satu tombol ringkas 3 fungsi visualizer di header layar Putar
+ * (keputusan King beta.5, menggantikan panel besar beta.4):
+ * sekali ketuk berganti Mati -> Background -> Fullscreen -> Mati,
+ * ikon + label kecil menunjukkan mode aktif, tekan lama membuka
+ * pengaturan preset/FPS/impor.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun VisualizerDisplayModeBar(
+fun VisualizerModeButton(
     displayMode: VisualizerDisplayMode,
-    onDisplayMode: (VisualizerDisplayMode) -> Unit,
+    onCycleMode: () -> Unit,
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val (icon, shortLabel) = when (displayMode) {
+        VisualizerDisplayMode.Off -> Icons.Default.VisibilityOff to "Mati"
+        VisualizerDisplayMode.Background -> Icons.Default.Waves to "Latar"
+        VisualizerDisplayMode.BackgroundFullscreen -> Icons.Default.Fullscreen to "Full"
+    }
     Surface(
         color = ShyntaxPanel.copy(alpha = 0.82f),
-        shape = RoundedCornerShape(14.dp),
-        modifier = modifier.fillMaxWidth()
+        shape = RoundedCornerShape(999.dp),
+        modifier = modifier.combinedClickable(
+            onClick = onCycleMode,
+            onLongClick = onOpenSettings
+        )
     ) {
         Row(
-            Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
-            Text(
-                "VISUALIZER",
-                color = ShyntaxIce,
-                style = MaterialTheme.typography.labelMedium,
-                modifier = Modifier.weight(1f)
+            Icon(
+                icon,
+                contentDescription = "Visualizer: ${displayMode.label}. Ketuk untuk ganti mode, tekan lama untuk pengaturan preset",
+                tint = if (displayMode == VisualizerDisplayMode.Off) ShyntaxMuted else ShyntaxIce,
+                modifier = Modifier.size(18.dp)
             )
-            VisualizerDisplayMode.entries.forEach { mode ->
-                FilterChip(
-                    selected = displayMode == mode,
-                    onClick = { onDisplayMode(mode) },
-                    label = { Text(mode.label) }
-                )
-            }
-            IconButton(onClick = onOpenSettings) {
-                Icon(Icons.Default.Tune, contentDescription = "Pengaturan visualizer", tint = ShyntaxIce)
-            }
+            Text(
+                shortLabel,
+                color = if (displayMode == VisualizerDisplayMode.Off) ShyntaxMuted else ShyntaxIce,
+                style = MaterialTheme.typography.labelSmall,
+                maxLines = 1
+            )
         }
     }
 }
@@ -195,6 +207,7 @@ fun VisualizerSettingsDialog(
     onFps: (Int) -> Unit,
     onQuality: (Int) -> Unit,
     presets: List<MilkdropPreset>,
+    failedPresetIds: Set<String> = emptySet(),
     selectedPreset: MilkdropPreset?,
     presetMessage: String,
     onSelectPreset: (MilkdropPreset) -> Unit,
@@ -261,9 +274,21 @@ fun VisualizerSettingsDialog(
                         )
                     }
                 }
-                if (mode == VISUALIZER_MODE_MILKDROP) {
+                // Bagian preset SELALU tampil (beta.5): sebelumnya hanya
+                // muncul bila mode visual sudah Milkdrop, jadi King yang
+                // mode tersimpannya Spectrum hanya melihat 6 mode visual
+                // dan mengira cuma 6 preset yang bisa dipakai. Memilih
+                // preset di sini otomatis memindah mode ke Milkdrop.
+                run {
                     HorizontalDivider(color = ShyntaxBorder)
                     Text("Preset Milkdrop", color = ShyntaxText, style = MaterialTheme.typography.labelLarge)
+                    Text(
+                        "${presets.count { !it.isUser }} preset bawaan" +
+                            (if (presets.any { it.isUser }) " + ${presets.count { it.isUser }} preset saya" else "") +
+                            " — ketuk Daftar preset untuk memilih semuanya",
+                        color = ShyntaxMuted,
+                        style = MaterialTheme.typography.bodySmall
+                    )
                     Text(
                         selectedPreset?.let {
                             "${it.displayName}  •  ${if (it.isUser) "Saya" else it.category}"
@@ -323,6 +348,7 @@ fun VisualizerSettingsDialog(
     if (showPresetList) {
         MilkdropPresetListDialog(
             presets = presets,
+            failedPresetIds = failedPresetIds,
             selectedId = selectedPreset?.id,
             onSelect = {
                 onSelectPreset(it)
@@ -340,6 +366,7 @@ fun VisualizerSettingsDialog(
 @Composable
 private fun MilkdropPresetListDialog(
     presets: List<MilkdropPreset>,
+    failedPresetIds: Set<String> = emptySet(),
     selectedId: String?,
     onSelect: (MilkdropPreset) -> Unit,
     onDelete: (MilkdropPreset) -> Unit,
@@ -369,8 +396,17 @@ private fun MilkdropPresetListDialog(
                                     style = MaterialTheme.typography.bodyMedium
                                 )
                                 Text(
-                                    if (preset.isUser) "Saya" else preset.category,
-                                    color = ShyntaxMuted,
+                                    (if (preset.isUser) "Saya" else preset.category) +
+                                        if (preset.id in failedPresetIds) {
+                                            "  •  gagal dimuat di perangkat ini (tetap bisa dicoba lagi)"
+                                        } else {
+                                            ""
+                                        },
+                                    color = if (preset.id in failedPresetIds) {
+                                        ShyntaxDanger
+                                    } else {
+                                        ShyntaxMuted
+                                    },
                                     style = MaterialTheme.typography.labelSmall
                                 )
                             }

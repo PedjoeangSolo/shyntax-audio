@@ -14,6 +14,9 @@ enum class VisualizerDisplayMode(val prefValue: String, val label: String) {
     Background("background", "Background"),
     BackgroundFullscreen("background_fullscreen", "Fullscreen");
 
+    /** Mode berikutnya untuk satu tombol 3 fungsi: Mati -> Background -> Fullscreen -> Mati. */
+    fun next(): VisualizerDisplayMode = entries[(ordinal + 1) % entries.size]
+
     companion object {
         fun fromPref(value: String?): VisualizerDisplayMode =
             entries.firstOrNull { it.prefValue == value } ?: Off
@@ -43,6 +46,10 @@ data class VisualizerDisplayState(
     /** Ganti mode dari tombol 3 mode: UI selalu muncul, timer mulai ulang. */
     fun onModeSelected(newMode: VisualizerDisplayMode, nowMs: Long): VisualizerDisplayState =
         copy(mode = newMode, uiVisible = true, lastTouchMs = nowMs)
+
+    /** Satu ketuk tombol visualizer: putar ke mode berikutnya. */
+    fun onCycleMode(nowMs: Long): VisualizerDisplayState =
+        onModeSelected(mode.next(), nowMs)
 
     /**
      * Sentuhan layar: bila UI sedang sembunyi (fullscreen), sentuhan itu

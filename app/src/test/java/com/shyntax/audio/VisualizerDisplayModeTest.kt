@@ -114,6 +114,35 @@ class VisualizerDisplayModeTest {
     }
 
     @Test
+    fun oneButtonCyclesOffBackgroundFullscreenOff() {
+        var state = VisualizerDisplayState()
+        assertEquals(VisualizerDisplayMode.Off, state.mode)
+        state = state.onCycleMode(nowMs = 1_000)
+        assertEquals(VisualizerDisplayMode.Background, state.mode)
+        assertTrue(state.visualizerActive)
+        state = state.onCycleMode(nowMs = 2_000)
+        assertEquals(VisualizerDisplayMode.BackgroundFullscreen, state.mode)
+        assertTrue(state.uiVisible)
+        state = state.onCycleMode(nowMs = 3_000)
+        assertEquals(VisualizerDisplayMode.Off, state.mode)
+        assertFalse(state.visualizerActive)
+        // Siklus penuh kembali ke awal, timer tiap ketuk mulai ulang.
+        assertEquals(3_000L, state.lastTouchMs)
+        assertEquals(
+            VisualizerDisplayMode.Background,
+            VisualizerDisplayMode.Off.next()
+        )
+        assertEquals(
+            VisualizerDisplayMode.BackgroundFullscreen,
+            VisualizerDisplayMode.Background.next()
+        )
+        assertEquals(
+            VisualizerDisplayMode.Off,
+            VisualizerDisplayMode.BackgroundFullscreen.next()
+        )
+    }
+
+    @Test
     fun prefValuesRoundTripAndDefaultToOff() {
         VisualizerDisplayMode.entries.forEach { mode ->
             assertEquals(mode, VisualizerDisplayMode.fromPref(mode.prefValue))

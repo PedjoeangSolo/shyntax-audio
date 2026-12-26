@@ -191,6 +191,7 @@ class MainActivity : ComponentActivity() {
     private var milkdropSelectedPresetId by mutableStateOf<String?>(null)
     private var milkdropLastGoodPresetId by mutableStateOf<String?>(null)
     private var milkdropPresetMessage by mutableStateOf("")
+    private var milkdropFailedPresetIds by mutableStateOf<Set<String>>(emptySet())
     private var milkdropEngineUnavailable by mutableStateOf(false)
     private var visualizerController: PcmVisualizerController? = null
     private var visualizerWave by mutableStateOf(FloatArray(0))
@@ -496,6 +497,13 @@ class MainActivity : ComponentActivity() {
                     onShowVisualizerSettings = { showVisualizerSettings = it },
                     visualizerDisplayState = visualizerDisplayState,
                     onVisualizerDisplayMode = { setVisualizerDisplayMode(it) },
+                    onCycleVisualizerDisplayMode = {
+                        applyVisualizerDisplayState(
+                            visualizerDisplayState.onCycleMode(
+                                android.os.SystemClock.elapsedRealtime()
+                            )
+                        )
+                    },
                     onVisualizerTouch = {
                         visualizerDisplayState = visualizerDisplayState.onTouch(
                             android.os.SystemClock.elapsedRealtime()
@@ -518,6 +526,7 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     milkdropPresets = milkdropPresets,
+                    milkdropFailedPresetIds = milkdropFailedPresetIds,
                     milkdropSelectedPreset = selectedMilkdropPreset(),
                     milkdropPresetMessage = milkdropPresetMessage,
                     onSelectMilkdropPreset = { selectMilkdropPreset(it) },
@@ -1296,6 +1305,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun selectMilkdropPreset(preset: MilkdropPreset) {
+        // Memilih preset berarti memakai Milkdrop, apa pun mode visual
+        // sebelumnya (beta.5: preset tidak lagi tersembunyi di balik mode).
+        if (visualizerMode != VISUALIZER_MODE_MILKDROP) {
+            visualizerMode = VISUALIZER_MODE_MILKDROP
+            getSharedPreferences("shyntax_visualizer", MODE_PRIVATE).edit()
+                .putString("mode", VISUALIZER_MODE_MILKDROP).apply()
+            refreshVisualizerController()
+        }
         milkdropSelectedPresetId = preset.id
         milkdropPresetMessage = ""
         getSharedPreferences("shyntax_visualizer", MODE_PRIVATE).edit()
@@ -1311,10 +1328,12 @@ class MainActivity : ComponentActivity() {
 
     private fun onMilkdropPresetLoadResult(preset: MilkdropPreset, success: Boolean) {
         if (success) {
+            milkdropFailedPresetIds = milkdropFailedPresetIds - preset.id
             milkdropLastGoodPresetId = preset.id
             milkdropEngineUnavailable = false
             if (milkdropPresetMessage.startsWith("Preset")) milkdropPresetMessage = ""
         } else {
+            milkdropFailedPresetIds = milkdropFailedPresetIds + preset.id
             milkdropPresetMessage =
                 "Preset \"${preset.displayName}\" gagal dimuat; preset sebelumnya tetap jalan."
             // Kembalikan pilihan ke preset terakhir yang terbukti jalan.
@@ -2207,10 +2226,12 @@ private fun AudioHome(
     showVisualizerSettings: Boolean, onShowVisualizerSettings: (Boolean) -> Unit,
     visualizerDisplayState: VisualizerDisplayState,
     onVisualizerDisplayMode: (VisualizerDisplayMode) -> Unit,
+    onCycleVisualizerDisplayMode: () -> Unit,
     onVisualizerTouch: () -> Unit,
     onVisualizerFadeTimer: () -> Unit,
     onVisualizerBack: () -> Boolean,
     milkdropPresets: List<MilkdropPreset>,
+    milkdropFailedPresetIds: Set<String>,
     milkdropSelectedPreset: MilkdropPreset?,
     milkdropPresetMessage: String,
     onSelectMilkdropPreset: (MilkdropPreset) -> Unit,
@@ -2449,6 +2470,7 @@ private fun AudioHome(
             onFps = onVisualizerFps,
             onQuality = onVisualizerQuality,
             presets = milkdropPresets,
+            failedPresetIds = milkdropFailedPresetIds,
             selectedPreset = milkdropSelectedPreset,
             presetMessage = milkdropPresetMessage,
             onSelectPreset = onSelectMilkdropPreset,
@@ -3300,6 +3322,11 @@ private fun AudioHome(
                                 softWrap = false
                             )
                         }
+                        VisualizerModeButton(
+                            displayMode = visualizerDisplayState.mode,
+                            onCycleMode = onCycleVisualizerDisplayMode,
+                            onOpenSettings = { onShowVisualizerSettings(true) }
+                        )
                         IconButton(onClick = { dynamicBackground = !dynamicBackground }, modifier = Modifier.size(48.dp)) {
                             Icon(if (dynamicBackground) Icons.Default.ColorLens else Icons.Default.DarkMode, "Ganti tampilan latar", tint = Ice)
                         }
@@ -3352,17 +3379,6 @@ private fun AudioHome(
                             }
                         }
                     }
-
-                    Spacer(Modifier.height(12.dp))
-
-                    // Tombol 3 mode visualizer: Mati / Background /
-                    // Fullscreen. Visualizernya sendiri jadi latar layar
-                    // ini, bukan panel terpisah lagi.
-                    VisualizerDisplayModeBar(
-                        displayMode = visualizerDisplayState.mode,
-                        onDisplayMode = onVisualizerDisplayMode,
-                        onOpenSettings = { onShowVisualizerSettings(true) }
-                    )
 
                     Spacer(Modifier.height(12.dp))
 
