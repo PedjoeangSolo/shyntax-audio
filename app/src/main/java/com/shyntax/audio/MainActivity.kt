@@ -332,7 +332,7 @@ class MainActivity : ComponentActivity() {
         AudioOutputMonitor.start(this)
         refreshSourceMetadata()
         val visualPrefs = getSharedPreferences("shyntax_visualizer", MODE_PRIVATE)
-        visualizerMode = visualPrefs.getString("mode", "Waveform") ?: "Waveform"
+        visualizerMode = visualPrefs.getString("mode", VISUALIZER_MODE_MILKDROP) ?: VISUALIZER_MODE_MILKDROP
         visualizerFps = visualPrefs.getInt("fps", 30).coerceIn(15, 60)
         visualizerQuality = visualPrefs.getInt("quality", 64).coerceIn(32, 128)
         visualizerDisplayState = VisualizerDisplayState(
@@ -1433,7 +1433,7 @@ class MainActivity : ComponentActivity() {
         limiterEnabled = AudioEffectSettingsStore.loadLimiterEnabled(this)
         loadAudioEffectSettings()
         val visualPrefs = getSharedPreferences("shyntax_visualizer", MODE_PRIVATE)
-        visualizerMode = visualPrefs.getString("mode", "Waveform") ?: "Waveform"
+        visualizerMode = visualPrefs.getString("mode", VISUALIZER_MODE_MILKDROP) ?: VISUALIZER_MODE_MILKDROP
         visualizerFps = visualPrefs.getInt("fps", 30).coerceIn(15, 60)
         visualizerQuality = visualPrefs.getInt("quality", 64).coerceIn(32, 128)
         visualizerDisplayState = VisualizerDisplayState(
