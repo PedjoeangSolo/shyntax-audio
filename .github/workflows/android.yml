@@ -70,10 +70,23 @@ jobs:
           path: ${{ runner.temp }}/androidx-media
           key: media3-1.5.1-ffmpeg-release6.0-ndk26.1.10909125-api26-alac-${{ runner.os }}-v1
 
+      # Cache Gradle user home (wrapper dists + dependency modules) so a
+      # Maven Central 429 (run 52017573945) cannot decide the run's fate.
+      - name: Cache Gradle dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper/dists
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', 'gradle/libs.versions.toml') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
+          cache-read-only: false
 
       - name: Prepare release signing keystore
         shell: bash

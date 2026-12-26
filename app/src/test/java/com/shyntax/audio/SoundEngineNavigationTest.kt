@@ -85,7 +85,7 @@ class SoundEngineNavigationTest {
         composeRule.waitUntil(timeoutMillis = 10_000) {
             composeRule.onAllNodesWithText("Belum ada lagu").fetchSemanticsNodes().isEmpty()
         }
-        composeRule.waitForIdle()
+        PendingFrame.settle(composeRule, launched!!)
         // Aplikasi sudah settled; mulai merekam penulisan state dan pasang
         // watchdog sebelum navigasi ke Mesin Suara. Lihat FrameDiagnostics.
         FrameDiagnostics.start(javaClass.simpleName, launched!!)

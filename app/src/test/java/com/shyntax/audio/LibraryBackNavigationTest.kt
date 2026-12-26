@@ -89,13 +89,13 @@ class LibraryBackNavigationTest {
 
     private fun openPlaylistsAndCreate(name: String) {
         composeRule.onNodeWithText("Daftar Putar").performClick()
-        composeRule.waitForIdle()
+        PendingFrame.settle(composeRule, launched!!)
         composeRule.onNode(
             hasSetTextAction() and hasAnyDescendant(hasText("Nama daftar putar baru")),
             useUnmergedTree = true
         ).performTextInput(name)
         composeRule.onNodeWithText("Buat").performClick()
-        composeRule.waitForIdle()
+        PendingFrame.settle(composeRule, launched!!)
         composeRule.onNodeWithText(name).assertIsDisplayed()
     }
 
@@ -106,9 +106,9 @@ class LibraryBackNavigationTest {
         val activity = launchSeededLibrary()
         openPlaylistsAndCreate("Tes C1")
         composeRule.onNodeWithText("Tes C1").performClick()
-        composeRule.waitForIdle()
+        PendingFrame.settle(composeRule, launched!!)
         composeRule.onNodeWithText("Tambah Lagu").performClick()
-        composeRule.waitForIdle()
+        PendingFrame.settle(composeRule, launched!!)
         composeRule.onNodeWithText("Selesai memilih").assertIsDisplayed()
 
         pressBack(activity)
@@ -125,7 +125,7 @@ class LibraryBackNavigationTest {
         val activity = launchSeededLibrary()
         openPlaylistsAndCreate("Tes C2")
         composeRule.onNodeWithText("Tes C2").performClick()
-        composeRule.waitForIdle()
+        PendingFrame.settle(composeRule, launched!!)
         composeRule.onNodeWithText("Tambah Lagu").assertIsDisplayed()
 
         pressBack(activity)
@@ -145,7 +145,7 @@ class LibraryBackNavigationTest {
             hasSetTextAction() and hasAnyDescendant(hasText("Cari lagu, album, atau artis…")),
             useUnmergedTree = true
         ).performTextInput("zzz")
-        composeRule.waitForIdle()
+        PendingFrame.settle(composeRule, launched!!)
         composeRule.onNodeWithText("Tidak ada lagu yang cocok.").assertIsDisplayed()
 
         pressBack(activity)
@@ -167,7 +167,7 @@ class LibraryBackNavigationTest {
     fun c4_backAtHierarchyRoot_returnsToBeranda() {
         val activity = launchSeededLibrary()
         composeRule.onNodeWithText("Hirarki Folder").performClick()
-        composeRule.waitForIdle()
+        PendingFrame.settle(composeRule, launched!!)
         composeRule.onNodeWithText("HIRARKI FOLDER").assertIsDisplayed()
         composeRule.onNodeWithText("Lihat 1 lagu di folder ini").assertIsDisplayed()
 
@@ -184,9 +184,9 @@ class LibraryBackNavigationTest {
     fun c5_backInsideGroup_clearsGroupFilter() {
         val activity = launchSeededLibrary()
         composeRule.onNodeWithText("Album").performClick()
-        composeRule.waitForIdle()
+        PendingFrame.settle(composeRule, launched!!)
         composeRule.onNodeWithText("Album tidak diketahui").performClick()
-        composeRule.waitForIdle()
+        PendingFrame.settle(composeRule, launched!!)
         composeRule.onNodeWithText("ALBUM TIDAK DIKETAHUI").assertIsDisplayed()
 
         pressBack(activity)
@@ -202,7 +202,7 @@ class LibraryBackNavigationTest {
     fun c6_backFromFavoritesOnly_landsOnBeranda() {
         val activity = launchSeededLibrary()
         composeRule.onNodeWithText("Favorit").performClick()
-        composeRule.waitForIdle()
+        PendingFrame.settle(composeRule, launched!!)
         composeRule.onNodeWithText("LAGU FAVORIT").assertIsDisplayed()
 
         pressBack(activity)
@@ -218,7 +218,7 @@ class LibraryBackNavigationTest {
     fun c7_backFromOtherTab_returnsToBeranda() {
         val activity = launchSeededLibrary()
         composeRule.onNodeWithText("Album").performClick()
-        composeRule.waitForIdle()
+        PendingFrame.settle(composeRule, launched!!)
         composeRule.onNodeWithText("Kembali ke pustaka").assertIsDisplayed()
 
         pressBack(activity)
@@ -235,18 +235,18 @@ class LibraryBackNavigationTest {
     fun c9_leaveAndReenterLibrary_keepsTabAndGroupPosition() {
         launchSeededLibrary()
         composeRule.onNodeWithText("Album").performClick()
-        composeRule.waitForIdle()
+        PendingFrame.settle(composeRule, launched!!)
         composeRule.onNodeWithText("Album tidak diketahui").performClick()
-        composeRule.waitForIdle()
+        PendingFrame.settle(composeRule, launched!!)
         composeRule.onNodeWithText("ALBUM TIDAK DIKETAHUI").assertIsDisplayed()
 
         composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_PLAYER).performClick()
-        composeRule.waitForIdle()
+        PendingFrame.settle(composeRule, launched!!)
         composeRule.onNodeWithTag(ShyntaxTestTags.NOW_PLAYING_SCREEN).assertIsDisplayed()
         composeRule.onNodeWithText("NOW PLAYING").assertIsDisplayed()
 
         composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_LIBRARY).performClick()
-        composeRule.waitForIdle()
+        PendingFrame.settle(composeRule, launched!!)
 
         composeRule.onNodeWithText("ALBUM TIDAK DIKETAHUI").assertIsDisplayed()
         composeRule.onNodeWithText("Semua Lagu").assertDoesNotExist()

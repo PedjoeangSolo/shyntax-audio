@@ -316,7 +316,7 @@ class ShyntaxThemeTest {
         composeRule.waitUntil(timeoutMillis = 10_000) {
             composeRule.onAllNodesWithText("Belum ada lagu").fetchSemanticsNodes().isEmpty()
         }
-        composeRule.waitForIdle()
+        PendingFrame.settle(composeRule, launched!!)
         FrameDiagnostics.start(javaClass.simpleName, launched!!)
         return launched!!
     }

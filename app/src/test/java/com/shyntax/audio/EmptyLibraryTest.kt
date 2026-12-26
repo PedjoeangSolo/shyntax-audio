@@ -129,17 +129,18 @@ internal object LibraryTestSeed {
      * flushes notifications first, which is why every performClick case
      * passed throughout.
      *
-     * So flush the snapshot explicitly, then hand synchronization back
-     * to the rule: waitForIdle() drives the Robolectric idling strategy,
-     * which drains recomposer, snapshot and frame awaiters together.
-     * autoAdvance stays on; turning it off was what kept the pending
-     * recomposition from ever being applied.
+     * So flush the snapshot explicitly, then draw the pending frame
+     * ourselves via PendingFrame.settle. Bare waitForIdle() spins 60 s
+     * here: composition/layout finish but AndroidComposeView stays dirty
+     * and Robolectric's Choreographer never schedules the frame (run
+     * #240, FrameDiagnostics). autoAdvance stays on; turning it off was
+     * what kept the pending recomposition from ever being applied.
      */
     fun settleAfterExternalChange(rule: ComposeTestRule, label: String, activity: Activity) {
         Snapshot.sendApplyNotifications()
         shadowOf(Looper.getMainLooper()).idle()
         rule.mainClock.autoAdvance = true
-        rule.waitForIdle()
+        PendingFrame.settle(rule, activity)
         diagnose(rule, label, activity)
     }
 
@@ -183,7 +184,7 @@ class EmptyLibraryTest {
     private fun launchEmpty(): MainActivity {
         controller = LibraryTestSeed.launch(emptyList())
         controller!!.onActivity { launched = it }
-        composeRule.waitForIdle()
+        PendingFrame.settle(composeRule, launched!!)
         return launched!!
     }
 
@@ -239,7 +240,7 @@ class EmptyLibraryTest {
         drainStartedActivities(activity)
 
         composeRule.onNodeWithText("Pilih folder musik").performClick()
-        composeRule.waitForIdle()
+        PendingFrame.settle(composeRule, launched!!)
 
         val started = shadowOf(activity).nextStartedActivityForResult
         assertEquals(Intent.ACTION_OPEN_DOCUMENT_TREE, started?.intent?.action)
@@ -257,7 +258,7 @@ class EmptyLibraryTest {
         drainStartedActivities(activity)
 
         composeRule.onNodeWithText("atau pilih file audio").performClick()
-        composeRule.waitForIdle()
+        PendingFrame.settle(composeRule, launched!!)
 
         val started = shadowOf(activity).nextStartedActivityForResult
         assertEquals(Intent.ACTION_OPEN_DOCUMENT, started?.intent?.action)
@@ -286,7 +287,7 @@ class EmptyLibraryTest {
             hasSetTextAction() and hasAnyDescendant(hasText("Cari lagu, album, atau artis…")),
             useUnmergedTree = true
         ).performTextInput("zzz")
-        composeRule.waitForIdle()
+        PendingFrame.settle(composeRule, launched!!)
 
         composeRule.onNodeWithText("Perpustakaan masih kosong").assertIsDisplayed()
         composeRule.onNodeWithText("Pilih folder musik").assertIsDisplayed()
@@ -330,7 +331,7 @@ class EmptyLibraryTest {
         drainStartedActivities(activity)
 
         composeRule.onNodeWithText("atau pilih file audio").performClick()
-        composeRule.waitForIdle()
+        PendingFrame.settle(composeRule, launched!!)
         val started = shadowOf(activity).nextStartedActivityForResult
         assertEquals(Intent.ACTION_OPEN_DOCUMENT, started?.intent?.action)
 
