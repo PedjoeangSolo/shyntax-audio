@@ -66,7 +66,7 @@ class ShyntaxAnalyzerProcessor(
         if (sampleCount > 0) {
             val start = inputBuffer.position()
             val end = start + sampleCount * bytesPerSample
-            analyze(inputBuffer, start, end, encoding, sampleCount)
+            analyze(inputBuffer, start, end, encoding, sampleCount, inputAudioFormat.channelCount.coerceAtLeast(1))
         }
 
         // Bit-exact pass-through: replaceOutputBuffer reuses BaseAudioProcessor's direct buffer.
@@ -80,12 +80,15 @@ class ShyntaxAnalyzerProcessor(
         start: Int,
         end: Int,
         encoding: Int,
-        sampleCount: Int
+        sampleCount: Int,
+        channelCount: Int
     ) {
         var peak = 0f
         var sumSquares = 0.0
         var clipped = 0L
         var validSamples = sampleCount
+        frameSum = 0f
+        frameChannel = 0
 
         when (encoding) {
             C.ENCODING_PCM_16BIT -> {
@@ -94,6 +97,7 @@ class ShyntaxAnalyzerProcessor(
                     val sample = (buffer.get(offset).toInt() and 0xFF) or
                         (buffer.get(offset + 1).toInt() shl 8)
                     val normalized = sample / 32768f
+                    feedFrame(normalized, channelCount)
                     val magnitude = abs(normalized)
                     if (magnitude > peak) peak = magnitude
                     sumSquares += normalized.toDouble() * normalized.toDouble()
@@ -111,6 +115,7 @@ class ShyntaxAnalyzerProcessor(
                         (buffer.get(offset + 3).toInt() shl 24)
                     val sample = Float.fromBits(bits)
                     if (sample.isFinite()) {
+                        feedFrame(sample, channelCount)
                         val magnitude = abs(sample)
                         if (magnitude > peak) peak = magnitude
                         sumSquares += sample.toDouble() * sample.toDouble()
@@ -129,6 +134,7 @@ class ShyntaxAnalyzerProcessor(
                         ((buffer.get(offset + 1).toInt() and 0xFF) shl 8) or
                         (buffer.get(offset + 2).toInt() shl 16)
                     val normalized = sample / 8388608f
+                    feedFrame(normalized, channelCount)
                     val magnitude = abs(normalized)
                     if (magnitude > peak) peak = magnitude
                     sumSquares += normalized.toDouble() * normalized.toDouble()
@@ -144,6 +150,7 @@ class ShyntaxAnalyzerProcessor(
                         ((buffer.get(offset + 2).toInt() and 0xFF) shl 16) or
                         (buffer.get(offset + 3).toInt() shl 24)
                     val normalized = sample.toDouble() / 2147483648.0
+                    feedFrame(normalized.toFloat(), channelCount)
                     val magnitude = abs(normalized).toFloat()
                     if (magnitude > peak) peak = magnitude
                     sumSquares += normalized * normalized
@@ -156,6 +163,7 @@ class ShyntaxAnalyzerProcessor(
                 while (offset < end) {
                     val sample = (buffer.get(offset).toInt() and 0xFF) - 128
                     val normalized = sample / 128f
+                    feedFrame(normalized, channelCount)
                     val magnitude = abs(normalized)
                     if (magnitude > peak) peak = magnitude
                     sumSquares += normalized.toDouble() * normalized.toDouble()
@@ -168,6 +176,21 @@ class ShyntaxAnalyzerProcessor(
 
         val rms = if (validSamples > 0) sqrt(sumSquares / validSamples).toFloat() else 0f
         onAnalysis(peak, rms, clipped)
+    }
+
+    // State feed visualizer; field, bukan closure, supaya jalur audio
+    // tidak mengalokasikan apa pun per buffer.
+    private var frameSum = 0f
+    private var frameChannel = 0
+
+    private fun feedFrame(normalized: Float, channelCount: Int) {
+        frameSum += normalized
+        frameChannel++
+        if (frameChannel >= channelCount) {
+            PcmVisualizerFeed.writeMono(frameSum / channelCount)
+            frameSum = 0f
+            frameChannel = 0
+        }
     }
 
     private companion object {

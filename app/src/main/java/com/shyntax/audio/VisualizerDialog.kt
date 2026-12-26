@@ -1,7 +1,10 @@
 package com.shyntax.audio
 
+import android.app.Activity
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -9,8 +12,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -26,9 +31,11 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.floor
@@ -38,8 +45,7 @@ import kotlin.math.sin
 import kotlinx.coroutines.delay
 
 // The canvas stays black with the bright ice blue in every theme: it's a
-// spectrum display, and a pale one would wash the bars out. The dialog
-// around it follows the theme like everything else.
+// spectrum display, and a pale one would wash the bars out.
 private val VisualIce = Color(0xFF62D9FF)
 private val VisualBg = Color(0xFF000000)
 
@@ -49,8 +55,15 @@ private fun particleHash(index: Int, salt: Int): Float {
     return (x - floor(x)).toFloat()
 }
 
+private val VisualizerModes = listOf("Waveform", "Spectrum", "Circular", "Oscilloscope", "Particles")
+
+/**
+ * Visualizer menyatu di tab Putar: strip di bawah sampul, aktif otomatis
+ * dari PCM internal saat lagu diputar. Ketuk canvas untuk fullscreen.
+ * Pengaturan mode/FPS/kualitas ringkas di balik tombol Tune.
+ */
 @Composable
-fun VisualizerDialog(
+fun VisualizerPanel(
     mode: String,
     waveform: FloatArray,
     fft: FloatArray,
@@ -60,68 +73,126 @@ fun VisualizerDialog(
     onMode: (String) -> Unit,
     onFps: (Int) -> Unit,
     onQuality: (Int) -> Unit,
-    onStart: () -> Unit,
-    onStop: () -> Unit,
-    onDismiss: () -> Unit
+    onFullscreen: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    var fullscreen by remember { mutableStateOf(false) }
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = fullscreen)
+    var showSettings by remember { mutableStateOf(false) }
+    Surface(
+        color = ShyntaxPanel,
+        shape = RoundedCornerShape(16.dp),
+        modifier = modifier.fillMaxWidth()
     ) {
-        Surface(
-            color = ShyntaxPanel,
-            shape = RoundedCornerShape(22.dp),
-            modifier = if (fullscreen) Modifier.fillMaxSize() else Modifier.fillMaxWidth()
-        ) {
-            Column(
-                Modifier.padding(16.dp).then(if (fullscreen) Modifier.fillMaxSize() else Modifier),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("AUDIO VISUALIZER", color = ShyntaxIce, style = MaterialTheme.typography.labelLarge)
-                        Text("SHYNTAX • LIVE FFT", color = ShyntaxMuted, style = MaterialTheme.typography.labelSmall)
-                    }
-                    IconButton(onClick = { fullscreen = !fullscreen }) {
-                        Icon(
-                            if (fullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
-                            contentDescription = if (fullscreen) "Keluar layar penuh" else "Layar penuh",
-                            tint = ShyntaxIce
-                        )
-                    }
-                    TextButton(onClick = onDismiss) { Text("Tutup") }
+        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("VISUALIZER", color = ShyntaxIce, style = MaterialTheme.typography.labelLarge)
+                    Text(status, color = ShyntaxMuted, style = MaterialTheme.typography.labelSmall, maxLines = 1)
                 }
-                VisualizerCanvas(
-                    mode, waveform, fft, fps, quality,
-                    if (fullscreen) Modifier.fillMaxWidth().weight(1f)
-                    else Modifier.fillMaxWidth().height(210.dp)
-                )
-                Text(status, color = if (status.startsWith("Terhubung")) ShyntaxIce else ShyntaxMuted,
-                    style = MaterialTheme.typography.bodySmall)
-                Text("MODE", color = ShyntaxIce, style = MaterialTheme.typography.labelSmall)
-                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf("Waveform", "Spectrum", "Circular", "Oscilloscope", "Particles").forEach {
-                        FilterChip(selected = mode == it, onClick = { onMode(it) }, label = { Text(it) })
-                    }
+                IconButton(onClick = { showSettings = !showSettings }) {
+                    Icon(Icons.Default.Tune, contentDescription = "Pengaturan visualizer", tint = ShyntaxIce)
                 }
-                Text("FRAME RATE  •  ${fps} FPS", color = ShyntaxText, style = MaterialTheme.typography.labelMedium)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(15, 30, 60).forEach { value ->
-                        FilterChip(selected = fps == value, onClick = { onFps(value) }, label = { Text("${value}") })
-                    }
+                IconButton(onClick = onFullscreen) {
+                    Icon(Icons.Default.Fullscreen, contentDescription = "Visualizer layar penuh", tint = ShyntaxIce)
                 }
-                Text("KUALITAS  •  ${quality} BINS", color = ShyntaxText, style = MaterialTheme.typography.labelMedium)
-                Slider(value = quality.toFloat(), onValueChange = { onQuality((it.toInt() / 32 * 32).coerceIn(32, 128)) },
-                    valueRange = 32f..128f, steps = 2)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    Button(onClick = onStart, modifier = Modifier.weight(1f)) { Text("Mulai / Sambungkan") }
-                    OutlinedButton(onClick = onStop, modifier = Modifier.weight(1f)) { Text("Jeda") }
-                }
-                Text("Visualizer membaca output sesi pemutar. FPS dan jumlah bin dapat diturunkan untuk menghemat baterai.",
-                    color = ShyntaxMuted, style = MaterialTheme.typography.bodySmall)
+            }
+            Box(Modifier.fillMaxWidth().height(130.dp).clickable { onFullscreen() }) {
+                VisualizerCanvas(mode, waveform, fft, fps, quality, Modifier.fillMaxSize())
+            }
+            if (showSettings) {
+                VisualizerSettings(mode, fps, quality, onMode, onFps, onQuality)
             }
         }
+    }
+}
+
+/** Fullscreen visualizer: ketuk atau Back untuk keluar, system bar disembunyikan. */
+@Composable
+fun VisualizerFullscreen(
+    mode: String,
+    waveform: FloatArray,
+    fft: FloatArray,
+    fps: Int,
+    quality: Int,
+    status: String,
+    onMode: (String) -> Unit,
+    onFps: (Int) -> Unit,
+    onQuality: (Int) -> Unit,
+    onExit: () -> Unit
+) {
+    val view = LocalView.current
+    DisposableEffect(Unit) {
+        val window = (view.context as? Activity)?.window
+        val controller = window?.let { WindowCompat.getInsetsController(it, view) }
+        controller?.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller?.hide(WindowInsetsCompat.Type.systemBars())
+        onDispose {
+            controller?.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+    BackHandler { onExit() }
+    var showSettings by remember { mutableStateOf(false) }
+    Box(Modifier.fillMaxSize().background(VisualBg)) {
+        Box(Modifier.fillMaxSize().clickable { onExit() }) {
+            VisualizerCanvas(mode, waveform, fft, fps, quality, Modifier.fillMaxSize())
+        }
+        Row(
+            Modifier.align(Alignment.TopEnd).padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = { showSettings = !showSettings }) {
+                Icon(Icons.Default.Tune, contentDescription = "Pengaturan visualizer", tint = ShyntaxIce)
+            }
+            IconButton(onClick = onExit) {
+                Icon(Icons.Default.FullscreenExit, contentDescription = "Keluar layar penuh", tint = ShyntaxIce)
+            }
+        }
+        if (showSettings) {
+            Surface(
+                color = ShyntaxPanel,
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(12.dp)
+            ) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(status, color = ShyntaxMuted, style = MaterialTheme.typography.bodySmall)
+                    VisualizerSettings(mode, fps, quality, onMode, onFps, onQuality)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VisualizerSettings(
+    mode: String,
+    fps: Int,
+    quality: Int,
+    onMode: (String) -> Unit,
+    onFps: (Int) -> Unit,
+    onQuality: (Int) -> Unit
+) {
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        VisualizerModes.forEach {
+            FilterChip(selected = mode == it, onClick = { onMode(it) }, label = { Text(it) })
+        }
+    }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("${fps} FPS", color = ShyntaxText, style = MaterialTheme.typography.labelMedium)
+        listOf(15, 30, 60).forEach { value ->
+            FilterChip(selected = fps == value, onClick = { onFps(value) }, label = { Text("$value") })
+        }
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("${quality} BINS", color = ShyntaxText, style = MaterialTheme.typography.labelMedium)
+        Slider(
+            value = quality.toFloat(),
+            onValueChange = { onQuality((it.toInt() / 32 * 32).coerceIn(32, 128)) },
+            valueRange = 32f..128f, steps = 2,
+            modifier = Modifier.weight(1f)
+        )
     }
 }
 

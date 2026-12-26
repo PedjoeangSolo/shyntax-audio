@@ -1,251 +1,235 @@
 package com.shyntax.audio
 
-import android.media.audiofx.Visualizer
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
-import android.os.SystemClock
-import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.ln
+import kotlin.math.sin
 import kotlin.math.sqrt
 
-/** Minimal handle over [AudioVisualizerEngine] so session re-attach logic is JVM-testable. */
-internal interface VisualizerHandle {
-    fun start()
-    fun setFrameRate(value: Int)
-    fun stop()
-}
-
 /**
- * Captures reusable primitive audio frames and publishes only at the selected FPS.
- * The callback arrays are immutable snapshots owned by the receiver.
- */
-class AudioVisualizerEngine(
-    sessionId: Int,
-    frameRate: Int,
-    private val onFrame: (FloatArray, FloatArray) -> Unit
-) : VisualizerHandle {
-    @Volatile private var targetFrameRate = frameRate.coerceIn(15, 60)
-    private val stopped = AtomicBoolean(false)
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private var lastFrameAt = 0L
-    private var lastWaveAt = 0L
-    private var latestWave = FloatArray(0)
-    private val visualizer: Visualizer
-
-    init {
-        val instance = Visualizer(sessionId)
-        try {
-            val range = Visualizer.getCaptureSizeRange()
-            instance.captureSize = range[1].coerceAtMost(1024).coerceAtLeast(range[0])
-            instance.setDataCaptureListener(object : Visualizer.OnDataCaptureListener {
-                override fun onWaveFormDataCapture(v: Visualizer, data: ByteArray, samplingRate: Int) {
-                    if (stopped.get()) return
-                    val now = SystemClock.elapsedRealtime()
-                    val interval = 1000L / targetFrameRate
-                    if (now - lastWaveAt < interval) return
-                    lastWaveAt = now
-                    val wave = FloatArray(data.size)
-                    for (i in data.indices) {
-                        wave[i] = ((data[i].toInt() and 0xff) - 128) / 128f
-                    }
-                    latestWave = wave
-                }
-
-                override fun onFftDataCapture(v: Visualizer, data: ByteArray, samplingRate: Int) {
-                    if (stopped.get()) return
-                    publishFft(data)
-                }
-            }, Visualizer.getMaxCaptureRate().coerceAtMost(20_000), true, true)
-            instance.enabled = false
-        } catch (t: Throwable) {
-            runCatching { instance.release() }
-            throw t
-        }
-        visualizer = instance
-    }
-
-    override fun start() {
-        if (!stopped.get()) {
-            visualizer.enabled = true
-        }
-    }
-
-    override fun setFrameRate(value: Int) {
-        targetFrameRate = value.coerceIn(15, 60)
-    }
-
-    private fun publishFft(bytes: ByteArray) {
-        val now = SystemClock.elapsedRealtime()
-        val interval = 1000L / targetFrameRate
-        if (now - lastFrameAt < interval) return
-        lastFrameAt = now
-
-        val bins = FloatArray((bytes.size - 2).coerceAtLeast(0) / 2)
-        var source = 2
-        var destination = 0
-        while (source + 1 < bytes.size) {
-            val real = bytes[source].toInt()
-            val imaginary = bytes[source + 1].toInt()
-            val magnitude = sqrt((real * real + imaginary * imaginary).toFloat()) / 180f
-            bins[destination++] = magnitude.coerceIn(0f, 1f)
-            source += 2
-        }
-        val waveSnapshot = latestWave
-        mainHandler.post {
-            if (!stopped.get()) {
-                onFrame(waveSnapshot, bins)
-            }
-        }
-    }
-
-    override fun stop() {
-        if (!stopped.compareAndSet(false, true)) return
-        runCatching {
-            visualizer.enabled = false
-            visualizer.setDataCaptureListener(null, 0, false, false)
-            visualizer.release()
-        }
-    }
-}
-
-/**
- * Lifecycle controller for [AudioVisualizerEngine] that handles clean audio session
- * transitions without ever leaving two live visualizers or prompting for permissions
- * from background session callbacks.
+ * Ring buffer PCM mono internal untuk visualizer.
  *
- * Guarantees:
- * - Permission respected: never attaches if `RECORD_AUDIO` is denied; never triggers
- *   a permission prompt from [onSessionChanged].
- * - Single live instance: always stops & clears the previous handle before creating
- *   a new one for a changed session ID.
- * - Invalid/0 session handling: detaches cleanly and reports waiting status.
- * - Fail-closed without crash: constructor/start errors clean up and report an honest
- *   error status while allowing future session changes to recover.
+ * Ditulis dari jalur audio (analyzer) tanpa alokasi, I/O, atau logging:
+ * satu penulisan Float per frame ke array yang sudah dialokasikan.
+ * Dibaca dari thread kerja visualizer sebagai snapshot; sobekan kecil
+ * saat baca/tulis bersamaan tidak masalah untuk tampilan.
+ *
+ * Karena datanya PCM kita sendiri (sesudah DSP, sebelum AudioTrack),
+ * visualizer tidak lagi memakai API Visualizer Android dan tidak
+ * membutuhkan izin RECORD_AUDIO.
  */
-class AudioVisualizerController internal constructor(
-    initialFps: Int = 30,
-    private val hasRecordAudioPermission: () -> Boolean,
-    private val onFrame: (FloatArray, FloatArray) -> Unit,
-    private val onStatusChange: (String) -> Unit,
-    private val handleFactory: (Int, Int, (FloatArray, FloatArray) -> Unit) -> VisualizerHandle
-) {
-    constructor(
-        initialFps: Int = 30,
-        hasRecordAudioPermission: () -> Boolean,
-        onFrame: (FloatArray, FloatArray) -> Unit,
-        onStatusChange: (String) -> Unit
-    ) : this(
-        initialFps = initialFps,
-        hasRecordAudioPermission = hasRecordAudioPermission,
-        onFrame = onFrame,
-        onStatusChange = onStatusChange,
-        handleFactory = { sessionId, fps, frameCallback ->
-            AudioVisualizerEngine(sessionId, fps, frameCallback)
-        }
-    )
+object PcmVisualizerFeed {
+    const val CAPACITY = 4096
+    const val FFT_SIZE = 1024
 
-    private var targetFps: Int = initialFps.coerceIn(15, 60)
-    private var runningRequested: Boolean = false
-    private var released: Boolean = false
-    private var activeHandle: VisualizerHandle? = null
-    private var currentSessionId: Int = 0
+    private val ring = FloatArray(CAPACITY)
 
-    val isAttached: Boolean
-        @Synchronized get() = activeHandle != null
+    @Volatile
+    private var writeCount: Long = 0L
 
-    val attachedSessionId: Int
-        @Synchronized get() = currentSessionId
-
-    val isRunning: Boolean
-        @Synchronized get() = runningRequested && !released
-
-    @Synchronized
-    fun start(sessionId: Int) {
-        if (released) return
-        runningRequested = true
-        syncSessionLocked(sessionId)
+    /** Dipanggil dari jalur audio. Tanpa alokasi. */
+    fun writeMono(sample: Float) {
+        if (!sample.isFinite()) return
+        ring[(writeCount % CAPACITY).toInt()] = sample.coerceIn(-1f, 1f)
+        writeCount++
     }
+
+    fun totalWritten(): Long = writeCount
 
     /**
-     * Called when PlaybackService publishes a new `audio_session_id`.
-     * Never requests permissions and never attaches if the user has paused/stopped
-     * the visualizer or denied `RECORD_AUDIO`.
+     * Salin [size] sampel terakhir (urutan waktu) ke [out].
+     * Bagian yang belum terisi dibiarkan nol di depan.
      */
-    @Synchronized
-    fun onSessionChanged(sessionId: Int) {
-        if (released || !runningRequested) return
-        syncSessionLocked(sessionId)
+    fun snapshotInto(out: FloatArray, size: Int = out.size) {
+        val n = size.coerceIn(0, minOf(out.size, CAPACITY))
+        val total = writeCount
+        val available = minOf(total, n.toLong()).toInt()
+        val pad = n - available
+        for (i in 0 until pad) out[i] = 0f
+        var pos = total - available
+        for (i in 0 until available) {
+            out[pad + i] = ring[(pos % CAPACITY).toInt()]
+            pos++
+        }
+        for (i in n until out.size) out[i] = 0f
     }
 
+    fun reset() {
+        ring.fill(0f)
+        writeCount = 0L
+    }
+}
+
+/** FFT + pemetaan bin untuk visualizer. Murni, bisa dites di JVM. */
+object PcmVisualizerMath {
+    /**
+     * Hitung [bins] nilai 0..1 dari [samples] (panjang pangkat dua,
+     * mis. 1024) dengan jendela Hann dan pemetaan frekuensi logaritmik
+     * supaya bass tidak menelan seluruh tampilan.
+     */
+    fun computeBins(samples: FloatArray, bins: Int, out: FloatArray = FloatArray(bins)): FloatArray {
+        val n = samples.size
+        require(n >= 16 && (n and (n - 1)) == 0) { "FFT size harus pangkat dua >= 16" }
+        val count = bins.coerceIn(1, out.size)
+        val real = DoubleArray(n)
+        val imag = DoubleArray(n)
+        for (i in 0 until n) {
+            val window = 0.5 - 0.5 * cos(2.0 * PI * i / (n - 1))
+            real[i] = samples[i].toDouble() * window
+        }
+        fft(real, imag)
+        val half = n / 2
+        for (b in 0 until count) {
+            // Batas log antara bin FFT 1..half-1.
+            val startF = expLerp(1.0, (half - 1).toDouble(), b.toDouble() / count)
+            val endF = expLerp(1.0, (half - 1).toDouble(), (b + 1).toDouble() / count)
+            val start = startF.toInt().coerceIn(1, half - 1)
+            val end = endF.toInt().coerceIn(start + 1, half)
+            var peak = 0.0
+            for (k in start until end) {
+                val mag = sqrt(real[k] * real[k] + imag[k] * imag[k]) * 4.0 / n
+                if (mag > peak) peak = mag
+            }
+            // Kompresi lembut supaya bagian pelan tetap terlihat.
+            out[b] = (sqrt(peak.coerceIn(0.0, 1.0))).toFloat().coerceIn(0f, 1f)
+        }
+        return out
+    }
+
+    private fun expLerp(a: Double, b: Double, t: Double): Double =
+        kotlin.math.exp(ln(a) + (ln(b) - ln(a)) * t)
+
+    /** FFT iteratif Cooley-Tukey radix-2, in-place. */
+    private fun fft(real: DoubleArray, imag: DoubleArray) {
+        val n = real.size
+        var j = 0
+        for (i in 1 until n) {
+            var bit = n shr 1
+            while (j and bit != 0) {
+                j = j xor bit
+                bit = bit shr 1
+            }
+            j = j xor bit
+            if (i < j) {
+                var tmp = real[i]; real[i] = real[j]; real[j] = tmp
+                tmp = imag[i]; imag[i] = imag[j]; imag[j] = tmp
+            }
+        }
+        var len = 2
+        while (len <= n) {
+            val ang = -2.0 * PI / len
+            val wReal = cos(ang)
+            val wImag = sin(ang)
+            var i = 0
+            while (i < n) {
+                var curReal = 1.0
+                var curImag = 0.0
+                for (k in 0 until len / 2) {
+                    val uReal = real[i + k]
+                    val uImag = imag[i + k]
+                    val vReal = real[i + k + len / 2] * curReal - imag[i + k + len / 2] * curImag
+                    val vImag = real[i + k + len / 2] * curImag + imag[i + k + len / 2] * curReal
+                    real[i + k] = uReal + vReal
+                    imag[i + k] = uImag + vImag
+                    real[i + k + len / 2] = uReal - vReal
+                    imag[i + k + len / 2] = uImag - vImag
+                    val nextReal = curReal * wReal - curImag * wImag
+                    curImag = curReal * wImag + curImag * wReal
+                    curReal = nextReal
+                }
+                i += len
+            }
+            len = len shl 1
+        }
+    }
+}
+
+/**
+ * Pengendali visualizer PCM internal.
+ *
+ * Aktif otomatis mengikuti pemutaran: [onPlayingChanged] true memulai
+ * loop frame di thread kerja, false menjedanya. Tidak ada tombol Mulai,
+ * tidak ada izin mikrofon, tidak ada sesi audio Android.
+ */
+class PcmVisualizerController(
+    initialFps: Int = 30,
+    initialQuality: Int = 64,
+    private val onFrame: (FloatArray, FloatArray) -> Unit,
+    private val onStatusChange: (String) -> Unit
+) {
+    @Volatile private var targetFps = initialFps.coerceIn(15, 60)
+    @Volatile private var quality = initialQuality.coerceIn(32, 128)
+    @Volatile private var playing = false
+    @Volatile private var released = false
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var workerThread: HandlerThread? = null
+    private var workerHandler: Handler? = null
+
+    val isRunning: Boolean get() = playing && !released
+
     @Synchronized
+    fun onPlayingChanged(isPlaying: Boolean) {
+        if (released) return
+        if (playing == isPlaying) return
+        playing = isPlaying
+        if (isPlaying) {
+            ensureWorkerLocked()
+            onStatusChange(STATUS_ACTIVE)
+            workerHandler?.post(frameRunnable)
+        } else {
+            workerHandler?.removeCallbacks(frameRunnable)
+            onStatusChange(STATUS_WAITING)
+            // Satu frame kosong supaya tampilan mereda, bukan membeku.
+            mainHandler.post { if (!released) onFrame(FloatArray(0), FloatArray(0)) }
+        }
+    }
+
     fun setFrameRate(fps: Int) {
         targetFps = fps.coerceIn(15, 60)
-        activeHandle?.setFrameRate(targetFps)
     }
 
-    @Synchronized
-    fun stop() {
-        if (released) return
-        runningRequested = false
-        detachLocked()
-        onStatusChange(STATUS_PAUSED)
+    fun setQuality(bins: Int) {
+        quality = bins.coerceIn(32, 128)
     }
 
     @Synchronized
     fun release() {
         if (released) return
         released = true
-        runningRequested = false
-        detachLocked()
+        playing = false
+        workerHandler?.removeCallbacks(frameRunnable)
+        workerThread?.quitSafely()
+        workerThread = null
+        workerHandler = null
     }
 
-    private fun syncSessionLocked(rawSessionId: Int) {
-        if (!hasRecordAudioPermission()) {
-            detachLocked()
-            onStatusChange(STATUS_PERMISSION_DENIED)
-            return
-        }
-        val safeSessionId = if (rawSessionId > 0) rawSessionId else 0
-        if (safeSessionId <= 0) {
-            detachLocked()
-            onStatusChange(STATUS_NO_SESSION)
-            return
-        }
-        if (activeHandle != null && currentSessionId == safeSessionId) {
-            return
-        }
-
-        // Always release the old visualizer before attaching to the new session.
-        detachLocked()
-
-        var created: VisualizerHandle? = null
-        runCatching {
-            created = handleFactory(safeSessionId, targetFps, onFrame)
-            created!!.start()
-            activeHandle = created
-            currentSessionId = safeSessionId
-            onStatusChange(STATUS_CONNECTED)
-        }.onFailure { err ->
-            runCatching { created?.stop() }
-            activeHandle = null
-            currentSessionId = 0
-            onStatusChange("Visualizer tidak tersedia: ${err.message ?: "efek audio ditolak perangkat"}")
-        }
+    private fun ensureWorkerLocked() {
+        if (workerHandler != null) return
+        val thread = HandlerThread("shyntax-visualizer").apply { start() }
+        workerThread = thread
+        workerHandler = Handler(thread.looper)
     }
 
-    private fun detachLocked() {
-        val existing = activeHandle
-        activeHandle = null
-        currentSessionId = 0
-        if (existing != null) {
-            runCatching { existing.stop() }
+    private val frameRunnable = object : Runnable {
+        override fun run() {
+            if (released || !playing) return
+            val samples = FloatArray(PcmVisualizerFeed.FFT_SIZE)
+            PcmVisualizerFeed.snapshotInto(samples)
+            val bins = PcmVisualizerMath.computeBins(samples, quality)
+            // Waveform: 256 titik terakhir, cukup untuk canvas.
+            val wave = FloatArray(256)
+            PcmVisualizerFeed.snapshotInto(wave)
+            mainHandler.post { if (!released && playing) onFrame(wave, bins) }
+            workerHandler?.postDelayed(this, (1000L / targetFps).coerceAtLeast(1L))
         }
     }
 
     companion object {
-        const val STATUS_CONNECTED = "Terhubung ke sesi audio"
-        const val STATUS_PAUSED = "Visualizer dijeda"
-        const val STATUS_NO_SESSION = "Sesi audio belum tersedia. Putar lagu terlebih dahulu."
-        const val STATUS_PERMISSION_DENIED =
-            "Izin Audio ditolak. Izinkan RECORD_AUDIO untuk membaca visualizer."
+        const val STATUS_ACTIVE = "Visualizer PCM internal aktif"
+        const val STATUS_WAITING = "Visualizer menunggu pemutaran"
     }
 }

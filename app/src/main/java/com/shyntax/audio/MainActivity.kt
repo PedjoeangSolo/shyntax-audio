@@ -2,9 +2,6 @@ package com.shyntax.audio
 
 import android.content.ComponentName
 import android.content.SharedPreferences
-import android.Manifest
-import android.content.pm.PackageManager
-import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
 import android.media.MediaMetadataRetriever
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -178,19 +175,16 @@ class MainActivity : ComponentActivity() {
     private var lyricsOnlineStatus by mutableStateOf("")
     private var playbackSpeed by mutableFloatStateOf(1f)
     private var pitchSemitones by mutableIntStateOf(0)
+    // showVisualizer sekarang berarti visualizer fullscreen; panelnya
+    // sendiri selalu menyatu di tab Putar.
     private var showVisualizer by mutableStateOf(false)
-    private var visualizerController: AudioVisualizerController? = null
-    private var audioSessionPrefListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
+    private var visualizerController: PcmVisualizerController? = null
     private var visualizerWave by mutableStateOf(FloatArray(0))
     private var visualizerFft by mutableStateOf(FloatArray(0))
-    private var visualizerStatus by mutableStateOf("Visualizer belum dimulai")
+    private var visualizerStatus by mutableStateOf(PcmVisualizerController.STATUS_WAITING)
     private var visualizerMode by mutableStateOf("Waveform")
     private var visualizerFps by mutableIntStateOf(30)
     private var visualizerQuality by mutableIntStateOf(64)
-    private val audioPermissionLauncher = registerForActivityResult(RequestPermission()) { granted ->
-        if (granted) startVisualizerCapture()
-        else visualizerStatus = AudioVisualizerController.STATUS_PERMISSION_DENIED
-    }
     private val scanMutex = Mutex()
     private val pendingControllerActions = mutableListOf<(MediaController) -> Unit>()
     private var dspBass by mutableIntStateOf(0)
@@ -323,11 +317,11 @@ class MainActivity : ComponentActivity() {
         visualizerMode = visualPrefs.getString("mode", "Waveform") ?: "Waveform"
         visualizerFps = visualPrefs.getInt("fps", 30).coerceIn(15, 60)
         visualizerQuality = visualPrefs.getInt("quality", 64).coerceIn(32, 128)
-        visualizerController = AudioVisualizerController(
+        // Visualizer dari PCM internal analyzer: tanpa izin mikrofon,
+        // aktif otomatis mengikuti pemutaran (lihat onIsPlayingChanged).
+        visualizerController = PcmVisualizerController(
             initialFps = visualizerFps,
-            hasRecordAudioPermission = {
-                checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-            },
+            initialQuality = visualizerQuality,
             onFrame = { wave, fft ->
                 visualizerWave = wave
                 visualizerFft = fft
@@ -336,17 +330,6 @@ class MainActivity : ComponentActivity() {
                 visualizerStatus = status
             }
         )
-        val audioSessionPrefs = getSharedPreferences(AudioEffectSettingsStore.AUDIO_PREFS, MODE_PRIVATE)
-        val sessionListener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
-            if (key == AudioEffectSettingsStore.KEY_AUDIO_SESSION_ID || key == null) {
-                val nextSessionId = prefs.getInt(AudioEffectSettingsStore.KEY_AUDIO_SESSION_ID, 0)
-                runOnUiThread {
-                    visualizerController?.onSessionChanged(nextSessionId)
-                }
-            }
-        }
-        audioSessionPrefListener = sessionListener
-        audioSessionPrefs.registerOnSharedPreferenceChangeListener(sessionListener)
         val playbackPrefs = getSharedPreferences("shyntax_playback", MODE_PRIVATE)
         playbackSpeed = playbackPrefs.getFloat("speed", 1f).coerceIn(0.5f, 2f)
         pitchSemitones = playbackPrefs.getInt("pitch", 0).coerceIn(-12, 12)
@@ -357,7 +340,11 @@ class MainActivity : ComponentActivity() {
             controllerConnecting = false
             controller = runCatching { future.get() }.getOrNull()
             applyPlaybackParameters()
-            controller?.let { registerPlaybackListener(it) }
+            controller?.let {
+                registerPlaybackListener(it)
+                playing = it.isPlaying
+                visualizerController?.onPlayingChanged(it.isPlaying)
+            }
             // Keep an existing MediaSession queue intact. Restore the last track only
             // when the service/player was recreated and its queue is empty.
             if (controller?.mediaItemCount == 0 && pendingControllerActions.isEmpty()) {
@@ -489,11 +476,9 @@ class MainActivity : ComponentActivity() {
                     onRefreshSourceMetadata = { refreshSourceMetadata() },
                     visualizerMode = visualizerMode, visualizerWave = visualizerWave, visualizerFft = visualizerFft,
                     visualizerFps = visualizerFps, visualizerQuality = visualizerQuality, visualizerStatus = visualizerStatus,
-                    onStartVisualizer = { requestVisualizerPermission() },
-                    onStopVisualizer = { visualizerController?.stop() },
                     onVisualizerMode = { visualizerMode = it; getSharedPreferences("shyntax_visualizer", MODE_PRIVATE).edit().putString("mode", it).apply() },
                     onVisualizerFps = { visualizerFps = it; getSharedPreferences("shyntax_visualizer", MODE_PRIVATE).edit().putInt("fps", it).apply(); visualizerController?.setFrameRate(it) },
-                    onVisualizerQuality = { visualizerQuality = it; getSharedPreferences("shyntax_visualizer", MODE_PRIVATE).edit().putInt("quality", it).apply() },
+                    onVisualizerQuality = { visualizerQuality = it; getSharedPreferences("shyntax_visualizer", MODE_PRIVATE).edit().putInt("quality", it).apply(); visualizerController?.setQuality(it) },
                     dspBass = dspBass, dspTreble = dspTreble, dspWidth = dspWidth, dspLoudness = dspLoudness, reverb = reverbSettings,
                     limiterEnabled = limiterEnabled,
                     onLimiterChange = { enabled ->
@@ -915,10 +900,15 @@ class MainActivity : ComponentActivity() {
 
     private fun persistLastPlayback(player: Player) {
         val uri = player.currentMediaItem?.localConfiguration?.uri?.toString() ?: return
+        val meta = player.currentMediaItem?.mediaMetadata
         getSharedPreferences("shyntax_playback_state", MODE_PRIVATE).edit()
             .putString("last_uri", uri)
             .putLong("last_position", player.currentPosition.coerceAtLeast(0L))
             .putBoolean("was_playing", player.playWhenReady && player.playbackState != Player.STATE_ENDED)
+            // Metadata ikut disimpan supaya restore cepat tidak menunggu pustaka.
+            .putString("last_title", meta?.title?.toString() ?: "")
+            .putString("last_artist", meta?.artist?.toString() ?: "")
+            .putString("last_album", meta?.albumTitle?.toString() ?: "")
             .apply()
     }
 
@@ -928,6 +918,7 @@ class MainActivity : ComponentActivity() {
         player.addListener(object : androidx.media3.common.Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 playing = isPlaying
+                visualizerController?.onPlayingChanged(isPlaying)
                 if (!isPlaying) persistLastPlayback(player)
             }
             override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
@@ -1024,36 +1015,89 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private var fastRestoredUri: String? = null
+    private var fastQueueExpanded = false
+
     private fun scheduleRestoreLastPlayback(forcePlay: Boolean = false) {
-        val savedUri = getSharedPreferences("shyntax_playback_state", MODE_PRIVATE)
-            .getString("last_uri", null)
-        if (savedUri.isNullOrBlank()) {
-            if (!forcePlay) return
-            if (libraryRestoreFinished) {
-                if (tracks.isNotEmpty()) playTrack(0)
-                return
+        val prefs = getSharedPreferences("shyntax_playback_state", MODE_PRIVATE)
+        val savedUri = prefs.getString("last_uri", null)
+        val decision = FastRestorePolicy.decide(
+            savedUri = savedUri,
+            libraryRestoreFinished = libraryRestoreFinished,
+            forcePlay = forcePlay,
+            wasPlaying = prefs.getBoolean("was_playing", false)
+        )
+        when (decision.action) {
+            FastRestorePolicy.Action.NONE -> Unit
+            FastRestorePolicy.Action.RESTORE_NOW -> {
+                if (savedUri.isNullOrBlank()) {
+                    if (tracks.isNotEmpty()) playTrack(0)
+                } else {
+                    // Langsung, tanpa menunggu pustaka. Antrean diperluas
+                    // nanti saat pustaka selesai (expandFastRestoredQueue).
+                    val restored = restoreLastPlayback(forcePlay = forcePlay)
+                    if (!restored && forcePlay) {
+                        if (libraryRestoreFinished) {
+                            if (tracks.isNotEmpty()) playTrack(0)
+                        } else {
+                            lifecycleScope.launch {
+                                libraryRestoreJob?.join()
+                                val player = controller ?: return@launch
+                                if (player.mediaItemCount == 0 && tracks.isNotEmpty()) playTrack(0)
+                            }
+                        }
+                    }
+                }
             }
-            lifecycleScope.launch {
-                libraryRestoreJob?.join()
-                val player = controller ?: return@launch
-                if (player.mediaItemCount == 0 && tracks.isNotEmpty()) playTrack(0)
+            FastRestorePolicy.Action.WAIT_FOR_LIBRARY -> {
+                lifecycleScope.launch {
+                    libraryRestoreJob?.join()
+                    val player = controller ?: return@launch
+                    if (player.mediaItemCount == 0 && tracks.isNotEmpty()) playTrack(0)
+                }
+            }
+        }
+    }
+
+    /**
+     * Pustaka selesai dimuat sesudah restore cepat: perluas antrean satu
+     * lagu menjadi seluruh pustaka tanpa mengganggu yang sedang diputar.
+     */
+    private fun expandFastRestoredQueue() {
+        val player = controller ?: return
+        val uriText = fastRestoredUri ?: return
+        val activeIndex = tracks.indexOfFirst { it.uri.toString() == uriText }
+        val expansion = FastRestorePolicy.queueExpansion(
+            playerItemCount = player.mediaItemCount,
+            playbackQueueSize = playbackQueue.size,
+            activeIndexInLibrary = activeIndex,
+            librarySize = tracks.size,
+            alreadyExpanded = fastQueueExpanded
+        ) ?: run {
+            // Tetap sinkronkan indeks/artwork bila lagunya ketemu.
+            if (activeIndex >= 0 && player.mediaItemCount == 1) {
+                currentTrackIndex = activeIndex
+                tracks.getOrNull(activeIndex)?.let {
+                    loadArtwork(it); loadLyricsForCurrentTrack(); refreshSourceMetadata(it.uri)
+                }
             }
             return
         }
-        if (libraryRestoreFinished) {
-            val restored = restoreLastPlayback(forcePlay = forcePlay)
-            if (!restored && forcePlay && tracks.isNotEmpty()) playTrack(0)
-            return
-        }
-        lifecycleScope.launch {
-            libraryRestoreJob?.join()
-            val player = controller ?: return@launch
-            if (player.mediaItemCount == 0) {
-                val restored = restoreLastPlayback(forcePlay = forcePlay)
-                if (!restored && forcePlay && tracks.isNotEmpty()) playTrack(0)
-            } else if (forcePlay && !player.isPlaying) {
-                player.play()
-            }
+        fastQueueExpanded = true
+        fun itemOf(track: Track) = MediaItem.Builder().setUri(track.uri)
+            .setMediaMetadata(
+                MediaMetadata.Builder().setTitle(track.title)
+                    .setArtist(track.artist).setAlbumTitle(track.album).build()
+            ).build()
+        val before = tracks.subList(0, expansion.first).map(::itemOf)
+        val after = tracks.subList(activeIndex + 1, tracks.size).map(::itemOf)
+        if (before.isNotEmpty()) player.addMediaItems(0, before)
+        if (after.isNotEmpty()) player.addMediaItems(after)
+        playbackQueue.clear()
+        playbackQueue.addAll(tracks)
+        currentTrackIndex = activeIndex
+        tracks.getOrNull(activeIndex)?.let {
+            loadArtwork(it); loadLyricsForCurrentTrack(); refreshSourceMetadata(it.uri)
         }
     }
 
@@ -1074,17 +1118,19 @@ class MainActivity : ComponentActivity() {
         val shouldResume = prefs.getBoolean("was_playing", false)
         val track = tracks.firstOrNull { it.uri == uri || it.uri.toString() == uriText }
         val resolvedTitle = LibraryCache.resolvePlaybackTitle(
-            matchedTitle = track?.title,
+            matchedTitle = track?.title ?: prefs.getString("last_title", null)?.takeIf { it.isNotBlank() },
             fallbackLastPathSegment = uri.lastPathSegment
         )
         val metadata = MediaMetadata.Builder()
             .setTitle(resolvedTitle)
-            .setArtist(track?.artist ?: "")
-            .setAlbumTitle(track?.album ?: "")
+            .setArtist(track?.artist ?: prefs.getString("last_artist", "") ?: "")
+            .setAlbumTitle(track?.album ?: prefs.getString("last_album", "") ?: "")
             .build()
         val item = MediaItem.Builder().setUri(uri).setMediaMetadata(metadata).build()
         val player = controller ?: return false
         currentTitle = resolvedTitle
+        fastRestoredUri = uriText
+        fastQueueExpanded = false
         player.setMediaItem(item, savedPosition)
         playbackQueue.clear()
         track?.let {
@@ -1108,21 +1154,6 @@ class MainActivity : ComponentActivity() {
             .putFloat("speed", playbackSpeed).putInt("pitch", pitchSemitones).apply()
     }
 
-    private fun requestVisualizerPermission() {
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-            startVisualizerCapture()
-        } else {
-            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-        }
-    }
-
-    private fun startVisualizerCapture() {
-        val sessionId = getSharedPreferences(AudioEffectSettingsStore.AUDIO_PREFS, MODE_PRIVATE)
-            .getInt(AudioEffectSettingsStore.KEY_AUDIO_SESSION_ID, 0)
-        visualizerController?.setFrameRate(visualizerFps)
-        visualizerController?.start(sessionId)
-    }
-
     private fun reloadUiPreferencesAfterRestore() {
         themeMode = ShyntaxThemeSettings.load(this)
         onlineMetadataEnabled = OnlineMetadataSettings.isEnabled(this)
@@ -1137,6 +1168,7 @@ class MainActivity : ComponentActivity() {
         visualizerFps = visualPrefs.getInt("fps", 30).coerceIn(15, 60)
         visualizerQuality = visualPrefs.getInt("quality", 64).coerceIn(32, 128)
         visualizerController?.setFrameRate(visualizerFps)
+        visualizerController?.setQuality(visualizerQuality)
         val playbackPrefs = getSharedPreferences("shyntax_playback", MODE_PRIVATE)
         playbackSpeed = playbackPrefs.getFloat("speed", 1f).coerceIn(0.5f, 2f)
         pitchSemitones = playbackPrefs.getInt("pitch", 0).coerceIn(-12, 12)
@@ -1740,6 +1772,7 @@ class MainActivity : ComponentActivity() {
                 // Ignore stale completion if a newer restoreLibrary() replaced this job.
                 if (generation == libraryRestoreGeneration) {
                     libraryRestoreFinished = true
+                    expandFastRestoredQueue()
                     if (tracks.isNotEmpty()) {
                         scheduleOnlineEnrichment(priorityUri = tracks.getOrNull(currentTrackIndex)?.uri?.toString())
                     }
@@ -1824,11 +1857,6 @@ class MainActivity : ComponentActivity() {
         sourceProbeJob?.cancel()
         AudioOutputMonitor.stop()
         // EQ/DSP engines are owned by PlaybackService so they stay alive during background playback.
-        audioSessionPrefListener?.let { listener ->
-            getSharedPreferences(AudioEffectSettingsStore.AUDIO_PREFS, MODE_PRIVATE)
-                .unregisterOnSharedPreferenceChangeListener(listener)
-        }
-        audioSessionPrefListener = null
         visualizerController?.release()
         visualizerController = null
         controller?.release()
@@ -1906,7 +1934,6 @@ private fun AudioHome(
     onExportBackup: () -> Unit, onImportBackup: () -> Unit,
     visualizerMode: String, visualizerWave: FloatArray, visualizerFft: FloatArray,
     visualizerFps: Int, visualizerQuality: Int, visualizerStatus: String,
-    onStartVisualizer: () -> Unit, onStopVisualizer: () -> Unit,
     onVisualizerMode: (String) -> Unit, onVisualizerFps: (Int) -> Unit, onVisualizerQuality: (Int) -> Unit,
     dspBass: Int, dspTreble: Int, dspWidth: Int, dspLoudness: Int, reverb: ReverbSettings,
     limiterEnabled: Boolean, onLimiterChange: (Boolean) -> Unit,
@@ -2118,13 +2145,13 @@ private fun AudioHome(
         }
     }
     if (showVisualizer) {
-        VisualizerDialog(
+        VisualizerFullscreen(
             mode = visualizerMode, waveform = visualizerWave, fft = visualizerFft,
             fps = visualizerFps, quality = visualizerQuality, status = visualizerStatus,
             onMode = onVisualizerMode, onFps = onVisualizerFps, onQuality = onVisualizerQuality,
-            onStart = onStartVisualizer, onStop = onStopVisualizer,
-            onDismiss = { onShowVisualizer(false) }
+            onExit = { onShowVisualizer(false) }
         )
+        return
     }
     if (showBackupDialog) {
         BackupDialog(status = backupStatus, onExport = onExportBackup, onImport = onImportBackup,
@@ -2186,7 +2213,7 @@ private fun AudioHome(
             onOpenDiagnostics = { showSettings = false; openSoundEngine(1) },
             onOpenEqualizer = { showSettings = false; eqInitialTab = 0; onShowEqualizer(true) },
             onOpenDsp = { showSettings = false; onShowDsp(true) },
-            onOpenVisualizer = { showSettings = false; onShowVisualizer(true) },
+            onOpenVisualizer = { showSettings = false; showLibraryChoice = false; onShowVisualizer(true) },
             onOpenAudioOutput = { showSettings = false; onShowAudioOutputSettings(true) },
             onOpenLyrics = { showSettings = false; onShowLyricsControls(true) },
             onScan = { showSettings = false; onScan() },
@@ -2241,7 +2268,7 @@ private fun AudioHome(
             onOpenEqualizer = { eqInitialTab = 0; onShowEqualizer(true) },
             onOpenDspEffects = { eqInitialTab = 3; onShowEqualizer(true) },
             onOpenTempoPitch = { eqInitialTab = 2; onShowEqualizer(true) },
-            onOpenVisualizer = { onShowVisualizer(true) },
+            onOpenVisualizer = { showSoundEngine = false; showLibraryChoice = false; onShowVisualizer(true) },
             onOpenAudioOutputSettings = { onShowAudioOutputSettings(true) },
             bottomBar = {
                 ShyntaxBottomBar(
@@ -2945,6 +2972,17 @@ private fun AudioHome(
                             }
                         }
                     }
+
+                    Spacer(Modifier.height(12.dp))
+
+                    // Visualizer menyatu di tab Putar, aktif otomatis dari
+                    // PCM internal. Ketuk untuk fullscreen.
+                    VisualizerPanel(
+                        mode = visualizerMode, waveform = visualizerWave, fft = visualizerFft,
+                        fps = visualizerFps, quality = visualizerQuality, status = visualizerStatus,
+                        onMode = onVisualizerMode, onFps = onVisualizerFps, onQuality = onVisualizerQuality,
+                        onFullscreen = { onShowVisualizer(true) }
+                    )
 
                     Spacer(Modifier.height(12.dp))
 

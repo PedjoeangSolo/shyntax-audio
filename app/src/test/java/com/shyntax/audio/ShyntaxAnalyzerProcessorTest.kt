@@ -356,4 +356,22 @@ class ShyntaxAnalyzerProcessorTest {
         assertEquals(-6.02f, AudioAnalysisState.peakDb, 0.1f)
         assertEquals(-6.02f, AudioAnalysisState.rmsDb, 0.1f)
     }
+
+    @Test
+    fun analyzerFeedsVisualizerRingBufferWithMonoMixdown() {
+        PcmVisualizerFeed.reset()
+        val format = AudioProcessor.AudioFormat(44100, 2, C.ENCODING_PCM_16BIT)
+        val analyzer = ShyntaxAnalyzerProcessor()
+        assertEquals(format, analyzer.configure(format))
+        analyzer.flush()
+        // Stereo frames: (0.5,-0.5) -> 0.0, (0.5,0.5) -> 0.5
+        analyzer.queueInput(pcm16Buffer(16384, -16384, 16384, 16384))
+        analyzer.getOutput()
+        assertEquals(2L, PcmVisualizerFeed.totalWritten())
+        val out = FloatArray(2)
+        PcmVisualizerFeed.snapshotInto(out)
+        assertEquals(0f, out[0], 0.001f)
+        assertEquals(0.5f, out[1], 0.001f)
+        PcmVisualizerFeed.reset()
+    }
 }
