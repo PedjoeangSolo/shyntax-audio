@@ -43,6 +43,7 @@ private val eqFreqLabels31 = listOf(
 )
 private val eqFreqLabels10 = listOf("31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k")
 
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 fun EqualizerDialog(
     levels: List<Float>,

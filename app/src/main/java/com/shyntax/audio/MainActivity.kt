@@ -1527,7 +1527,7 @@ class MainActivity : ComponentActivity() {
             eqParametricActive = eqParametricActive,
             parametricFrequencies = parametricFrequencies,
             parametricGains = parametricGains,
-            parametricQs = parametricQs,
+            parametricQs = parametricQs
             bottomBar = { MainBottomBar(
                 selected = "Equalizer",
                 showMiniPlayer = true,
@@ -3318,7 +3318,6 @@ MainBottomBar(
             onSearch = { showSoundEngine = false; searchMode = true; tab = "Lagu"; showLibraryChoice = true },
             onMoreSettings = { showSettings = true }
         )
-    }
     } else {
         val activeIndex = playingTrackIndex.takeIf { it in tracks.indices } ?: -1
         val activeTrack = tracks.getOrNull(activeIndex)
@@ -4029,6 +4028,7 @@ private fun NowPlayingActionButton(
 
 
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ShyntaxSettingsDialog(
     versionName: String,
