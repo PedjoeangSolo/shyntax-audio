@@ -51,6 +51,7 @@ class LibraryBackNavigationTest {
     }
 
     private fun launchSeededLibrary(): MainActivity {
+        composeRule.mainClock.autoAdvance = false
         controller = LibraryTestSeed.launch(listOf(LibraryTestSeed.SEEDED_TRACK_URI))
         controller!!.onActivity { launched = it }
         // D2 v2: a filled cold start opens on Now Playing, so go to the

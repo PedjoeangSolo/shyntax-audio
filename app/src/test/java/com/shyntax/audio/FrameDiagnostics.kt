@@ -373,7 +373,10 @@ object PendingFrame {
             // frame lama, lalu asersinya mengotori layer lagi.
             runCatching { rule.mainClock.advanceTimeByFrame() }
             runCatching { org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle() }
-            drawDecor(activity)
+            // Robolectric vector draw-cache can NPE on Bitmap.createBitmap
+            // inside decor.draw (run 52020562857); a failed draw must not
+            // fail the test, the semantics assertions still decide.
+            runCatching { drawDecor(activity) }
             if (dirtyLayerCount(activity) == 0) return
         }
     }

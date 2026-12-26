@@ -307,6 +307,7 @@ class ShyntaxThemeTest {
         if (mode != null) ShyntaxThemeSettings.save(context, mode)
         ShadowApplication.getInstance()
             .declareActionUnbindable("androidx.media3.session.MediaSessionService")
+        composeRule.mainClock.autoAdvance = false
         scenario = ActivityScenario.launch(MainActivity::class.java)
         scenario!!.onActivity { launched = it }
         composeRule.waitUntil(timeoutMillis = 10_000) {

@@ -139,7 +139,7 @@ internal object LibraryTestSeed {
     fun settleAfterExternalChange(rule: ComposeTestRule, label: String, activity: Activity) {
         Snapshot.sendApplyNotifications()
         shadowOf(Looper.getMainLooper()).idle()
-        rule.mainClock.autoAdvance = true
+        rule.mainClock.autoAdvance = false
         PendingFrame.settle(rule, activity)
         diagnose(rule, label, activity)
     }
@@ -182,6 +182,7 @@ class EmptyLibraryTest {
     }
 
     private fun launchEmpty(): MainActivity {
+        composeRule.mainClock.autoAdvance = false
         controller = LibraryTestSeed.launch(emptyList())
         controller!!.onActivity { launched = it }
         PendingFrame.settle(composeRule, launched!!)
@@ -189,6 +190,7 @@ class EmptyLibraryTest {
     }
 
     private fun launchSeeded(): MainActivity {
+        composeRule.mainClock.autoAdvance = false
         controller = LibraryTestSeed.launch(listOf(LibraryTestSeed.SEEDED_TRACK_URI))
         controller!!.onActivity { launched = it }
         // D2 v2: a filled cold start opens on Now Playing, so go to the
@@ -365,6 +367,7 @@ class EmptyLibraryTest {
     // finished and the library is filled by opening Pustaka.
     @Test
     fun d2_coldStartFilled_opensOnNowPlaying() {
+        composeRule.mainClock.autoAdvance = false
         controller = LibraryTestSeed.launch(listOf(LibraryTestSeed.SEEDED_TRACK_URI))
         controller!!.onActivity { launched = it }
 

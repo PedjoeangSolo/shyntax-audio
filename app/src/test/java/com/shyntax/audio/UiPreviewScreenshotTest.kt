@@ -73,6 +73,7 @@ class UiPreviewScreenshotTest {
     }
 
     private fun launchSeeded(): MainActivity {
+        composeRule.mainClock.autoAdvance = false
         scenario = LibraryTestSeed.launch(listOf(LibraryTestSeed.SEEDED_TRACK_URI))
         scenario!!.onActivity { launched = it }
         composeRule.waitUntil(timeoutMillis = 10_000) {
