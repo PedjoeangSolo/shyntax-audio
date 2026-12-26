@@ -31,7 +31,9 @@ object AppBackupManager {
         // Theme choice. Backups made before it existed simply don't carry
         // the section, and restore skips what's missing, so an old backup
         // won't reset the theme King is using now.
-        ShyntaxThemeSettings.PREFS
+        ShyntaxThemeSettings.PREFS,
+        ShyntaxFeatureSettingsStore.PREFS,
+        "shyntax_search"
     )
 
     fun export(context: Context, uri: Uri): Result<Unit> = runCatching {
@@ -85,7 +87,12 @@ object AppBackupManager {
             null
         }
 
-        val totalSize = prefsBytes.size + (cacheBytes?.size ?: 0)
+        val userPresetDir = MilkdropBundledPresets.userDir(appContext)
+        val userPresets = userPresetDir.listFiles()
+            ?.filter { it.isFile && MilkdropPresetStore.isMilkFileName(it.name) }
+            .orEmpty()
+        val totalSize = prefsBytes.size + (cacheBytes?.size ?: 0) +
+            userPresets.sumOf { it.length().toInt() }
         require(totalSize <= MAX_BACKUP_BYTES) { "Ukuran data backup melebihi batas aman." }
 
         ZipOutputStream(output).use { zip ->
@@ -95,6 +102,11 @@ object AppBackupManager {
             if (cacheBytes != null) {
                 zip.putNextEntry(ZipEntry(LIBRARY_CACHE_ENTRY))
                 zip.write(cacheBytes)
+                zip.closeEntry()
+            }
+            userPresets.forEach { preset ->
+                zip.putNextEntry(ZipEntry("milkdrop-user-presets/${preset.name}"))
+                zip.write(preset.readBytes())
                 zip.closeEntry()
             }
         }
@@ -112,6 +124,7 @@ object AppBackupManager {
         val appContext = context.applicationContext ?: context
         var prefsEntryBytes: ByteArray? = null
         var cacheEntryBytes: ByteArray? = null
+        val userPresetEntries = LinkedHashMap<String, ByteArray>()
 
         // Phase 1: Read and verify the entire ZIP stream before mutating any local state.
         ZipInputStream(input).use { zip ->
@@ -137,6 +150,20 @@ object AppBackupManager {
                         cacheEntryBytes = bytes
                     }
                     else -> {
+                        if (entry.name.startsWith("milkdrop-user-presets/")) {
+                            val name = entry.name.substringAfterLast('/')
+                            require(MilkdropPresetStore.isMilkFileName(name)) {
+                                "Preset pengguna dalam backup tidak valid: $name"
+                            }
+                            val (bytes, updatedTotal) = readEntryBounded(zip, buffer, totalBytes)
+                            totalBytes = updatedTotal
+                            require(bytes.size.toLong() <= MilkdropPresetStore.MAX_PRESET_BYTES) {
+                                "Preset pengguna dalam backup terlalu besar: $name"
+                            }
+                            userPresetEntries[name] = bytes
+                            zip.closeEntry()
+                            continue
+                        }
                         // Drain unknown entries within the safety bound so a truncated archive still fails.
                         var count: Int
                         while (zip.read(buffer).also { count = it } >= 0) {
@@ -227,6 +254,13 @@ object AppBackupManager {
             if (validatedCacheText != null) {
                 LibraryCacheStore.writeTextAtomically(cacheFile, validatedCacheText)
                 wroteCache = true
+            }
+            if (userPresetEntries.isNotEmpty()) {
+                val userDir = MilkdropBundledPresets.userDir(appContext)
+                userDir.mkdirs()
+                userPresetEntries.forEach { (name, bytes) ->
+                    java.io.File(userDir, name).writeBytes(bytes)
+                }
             }
         } catch (t: Throwable) {
             // Roll back any already-committed state so partial failures never leave half-restored data.
@@ -320,7 +354,7 @@ fun BackupDialog(
                     "Simpan atau pulihkan pengaturan SHYNTAX AUDIO dalam satu file ZIP."
                 )
                 androidx.compose.material3.Text(
-                    "Termasuk tema, EQ & preset kustom, DSP, output/resampler, tempo/pitch, visualizer, playlist, cache perpustakaan, favorit, dan lirik. File musik tidak disalin."
+                    "Termasuk tema, EQ & preset kustom, DSP, output/resampler, tempo/pitch, visualizer, preset Milkdrop pengguna, playlist, cache perpustakaan, favorit, dan lirik. File musik tidak disalin."
                 )
                 androidx.compose.material3.Text(
                     "Pengaturan EQ/DSP langsung disinkronkan; perubahan resampler berlaku pada track berikutnya atau setelah membuka ulang aplikasi."

@@ -193,6 +193,11 @@ class MainActivity : ComponentActivity() {
     private var milkdropLastGoodPresetId by mutableStateOf<String?>(null)
     private var milkdropPresetMessage by mutableStateOf("")
     private var milkdropFailedPresetIds by mutableStateOf<Set<String>>(emptySet())
+    private var featureSettings by mutableStateOf(ShyntaxFeatureSettings())
+    private var currentReplayGainDb by mutableStateOf<Double?>(null)
+    private var pausedByHeadset = false
+    private var headsetReceiver: android.content.BroadcastReceiver? = null
+    private var headsetDeviceCallback: android.media.AudioDeviceCallback? = null
     private var milkdropEngineUnavailable by mutableStateOf(false)
     private var visualizerController: PcmVisualizerController? = null
     private var visualizerWave by mutableStateOf(FloatArray(0))
@@ -322,6 +327,8 @@ class MainActivity : ComponentActivity() {
             )
         }
         themeMode = ShyntaxThemeSettings.load(this)
+        featureSettings = ShyntaxFeatureSettingsStore.load(this)
+        registerHeadsetHandling()
         onlineMetadataEnabled = OnlineMetadataSettings.isEnabled(this)
         restoreLibrary()
         restorePlayHistory()
@@ -391,6 +398,16 @@ class MainActivity : ComponentActivity() {
                 controller?.let { player ->
                     position = player.currentPosition.coerceAtLeast(0L)
                     duration = player.duration.takeIf { it > 0 } ?: 0L
+                    // Pudarsilang + replay gain diterapkan ke volume pemutar.
+                    val fadeVolume = ShyntaxFeatureLogic.crossfadeVolume(
+                        position, duration, featureSettings.crossfadeSeconds
+                    )
+                    val gainVolume = if (featureSettings.replayGainEnabled) {
+                        ShyntaxFeatureLogic.replayGainVolume(currentReplayGainDb)
+                    } else {
+                        1f
+                    }
+                    player.volume = (fadeVolume * gainVolume).coerceIn(0f, 1f)
                     val loopStart = abRepeatStart
                     val loopEnd = abRepeatEnd
                     if (player.isPlaying && loopStart != null && loopEnd != null && player.currentPosition >= loopEnd) {
@@ -528,6 +545,8 @@ class MainActivity : ComponentActivity() {
                     },
                     milkdropPresets = milkdropPresets,
                     milkdropFailedPresetIds = milkdropFailedPresetIds,
+                    featureSettings = featureSettings,
+                    onFeatureSettings = { updateFeatureSettings(it) },
                     milkdropSelectedPreset = selectedMilkdropPreset(),
                     milkdropPresetMessage = milkdropPresetMessage,
                     onSelectMilkdropPreset = { selectMilkdropPreset(it) },
@@ -1049,7 +1068,10 @@ class MainActivity : ComponentActivity() {
                     ?.takeIf { it >= 0 } ?: queueIndex
                 abRepeatStart = null
                 abRepeatEnd = null
-                tracks.getOrNull(currentTrackIndex)?.let { recordPlayedTrack(it.uri) }
+                tracks.getOrNull(currentTrackIndex)?.let {
+                    recordPlayedTrack(it.uri)
+                    readReplayGain(it.uri)
+                }
                 AudioAnalysisState.reset()
                 loadLyricsForCurrentTrack()
                 tracks.getOrNull(currentTrackIndex)?.let { track ->
@@ -1445,6 +1467,8 @@ class MainActivity : ComponentActivity() {
 
     private fun reloadUiPreferencesAfterRestore() {
         themeMode = ShyntaxThemeSettings.load(this)
+        featureSettings = ShyntaxFeatureSettingsStore.load(this)
+        registerHeadsetHandling()
         onlineMetadataEnabled = OnlineMetadataSettings.isEnabled(this)
         if (!onlineMetadataEnabled) {
             onlineEnrichmentJob?.cancel()
@@ -1503,7 +1527,24 @@ class MainActivity : ComponentActivity() {
             eqParametricActive = eqParametricActive,
             parametricFrequencies = parametricFrequencies,
             parametricGains = parametricGains,
-            parametricQs = parametricQs
+            parametricQs = parametricQs,
+            bottomBar = { MainBottomBar(
+                selected = "Equalizer",
+                showMiniPlayer = true,
+                artwork = artwork,
+                title = title,
+                artist = tracks.getOrNull(playingTrackIndex)?.artist ?: "",
+                playing = playing,
+                position = position,
+                duration = duration,
+                onMiniClick = { onShowEqualizer(false); showSettings = false; showSoundEngine = false; showLibraryChoice = false },
+                onPlayPause = onPlayPause,
+                onSeek = onSeek,
+                onLibrary = { onShowEqualizer(false); showSettings = false; showSoundEngine = false; searchMode = false; tab = "Beranda"; showLibraryChoice = true },
+                onEqualizer = { showSettings = false; eqInitialTab = 0; onShowEqualizer(true) },
+                onSearch = { onShowEqualizer(false); showSettings = false; showSoundEngine = false; searchMode = true; tab = "Lagu"; showLibraryChoice = true },
+                onMoreSettings = { onShowEqualizer(false); showSettings = true }
+            ) }
         ).normalized()
     }
 
@@ -2148,11 +2189,79 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 
+    /** Baca tag REPLAYGAIN_TRACK_GAIN dari awal berkas (ID3/Vorbis mentah). */
+    private fun readReplayGain(uri: Uri) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            val gain = runCatching {
+                contentResolver.openInputStream(uri)?.use { input ->
+                    val buffer = ByteArray(256 * 1024)
+                    val read = input.read(buffer)
+                    if (read <= 0) null else ShyntaxFeatureLogic.replayGainDbFromTagText(
+                        String(buffer, 0, read, Charsets.ISO_8859_1)
+                    )
+                }
+            }.getOrNull()
+            withContext(Dispatchers.Main) { currentReplayGainDb = gain }
+        }
+    }
+
+    private fun updateFeatureSettings(settings: ShyntaxFeatureSettings) {
+        featureSettings = settings.sanitized()
+        ShyntaxFeatureSettingsStore.save(this, featureSettings)
+    }
+
+    /** Jeda saat headset dicabut, lanjut saat tersambung (sesuai pengaturan). */
+    private fun registerHeadsetHandling() {
+        val receiver = object : android.content.BroadcastReceiver() {
+            override fun onReceive(context: android.content.Context?, intent: android.content.Intent?) {
+                if (intent?.action == android.media.AudioManager.ACTION_AUDIO_BECOMING_NOISY &&
+                    featureSettings.headsetPause && controller?.isPlaying == true
+                ) {
+                    pausedByHeadset = true
+                    controller?.pause()
+                }
+            }
+        }
+        headsetReceiver = receiver
+        runCatching {
+            registerReceiver(
+                receiver,
+                android.content.IntentFilter(android.media.AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+            )
+        }
+        val callback = object : android.media.AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<out android.media.AudioDeviceInfo>?) {
+                val headset = addedDevices?.any {
+                    it.type == android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                        it.type == android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                        it.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                        it.type == android.media.AudioDeviceInfo.TYPE_USB_HEADSET
+                } == true
+                if (headset && featureSettings.headsetResume && pausedByHeadset) {
+                    pausedByHeadset = false
+                    controller?.play()
+                }
+            }
+        }
+        headsetDeviceCallback = callback
+        runCatching {
+            (getSystemService(AUDIO_SERVICE) as android.media.AudioManager)
+                .registerAudioDeviceCallback(callback, null)
+        }
+    }
+
     override fun onDestroy() {
         controller?.let { persistLastPlayback(it) }
         onlineEnrichmentJob?.cancel()
         sourceProbeJob?.cancel()
         AudioOutputMonitor.stop()
+        headsetReceiver?.let { runCatching { unregisterReceiver(it) } }
+        headsetDeviceCallback?.let {
+            runCatching {
+                (getSystemService(AUDIO_SERVICE) as android.media.AudioManager)
+                    .unregisterAudioDeviceCallback(it)
+            }
+        }
         // EQ/DSP engines are owned by PlaybackService so they stay alive during background playback.
         visualizerController?.release()
         visualizerController = null
@@ -2233,6 +2342,8 @@ private fun AudioHome(
     onVisualizerBack: () -> Boolean,
     milkdropPresets: List<MilkdropPreset>,
     milkdropFailedPresetIds: Set<String>,
+    featureSettings: ShyntaxFeatureSettings,
+    onFeatureSettings: (ShyntaxFeatureSettings) -> Unit,
     milkdropSelectedPreset: MilkdropPreset?,
     milkdropPresetMessage: String,
     onSelectMilkdropPreset: (MilkdropPreset) -> Unit,
@@ -2301,6 +2412,21 @@ private fun AudioHome(
     )
     var tab by remember { mutableStateOf("Beranda") }
     var query by remember { mutableStateOf("") }
+    var searchMode by remember { mutableStateOf(false) }
+    var searchCategory by remember { mutableStateOf("Semua") }
+    var searchHistory by remember { mutableStateOf<List<String>>(emptyList()) }
+    val searchContext = androidx.compose.ui.platform.LocalContext.current
+    LaunchedEffect(Unit) {
+        searchHistory = searchContext.getSharedPreferences("shyntax_search", android.content.Context.MODE_PRIVATE)
+            .getString("history", "").orEmpty().split("\n").filter { it.isNotBlank() }
+    }
+    fun rememberSearch(term: String) {
+        val clean = term.trim()
+        if (clean.isBlank()) return
+        searchHistory = (listOf(clean) + searchHistory.filter { !it.equals(clean, true) }).take(10)
+        searchContext.getSharedPreferences("shyntax_search", android.content.Context.MODE_PRIVATE)
+            .edit().putString("history", searchHistory.joinToString("\n")).apply()
+    }
     var groupFilter by remember { mutableStateOf<String?>(null) }
     var favoritesOnly by remember { mutableStateOf(false) }
     var sortMenu by remember { mutableStateOf(false) }
@@ -2408,7 +2534,7 @@ private fun AudioHome(
         }
     }
 
-    val visibleTracks = remember(tracks, recentTrackUris, tab, groupFilter, favoritesOnly, query, sortBy) {
+    val visibleTracks = remember(tracks, recentTrackUris, tab, groupFilter, favoritesOnly, query, sortBy, searchCategory) {
         val recentPositions = recentTrackUris.withIndex().associate { it.value to it.index }
         val normalizedQuery = query.lowercase()
         val filtered = tracks.withIndex().filter { (_, track) ->
@@ -2424,7 +2550,10 @@ private fun AudioHome(
                     "Folder" -> track.folderPath == groupFilter
                     else -> true
                 }) &&
-                trackMatchesQuery(track.title, track.artist, track.album, normalizedQuery)
+                trackMatchesSearchCategory(
+                    track.title, track.artist, track.album,
+                    track.albumArtist, track.folderName, searchCategory, normalizedQuery
+                )
         }
         when (sortBy) {
             "Judul Z–A" -> filtered.sortedByDescending { it.value.title.lowercase() }
@@ -2503,7 +2632,24 @@ private fun AudioHome(
             eqParametricActive = eqParametricActive,
             parametricFrequencies = parametricFrequencies,
             parametricGains = parametricGains,
-            parametricQs = parametricQs
+            parametricQs = parametricQs,
+            bottomBar = { MainBottomBar(
+                selected = "Equalizer",
+                showMiniPlayer = true,
+                artwork = artwork,
+                title = title,
+                artist = tracks.getOrNull(playingTrackIndex)?.artist ?: "",
+                playing = playing,
+                position = position,
+                duration = duration,
+                onMiniClick = { onShowEqualizer(false); showSettings = false; showSoundEngine = false; showLibraryChoice = false },
+                onPlayPause = onPlayPause,
+                onSeek = onSeek,
+                onLibrary = { onShowEqualizer(false); showSettings = false; showSoundEngine = false; searchMode = false; tab = "Beranda"; showLibraryChoice = true },
+                onEqualizer = { showSettings = false; eqInitialTab = 0; onShowEqualizer(true) },
+                onSearch = { onShowEqualizer(false); showSettings = false; showSoundEngine = false; searchMode = true; tab = "Lagu"; showLibraryChoice = true },
+                onMoreSettings = { onShowEqualizer(false); showSettings = true }
+            ) }
         )
     }
     if (metadataDialogTrack != null) {
@@ -2533,6 +2679,25 @@ private fun AudioHome(
             onOnlineMetadataEnabledChange = onOnlineMetadataEnabledChange,
             themeMode = themeMode,
             onThemeModeChange = onThemeModeChange,
+            featureSettings = featureSettings,
+            onFeatureSettings = onFeatureSettings,
+            bottomBar = { MainBottomBar(
+                selected = "Lainnya",
+                showMiniPlayer = true,
+                artwork = artwork,
+                title = title,
+                artist = tracks.getOrNull(playingTrackIndex)?.artist ?: "",
+                playing = playing,
+                position = position,
+                duration = duration,
+                onMiniClick = { onShowEqualizer(false); showSettings = false; showSoundEngine = false; showLibraryChoice = false },
+                onPlayPause = onPlayPause,
+                onSeek = onSeek,
+                onLibrary = { onShowEqualizer(false); showSettings = false; showSoundEngine = false; searchMode = false; tab = "Beranda"; showLibraryChoice = true },
+                onEqualizer = { showSettings = false; eqInitialTab = 0; onShowEqualizer(true) },
+                onSearch = { onShowEqualizer(false); showSettings = false; showSoundEngine = false; searchMode = true; tab = "Lagu"; showLibraryChoice = true },
+                onMoreSettings = { onShowEqualizer(false); showSettings = true }
+            ) },
             onDismiss = { showSettings = false },
             onOpenLibrary = { showSettings = false; showSoundEngine = false; showLibraryChoice = true },
             onSleepTimer = { showSettings = false; showSleepTimer = true },
@@ -2598,13 +2763,23 @@ private fun AudioHome(
             onOpenVisualizer = { showSoundEngine = false; showLibraryChoice = false; onShowVisualizerSettings(true) },
             onOpenAudioOutputSettings = { onShowAudioOutputSettings(true) },
             bottomBar = {
-                ShyntaxBottomBar(
-                    selected = "Audio",
-                    onPlayer = { showSoundEngine = false; showLibraryChoice = false },
-                    onLibrary = { showSoundEngine = false; showLibraryChoice = true },
-                    onLyrics = { onShowLyricsControls(true) },
-                    onAudio = { soundEngineTab = 0 }
-                )
+                MainBottomBar(
+            selected = "Lainnya",
+            showMiniPlayer = true,
+            artwork = artwork,
+            title = title,
+            artist = tracks.getOrNull(playingTrackIndex)?.artist ?: "",
+            playing = playing,
+            position = position,
+            duration = duration,
+            onMiniClick = { showSoundEngine = false; showLibraryChoice = false },
+            onPlayPause = onPlayPause,
+            onSeek = onSeek,
+            onLibrary = { showSoundEngine = false; searchMode = false; tab = "Beranda"; showLibraryChoice = true },
+            onEqualizer = { eqInitialTab = 0; onShowEqualizer(true) },
+            onSearch = { showSoundEngine = false; searchMode = true; tab = "Lagu"; showLibraryChoice = true },
+            onMoreSettings = { showSettings = true }
+        )
             }
         )
     } else if (showLibrary) {
@@ -2701,6 +2876,45 @@ private fun AudioHome(
             )
         )
         Spacer(Modifier.height(8.dp))
+        if (searchMode) {
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
+                listOf("Semua", "Album", "Artis", "Artis Album", "Folder").forEach { category ->
+                    FilterChip(
+                        selected = searchCategory == category,
+                        onClick = { searchCategory = category },
+                        label = { Text(category, fontSize = 12.sp) }
+                    )
+                }
+            }
+            if (query.isBlank() && searchHistory.isNotEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                searchHistory.forEach { term ->
+                    Row(
+                        Modifier.fillMaxWidth().clickable { query = term }
+                            .padding(vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(term, color = ShyntaxText, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                        IconButton(onClick = {
+                            searchHistory = searchHistory.filter { it != term }
+                            searchContext.getSharedPreferences("shyntax_search", android.content.Context.MODE_PRIVATE)
+                                .edit().putString("history", searchHistory.joinToString("\n")).apply()
+                        }) {
+                            Icon(Icons.Default.Close, "Hapus riwayat $term", tint = MutedText)
+                        }
+                    }
+                }
+                TextButton(onClick = {
+                    searchHistory = emptyList()
+                    searchContext.getSharedPreferences("shyntax_search", android.content.Context.MODE_PRIVATE)
+                        .edit().remove("history").apply()
+                }) { Text("Hapus riwayat pencarian", color = MutedText) }
+            }
+            Spacer(Modifier.height(4.dp))
+        }
         if (tab != "Beranda") {
         Row(
             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -3087,92 +3301,22 @@ private fun AudioHome(
                 }
             }
         }
-        Spacer(Modifier.height(6.dp))
-        Surface(
-            color = PanelRaised,
-            shape = RoundedCornerShape(14.dp),
-            border = BorderStroke(1.dp, ShyntaxBorder),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            val miniMaxDuration = duration.coerceAtLeast(1L).toFloat()
-            val miniSliderValue = if (duration > 0L) {
-                (if (miniSeeking) miniSeekPosition else position.toFloat()).coerceIn(0f, miniMaxDuration)
-            } else {
-                0f
-            }
-            Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(
-                        Modifier
-                            .weight(1f)
-                            .clickable { showLibraryChoice = false }
-                            .padding(end = 8.dp)
-                    ) {
-                        Text("SEDANG DIPUTAR", color = MutedText, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp, maxLines = 1)
-                        Text(
-                            title,
-                            color = ShyntaxText,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    FilledIconButton(
-                        onClick = onPlayPause,
-                        colors = IconButtonDefaults.filledIconButtonColors(containerColor = Ice, contentColor = ShyntaxOnIce)
-                    ) {
-                        Icon(if (playing) Icons.Default.Pause else Icons.Default.PlayArrow, "Putar/Jeda")
-                    }
-                }
-                Slider(
-                    value = miniSliderValue,
-                    onValueChange = { miniSeeking = true; miniSeekPosition = it },
-                    onValueChangeFinished = {
-                        val target = miniSeekPosition.toLong().coerceIn(0L, duration.coerceAtLeast(0L))
-                        miniSeeking = false
-                        onSeek(target)
-                    },
-                    valueRange = 0f..miniMaxDuration,
-                    colors = SliderDefaults.colors(
-                        thumbColor = Ice,
-                        activeTrackColor = Ice,
-                        inactiveTrackColor = ShyntaxInactiveTrack
-                    )
-                )
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceAround, verticalAlignment = Alignment.CenterVertically) {
-                    TransportToggleIconButton(
-                        icon = Icons.Default.Shuffle,
-                        contentDescription = if (shuffleEnabled) "Acak aktif" else "Acak nonaktif",
-                        active = shuffleEnabled,
-                        onClick = onToggleShuffle
-                    )
-                    IconButton(onClick = onPrevious, modifier = Modifier.size(48.dp)) {
-                        Icon(Icons.Default.SkipPrevious, "Sebelumnya", tint = ShyntaxText)
-                    }
-                    IconButton(onClick = onNext, modifier = Modifier.size(48.dp)) {
-                        Icon(Icons.Default.SkipNext, "Berikutnya", tint = ShyntaxText)
-                    }
-                    TransportToggleIconButton(
-                        icon = if (repeatMode == Player.REPEAT_MODE_ONE) Icons.Default.RepeatOne else Icons.Default.Repeat,
-                        contentDescription = when (repeatMode) {
-                            Player.REPEAT_MODE_ONE -> "Ulang satu lagu"
-                            Player.REPEAT_MODE_ALL -> "Ulang semua lagu"
-                            else -> "Ulang nonaktif"
-                        },
-                        active = repeatMode != Player.REPEAT_MODE_OFF,
-                        onClick = onCycleRepeat
-                    )
-                }
-            }
-        }
-        }
-        ShyntaxBottomBar(
+MainBottomBar(
             selected = "Pustaka",
-            onPlayer = { showLibraryChoice = false },
-            onLibrary = {},
-            onLyrics = { onShowLyricsControls(true) },
-            onAudio = { openSoundEngine(0) }
+            showMiniPlayer = true,
+            artwork = artwork,
+            title = title,
+            artist = tracks.getOrNull(playingTrackIndex)?.artist ?: "",
+            playing = playing,
+            position = position,
+            duration = duration,
+            onMiniClick = { showSoundEngine = false; showLibraryChoice = false },
+            onPlayPause = onPlayPause,
+            onSeek = onSeek,
+            onLibrary = { showSoundEngine = false; searchMode = false; tab = "Beranda"; showLibraryChoice = true },
+            onEqualizer = { eqInitialTab = 0; onShowEqualizer(true) },
+            onSearch = { showSoundEngine = false; searchMode = true; tab = "Lagu"; showLibraryChoice = true },
+            onMoreSettings = { showSettings = true }
         )
     }
     } else {
@@ -3208,7 +3352,7 @@ private fun AudioHome(
             label = "visualizerUiAlpha"
         )
         val visualizerScrimAlpha by animateFloatAsState(
-            targetValue = if (visualizerDisplayState.uiVisible) 0.48f else 0f,
+            targetValue = if (visualizerDisplayState.uiVisible) featureSettings.controlTransparency else 0f,
             label = "visualizerScrimAlpha"
         )
         LaunchedEffect(
@@ -3221,6 +3365,19 @@ private fun AudioHome(
             ) {
                 delay(VisualizerDisplayState.FADE_DELAY_MS)
                 onVisualizerFadeTimer()
+            }
+        }
+        // Durasi preset Milkdrop: ganti otomatis sesudah durasi terpilih.
+        LaunchedEffect(
+            visualizerMode, visualizerDisplayState.mode,
+            featureSettings.presetDurationSeconds, milkdropSelectedPreset?.id
+        ) {
+            val seconds = featureSettings.presetDurationSeconds
+            if (seconds > 0 && visualizerMode == VISUALIZER_MODE_MILKDROP &&
+                visualizerDisplayState.visualizerActive
+            ) {
+                delay(seconds * 1000L)
+                onNextMilkdropPreset()
             }
         }
         BackHandler(enabled = visualizerDisplayState.isFullscreenHidden) {
@@ -3280,7 +3437,17 @@ private fun AudioHome(
                 // scrim hilang bersama UI saat fullscreen.
                 Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = visualizerScrimAlpha)))
             } else if (dynamicBackground && artwork != null) {
-                Image(artwork.asImageBitmap(), null, Modifier.fillMaxSize().blur(42.dp), contentScale = ContentScale.Crop, alpha = 0.36f)
+                Image(
+                    artwork.asImageBitmap(), null,
+                    Modifier.fillMaxSize().blur(featureSettings.backgroundBlurDp.dp),
+                    contentScale = ContentScale.Crop,
+                    alpha = featureSettings.backgroundIntensity,
+                    colorFilter = androidx.compose.ui.graphics.ColorFilter.colorMatrix(
+                        androidx.compose.ui.graphics.ColorMatrix().apply {
+                            setToSaturation(featureSettings.backgroundSaturation)
+                        }
+                    )
+                )
                 Box(Modifier.fillMaxSize().background(ShyntaxArtworkScrim))
             }
             Column(Modifier.fillMaxSize().graphicsLayer { alpha = visualizerUiAlpha }) {
@@ -3615,12 +3782,23 @@ private fun AudioHome(
                     Spacer(Modifier.height(8.dp))
                 // Bilah bawah 4 ikon referensi King: daftar pustaka,
                 // equalizer, cari lagu, pengaturan lainnya.
-                PlayerBottomBar(
-                    onLibrary = { showLibraryChoice = true },
-                    onEqualizer = { eqInitialTab = 0; onShowEqualizer(true) },
-                    onSearch = { tab = "Lagu"; showLibraryChoice = true },
-                    onMoreSettings = { showSettings = true }
-                )
+                MainBottomBar(
+            selected = "",
+            showMiniPlayer = false,
+            artwork = artwork,
+            title = title,
+            artist = tracks.getOrNull(playingTrackIndex)?.artist ?: "",
+            playing = playing,
+            position = position,
+            duration = duration,
+            onMiniClick = { showSoundEngine = false; showLibraryChoice = false },
+            onPlayPause = onPlayPause,
+            onSeek = onSeek,
+            onLibrary = { showSoundEngine = false; searchMode = false; tab = "Beranda"; showLibraryChoice = true },
+            onEqualizer = { eqInitialTab = 0; onShowEqualizer(true) },
+            onSearch = { showSoundEngine = false; searchMode = true; tab = "Lagu"; showLibraryChoice = true },
+            onMoreSettings = { showSettings = true }
+        )
             }
         }
     }}
@@ -3855,6 +4033,9 @@ private fun ShyntaxSettingsDialog(
     onOnlineMetadataEnabledChange: (Boolean) -> Unit,
     themeMode: ShyntaxThemeMode,
     onThemeModeChange: (ShyntaxThemeMode) -> Unit,
+    featureSettings: ShyntaxFeatureSettings,
+    onFeatureSettings: (ShyntaxFeatureSettings) -> Unit,
+    bottomBar: @Composable () -> Unit,
     onDismiss: () -> Unit,
     onOpenLibrary: () -> Unit,
     onSleepTimer: () -> Unit,
@@ -3870,156 +4051,468 @@ private fun ShyntaxSettingsDialog(
     onImport: () -> Unit,
     onOpenBackup: () -> Unit
 ) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = Panel,
-        title = {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text("SHYNTAX", color = Ice, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
-                Text("Pengaturan", color = ShyntaxText, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-                Text("Tampilan, pemutaran, audio, pustaka, dan cadangan", color = MutedText, fontSize = 12.sp)
+    val context = LocalContext.current
+    var expanded by remember { mutableStateOf<String?>(null) }
+    var notice by remember { mutableStateOf("") }
+    var showChangelog by remember { mutableStateOf(false) }
+
+    fun toggle(name: String) {
+        expanded = if (expanded == name) null else name
+    }
+
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = Panel) {
+        Column(Modifier.padding(horizontal = 16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("SHYNTAX", color = Ice, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
+                    Text("Pengaturan", color = ShyntaxText, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Default.Close, "Tutup pengaturan", tint = MutedText)
+                }
             }
-        },
-        text = {
+            if (notice.isNotBlank()) {
+                Text(notice, color = Ice, fontSize = 12.sp, modifier = Modifier.padding(vertical = 4.dp))
+            }
             Column(
-                Modifier.fillMaxWidth().heightIn(max = 560.dp).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                Modifier.fillMaxWidth().heightIn(max = 520.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                SettingsSection("TAMPILAN") {
-                    Surface(
-                        color = PanelRaised,
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, ShyntaxBorder),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text(
-                                text = "Tema",
-                                color = ShyntaxText,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                listOf(
-                                    Triple(ShyntaxThemeMode.DARK, "Gelap", ShyntaxTestTags.THEME_OPTION_DARK),
-                                    Triple(ShyntaxThemeMode.LIGHT, "Terang", ShyntaxTestTags.THEME_OPTION_LIGHT),
-                                    Triple(ShyntaxThemeMode.AUTO, "Auto", ShyntaxTestTags.THEME_OPTION_AUTO)
-                                ).forEach { (mode, label, tag) ->
-                                    FilterChip(
-                                        selected = themeMode == mode,
-                                        onClick = { onThemeModeChange(mode) },
-                                        modifier = Modifier.testTag(tag),
-                                        leadingIcon = {
-                                            Icon(
-                                                imageVector = when (mode) {
-                                                    ShyntaxThemeMode.DARK -> Icons.Default.DarkMode
-                                                    ShyntaxThemeMode.LIGHT -> Icons.Default.LightMode
-                                                    ShyntaxThemeMode.AUTO -> Icons.Default.BrightnessAuto
-                                                },
-                                                contentDescription = null,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        },
-                                        label = { Text(label, fontSize = 12.sp, maxLines = 1, softWrap = false) }
-                                    )
-                                }
-                            }
-                            Text(
-                                text = when (themeMode) {
-                                    ShyntaxThemeMode.DARK ->
-                                        "Gelap ice blue, tampilan bawaan SHYNTAX."
-                                    ShyntaxThemeMode.LIGHT ->
-                                        "Terang terus, tidak peduli tema HP."
-                                    ShyntaxThemeMode.AUTO ->
-                                        "Mengikuti tema HP. Kalau tema HP berubah selagi aplikasi " +
-                                            "terbuka, tampilannya ikut berubah; lagu tetap jalan, " +
-                                            "tapi layar kembali ke awal."
-                                },
-                                color = MutedText,
-                                fontSize = 12.sp
+                SettingsMenuRow(
+                    Icons.Default.Palette, "Tampilan dan Nuansa",
+                    "Tema, antarmuka pemutar, bahasa notifikasi",
+                    expanded == "tampilan"
+                ) { toggle("tampilan") }
+                if (expanded == "tampilan") {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(start = 52.dp)) {
+                        listOf(
+                            Triple(ShyntaxThemeMode.DARK, "Gelap", ShyntaxTestTags.THEME_OPTION_DARK),
+                            Triple(ShyntaxThemeMode.LIGHT, "Terang", ShyntaxTestTags.THEME_OPTION_LIGHT),
+                            Triple(ShyntaxThemeMode.AUTO, "Auto", ShyntaxTestTags.THEME_OPTION_AUTO)
+                        ).forEach { (mode, label, tag) ->
+                            FilterChip(
+                                selected = themeMode == mode,
+                                onClick = { onThemeModeChange(mode) },
+                                modifier = Modifier.testTag(tag),
+                                label = { Text(label, fontSize = 12.sp) }
                             )
                         }
                     }
+                    Text(
+                        "Bahasa notifikasi mengikuti bahasa sistem.",
+                        color = MutedText, fontSize = 12.sp,
+                        modifier = Modifier.padding(start = 52.dp, top = 4.dp, bottom = 8.dp)
+                    )
                 }
-                SettingsSection("PEMUTARAN") {
-                    ShyntaxActionRow(Icons.Default.QueueMusic, "Pustaka & Daftar Putar", "Jelajahi lagu, album, artis, folder, dan riwayat", onOpenLibrary)
-                    ShyntaxActionRow(Icons.Default.Timer, "Timer Tidur", "Hentikan pemutaran secara otomatis", onSleepTimer)
+
+                SettingsMenuRow(
+                    Icons.Default.VolumeUp, "Suara",
+                    "Pudarsilang, replay gain, volume, output",
+                    expanded == "suara"
+                ) { toggle("suara") }
+                if (expanded == "suara") {
+                    Column(Modifier.padding(start = 52.dp, bottom = 8.dp)) {
+                        Text(
+                            "Pudarsilang ${featureSettings.crossfadeSeconds} detik",
+                            color = ShyntaxText, fontSize = 13.sp
+                        )
+                        Slider(
+                            value = featureSettings.crossfadeSeconds.toFloat(),
+                            onValueChange = {
+                                onFeatureSettings(featureSettings.copy(crossfadeSeconds = it.toInt()))
+                            },
+                            valueRange = 0f..12f, steps = 11
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "Replay gain dari tag lagu",
+                                color = ShyntaxText, fontSize = 13.sp, modifier = Modifier.weight(1f)
+                            )
+                            Switch(
+                                checked = featureSettings.replayGainEnabled,
+                                onCheckedChange = {
+                                    onFeatureSettings(featureSettings.copy(replayGainEnabled = it))
+                                }
+                            )
+                        }
+                        ShyntaxActionRow(Icons.Default.Tune, "Equalizer", "EQ grafis/parametrik dan preset", onOpenEqualizer)
+                        ShyntaxActionRow(Icons.Default.GraphicEq, "Mesin Suara & DSP", "Mode Native/Legacy, limiter, resampler", onOpenSoundEngine)
+                        ShyntaxActionRow(Icons.Default.Headphones, "Output Audio", "Rute dan preferensi output", onOpenAudioOutput)
+                    }
                 }
-                SettingsSection("AUDIO") {
-                    ShyntaxActionRow(Icons.Default.GraphicEq, "Mesin Suara", "Mode Legacy, Native (Rust), Bypass, limiter & resampler", onOpenSoundEngine)
-                    ShyntaxActionRow(Icons.Default.Info, "Diagnostik Audio", "Info sumber, proses DSP, rute output & batas Android", onOpenDiagnostics)
-                    ShyntaxActionRow(Icons.Default.Tune, "Equalizer", "EQ grafis 10/31 band, parametrik, dan preset", onOpenEqualizer)
-                    ShyntaxActionRow(Icons.Default.GraphicEq, "DSP Lanjutan", "Bass, treble, stereo width, loudness, dan reverb", onOpenDsp)
-                    ShyntaxActionRow(Icons.Default.Waves, "Visualizer", "Mati/Background/Fullscreen, Milkdrop, waveform, spektrum", onOpenVisualizer)
-                    ShyntaxActionRow(Icons.Default.Headphones, "Output Audio", "Driver, resampler, dan preferensi format sampel", onOpenAudioOutput)
-                }
-                SettingsSection("PUSTAKA") {
-                    ShyntaxActionRow(Icons.Default.FolderOpen, "Pilih Folder Musik", "Tentukan folder dan subfolder yang boleh dipindai", onChooseMusicFolder)
-                    ShyntaxActionRow(Icons.Default.Refresh, "Pindai Ulang", "Pindai ulang folder musik yang dipilih", onScan)
-                    ShyntaxActionRow(Icons.Default.Add, "Tambah Lagu", "Impor file audio secara manual", onImport)
-                    Surface(
-                        color = PanelRaised,
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, ShyntaxBorder),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .padding(end = 10.dp),
-                                verticalArrangement = Arrangement.spacedBy(3.dp)
-                            ) {
-                                Text(
-                                    text = "Cari metadata online (MusicBrainz)",
-                                    color = ShyntaxText,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold
+
+                SettingsMenuRow(
+                    Icons.Default.Waves, "Visualisasi",
+                    "Transparansi kontrol pudar, durasi preset",
+                    expanded == "visual"
+                ) { toggle("visual") }
+                if (expanded == "visual") {
+                    Column(Modifier.padding(start = 52.dp, bottom = 8.dp)) {
+                        Text(
+                            "Transparansi kontrol ${(featureSettings.controlTransparency * 100).toInt()}%",
+                            color = ShyntaxText, fontSize = 13.sp
+                        )
+                        Slider(
+                            value = featureSettings.controlTransparency,
+                            onValueChange = {
+                                onFeatureSettings(featureSettings.copy(controlTransparency = it))
+                            },
+                            valueRange = 0f..0.9f
+                        )
+                        Text(
+                            if (featureSettings.presetDurationSeconds == 0) {
+                                "Durasi preset Milkdrop: tidak ganti otomatis"
+                            } else {
+                                "Durasi preset Milkdrop: ${featureSettings.presetDurationSeconds} detik"
+                            },
+                            color = ShyntaxText, fontSize = 13.sp
+                        )
+                        Slider(
+                            value = featureSettings.presetDurationSeconds.toFloat(),
+                            onValueChange = {
+                                onFeatureSettings(
+                                    featureSettings.copy(presetDurationSeconds = (it.toInt() / 5) * 5)
                                 )
-                                Text(
-                                    text = "Mengirim judul bersih & durasi saja ke MusicBrainz saat tag kosong (artis/album/sampul). Nonaktif = nol permintaan jaringan.",
-                                    color = MutedText,
-                                    fontSize = 12.sp
-                                )
-                            }
+                            },
+                            valueRange = 0f..120f, steps = 23
+                        )
+                        ShyntaxActionRow(Icons.Default.Waves, "Pengaturan Visualizer & Preset", "Mode, preset Milkdrop, impor preset", onOpenVisualizer)
+                    }
+                }
+
+                SettingsMenuRow(
+                    Icons.Default.Image, "Latar Belakang",
+                    "Keburaman, detail, intensitas, saturasi",
+                    expanded == "latar"
+                ) { toggle("latar") }
+                if (expanded == "latar") {
+                    Column(Modifier.padding(start = 52.dp, bottom = 8.dp)) {
+                        Text("Keburaman ${featureSettings.backgroundBlurDp} dp", color = ShyntaxText, fontSize = 13.sp)
+                        Slider(
+                            value = featureSettings.backgroundBlurDp.toFloat(),
+                            onValueChange = {
+                                onFeatureSettings(featureSettings.copy(backgroundBlurDp = it.toInt()))
+                            },
+                            valueRange = 0f..80f
+                        )
+                        Text(
+                            "Intensitas ${(featureSettings.backgroundIntensity * 100).toInt()}%",
+                            color = ShyntaxText, fontSize = 13.sp
+                        )
+                        Slider(
+                            value = featureSettings.backgroundIntensity,
+                            onValueChange = {
+                                onFeatureSettings(featureSettings.copy(backgroundIntensity = it))
+                            },
+                            valueRange = 0f..1f
+                        )
+                        Text(
+                            "Saturasi ${(featureSettings.backgroundSaturation * 100).toInt()}%",
+                            color = ShyntaxText, fontSize = 13.sp
+                        )
+                        Slider(
+                            value = featureSettings.backgroundSaturation,
+                            onValueChange = {
+                                onFeatureSettings(featureSettings.copy(backgroundSaturation = it))
+                            },
+                            valueRange = 0f..2f
+                        )
+                    }
+                }
+
+                SettingsMenuRow(
+                    Icons.Default.Album, "Sampul Album",
+                    "Pengunduhan, kualitas, pembersihan cache",
+                    expanded == "sampul"
+                ) { toggle("sampul") }
+                if (expanded == "sampul") {
+                    Column(Modifier.padding(start = 52.dp, bottom = 8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "Unduh sampul & metadata (MusicBrainz)",
+                                color = ShyntaxText, fontSize = 13.sp, modifier = Modifier.weight(1f)
+                            )
                             Switch(
                                 checked = onlineMetadataEnabled,
                                 onCheckedChange = onOnlineMetadataEnabledChange
                             )
                         }
+                        Text(
+                            "Hanya judul bersih + durasi yang dikirim; berkas lagu tidak pernah ditulis.",
+                            color = MutedText, fontSize = 12.sp
+                        )
+                        TextButton(onClick = {
+                            val deleted = runCatching {
+                                context.cacheDir.deleteRecursively()
+                            }.getOrDefault(false)
+                            notice = if (deleted) {
+                                "Cache dibersihkan."
+                            } else {
+                                "Cache tidak bisa dibersihkan sepenuhnya."
+                            }
+                        }) { Text("Bersihkan cache", color = Ice) }
                     }
                 }
-                SettingsSection("LIRIK") {
-                    ShyntaxActionRow(Icons.Default.Lyrics, "Lirik", "Tampilan lirik tersinkron layar penuh", onOpenLyrics)
+
+                SettingsMenuRow(
+                    Icons.Default.Folder, "Pustaka",
+                    "Pindai ulang, folder musik, daftar, pilihan antrean",
+                    expanded == "pustaka"
+                ) { toggle("pustaka") }
+                if (expanded == "pustaka") {
+                    Column(Modifier.padding(start = 52.dp, bottom = 8.dp)) {
+                        ShyntaxActionRow(Icons.Default.Refresh, "Pindai Ulang", "Pindai ulang folder musik", onScan)
+                        ShyntaxActionRow(Icons.Default.FolderOpen, "Folder Musik", "Pilih folder yang boleh dipindai", onChooseMusicFolder)
+                        ShyntaxActionRow(Icons.Default.QueueMusic, "Daftar Pustaka & Antrean", "Semua lagu, album, artis, folder, daftar putar", onOpenLibrary)
+                        ShyntaxActionRow(Icons.Default.Add, "Tambah Lagu", "Impor berkas audio manual", onImport)
+                    }
                 }
-                SettingsSection("CADANGAN") {
-                    ShyntaxActionRow(Icons.Default.Settings, "Backup & Pemulihan", "Ekspor dan impor pengaturan (ZIP)", onOpenBackup)
+
+                SettingsMenuRow(
+                    Icons.Default.Headphones, "Headset/Bluetooth",
+                    "Jeda/lanjutkan saat terkoneksi/dicabut, tombol headset",
+                    expanded == "headset"
+                ) { toggle("headset") }
+                if (expanded == "headset") {
+                    Column(Modifier.padding(start = 52.dp, bottom = 8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "Jeda saat headset dicabut",
+                                color = ShyntaxText, fontSize = 13.sp, modifier = Modifier.weight(1f)
+                            )
+                            Switch(
+                                checked = featureSettings.headsetPause,
+                                onCheckedChange = {
+                                    onFeatureSettings(featureSettings.copy(headsetPause = it))
+                                }
+                            )
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "Lanjutkan saat headset tersambung",
+                                color = ShyntaxText, fontSize = 13.sp, modifier = Modifier.weight(1f)
+                            )
+                            Switch(
+                                checked = featureSettings.headsetResume,
+                                onCheckedChange = {
+                                    onFeatureSettings(featureSettings.copy(headsetResume = it))
+                                }
+                            )
+                        }
+                        Text(
+                            "Tombol headset mengikuti kontrol media Android (MediaSession).",
+                            color = MutedText, fontSize = 12.sp
+                        )
+                    }
                 }
-                SettingsSection("TENTANG") {
-                    Surface(color = PanelRaised, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
-                        Row(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.MusicNote, null, tint = Ice, modifier = Modifier.size(21.dp))
-                            Spacer(Modifier.width(11.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text("SHYNTAX AUDIO", color = ShyntaxText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                                Text("Pemutar musik lokal berbasis Media3", color = MutedText, fontSize = 12.sp)
-                            }
-                            Text("v$versionName", color = Ice, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+
+                SettingsMenuRow(
+                    Icons.Default.Lock, "Kunci Layar",
+                    "Opsi layar kunci Shyntax",
+                    expanded == "kunci", soon = true
+                ) { toggle("kunci") }
+                if (expanded == "kunci") {
+                    Text(
+                        "Segera hadir. Kontrol layar kunci saat ini memakai notifikasi media Android.",
+                        color = MutedText, fontSize = 12.sp,
+                        modifier = Modifier.padding(start = 52.dp, bottom = 8.dp)
+                    )
+                }
+
+                SettingsMenuRow(
+                    Icons.Default.MoreHoriz, "Lain-lain",
+                    "Scrobbling, Android Auto, oprekan lainnya",
+                    expanded == "lain", soon = true
+                ) { toggle("lain") }
+                if (expanded == "lain") {
+                    Column(Modifier.padding(start = 52.dp, bottom = 8.dp)) {
+                        SoonRow("Scrobbling")
+                        SoonRow("Android Auto")
+                        ShyntaxActionRow(Icons.Default.Timer, "Timer Tidur", "Hentikan pemutaran otomatis", onSleepTimer)
+                        ShyntaxActionRow(Icons.Default.Lyrics, "Lirik", "Lirik lagu yang diputar", onOpenLyrics)
+                        ShyntaxActionRow(Icons.Default.Info, "Diagnostik Audio", "Sumber, proses DSP, rute output", onOpenDiagnostics)
+                    }
+                }
+
+                SettingsMenuRow(
+                    Icons.Default.ShowChart, "Tentang",
+                    "Versi/log perubahan, info terjemahan",
+                    expanded == "tentang"
+                ) { toggle("tentang") }
+                if (expanded == "tentang") {
+                    Column(Modifier.padding(start = 52.dp, bottom = 8.dp)) {
+                        Text("Shyntax Audio v$versionName", color = ShyntaxText, fontSize = 13.sp)
+                        TextButton(onClick = { showChangelog = !showChangelog }) {
+                            Text("Log perubahan", color = Ice)
+                        }
+                        if (showChangelog) {
+                            Text(
+                                "beta.5: tampilan pemutar baru, satu tombol visualizer 3 mode, " +
+                                    "preset Milkdrop selalu terjangkau, bilah bawah mini player + " +
+                                    "navigasi, daftar Pengaturan lengkap, pudarsilang, replay gain, " +
+                                    "headset jeda/lanjut, ekspor/impor termasuk preset pengguna.\n" +
+                                    "beta.4: mesin Milkdrop projectM + 40 preset + preset pengguna.\n" +
+                                    "beta.3: visualizer PCM tanpa izin mikrofon, restore cepat.\n" +
+                                    "beta.2: EQ Native di hi-res, sampul, tema Gelap/Terang/Auto.",
+                                color = MutedText, fontSize = 12.sp
+                            )
                         }
                     }
                 }
+
+                Text(
+                    "Lainnya", color = MutedText, fontSize = 12.sp,
+                    modifier = Modifier.padding(top = 14.dp, bottom = 4.dp)
+                )
+                SettingsMenuRow(
+                    Icons.Default.GraphicEq, "Equalizer untuk Spotify dan YouTube Music",
+                    "Equalizer untuk pemutar streaming lain",
+                    expanded == "eqstreaming", soon = true
+                ) { toggle("eqstreaming") }
+                if (expanded == "eqstreaming") {
+                    Text(
+                        "Segera hadir. Shyntax saat ini hanya mengolah audio lagunya sendiri.",
+                        color = MutedText, fontSize = 12.sp,
+                        modifier = Modifier.padding(start = 52.dp, bottom = 8.dp)
+                    )
+                }
+                SettingsMenuRow(
+                    Icons.Default.Help, "Dapatkan Dukungan",
+                    "Bantuan memakai Shyntax Audio",
+                    expanded == "dukungan"
+                ) { toggle("dukungan") }
+                if (expanded == "dukungan") {
+                    Text(
+                        "Laporkan masalah lewat menu Kirim Kesalahan di bawah, atau buka issue " +
+                            "di repositori Shyntax Audio. Sertakan versi aplikasi dan langkah " +
+                            "yang memicu masalahnya.",
+                        color = MutedText, fontSize = 12.sp,
+                        modifier = Modifier.padding(start = 52.dp, bottom = 8.dp)
+                    )
+                }
+                SettingsMenuRow(
+                    Icons.Default.Upload, "Ekspor Pengaturan/Data",
+                    "Simpan pengaturan, data, dan preset pengguna ke ZIP",
+                    expanded == "ekspor"
+                ) { toggle("ekspor") }
+                if (expanded == "ekspor") {
+                    Column(Modifier.padding(start = 52.dp, bottom = 8.dp)) {
+                        TextButton(onClick = onOpenBackup) {
+                            Text("Ekspor ke berkas ZIP…", color = Ice)
+                        }
+                    }
+                }
+                SettingsMenuRow(
+                    Icons.Default.Download, "Impor Pengaturan/Data",
+                    "Pulihkan pengaturan, data, dan preset pengguna dari ZIP",
+                    expanded == "impor"
+                ) { toggle("impor") }
+                if (expanded == "impor") {
+                    Column(Modifier.padding(start = 52.dp, bottom = 8.dp)) {
+                        TextButton(onClick = onOpenBackup) {
+                            Text("Impor dari berkas ZIP…", color = Ice)
+                        }
+                    }
+                }
+                Row(
+                    Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Default.Flag, null, tint = MutedText, modifier = Modifier.size(26.dp))
+                    Spacer(Modifier.width(16.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("Kirim Kesalahan ke Pengembang", color = ShyntaxText, fontSize = 16.sp)
+                        Text(
+                            "Sarankan untuk mengirim log kerusakan melalui email",
+                            color = MutedText, fontSize = 12.sp
+                        )
+                    }
+                    Switch(
+                        checked = featureSettings.crashEmailEnabled,
+                        onCheckedChange = {
+                            onFeatureSettings(featureSettings.copy(crashEmailEnabled = it))
+                        }
+                    )
+                }
+                if (featureSettings.crashEmailEnabled) {
+                    TextButton(
+                        onClick = {
+                            val body = "Shyntax Audio v$versionName\n" +
+                                "Perangkat: ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}\n" +
+                                "Android: ${android.os.Build.VERSION.RELEASE} (API ${android.os.Build.VERSION.SDK_INT})\n\n" +
+                                "Ceritakan masalahnya di sini:\n"
+                            val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                                type = "message/rfc822"
+                                putExtra(android.content.Intent.EXTRA_SUBJECT, "Laporan kesalahan Shyntax Audio v$versionName")
+                                putExtra(android.content.Intent.EXTRA_TEXT, body)
+                            }
+                            runCatching {
+                                context.startActivity(
+                                    android.content.Intent.createChooser(intent, "Kirim laporan kesalahan")
+                                )
+                            }.onFailure { notice = "Tidak ada aplikasi email yang bisa dibuka." }
+                        },
+                        modifier = Modifier.padding(start = 42.dp, bottom = 8.dp)
+                    ) { Text("Kirim log kerusakan lewat email…", color = Ice) }
+                }
             }
-        },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Tutup", color = Ice) } }
-    )
+            bottomBar()
+        }
+    }
+}
+
+@Composable
+private fun SettingsMenuRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    expanded: Boolean,
+    soon: Boolean = false,
+    onClick: () -> Unit
+) {
+    Row(
+        Modifier.fillMaxWidth().clickable { onClick() }.padding(vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(icon, null, tint = Ice, modifier = Modifier.size(26.dp))
+        Spacer(Modifier.width(16.dp))
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(title, color = ShyntaxText, fontSize = 16.sp, fontWeight = FontWeight.Medium)
+                if (soon) {
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        "Segera hadir", color = Ice, fontSize = 10.sp, fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .background(ShyntaxSelectedFill, RoundedCornerShape(999.dp))
+                            .padding(horizontal = 7.dp, vertical = 2.dp)
+                    )
+                }
+            }
+            Text(subtitle, color = MutedText, fontSize = 12.sp)
+        }
+        Icon(
+            if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+            contentDescription = if (expanded) "Tutup $title" else "Buka $title",
+            tint = MutedText
+        )
+    }
+}
+
+@Composable
+private fun SoonRow(label: String) {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(label, color = MutedText, fontSize = 13.sp, modifier = Modifier.weight(1f))
+        Text(
+            "Segera hadir", color = Ice, fontSize = 10.sp, fontWeight = FontWeight.Bold,
+            modifier = Modifier
+                .background(ShyntaxSelectedFill, RoundedCornerShape(999.dp))
+                .padding(horizontal = 7.dp, vertical = 2.dp)
+        )
+    }
 }
 
 @Composable
@@ -4113,6 +4606,24 @@ internal fun waveformBarHeights(fft: FloatArray, count: Int): List<Float> {
     }
 }
 
+/** Cari per kategori chip referensi: Semua/Album/Artis/Artis Album/Folder. */
+internal fun trackMatchesSearchCategory(
+    title: String, artist: String, album: String,
+    albumArtist: String, folderName: String,
+    category: String, query: String
+): Boolean {
+    val q = query.trim().lowercase()
+    if (q.isBlank()) return true
+    val fields = when (category) {
+        "Album" -> listOf(album)
+        "Artis" -> listOf(artist)
+        "Artis Album" -> listOf(albumArtist)
+        "Folder" -> listOf(folderName)
+        else -> listOf(title, artist, album, albumArtist, folderName)
+    }
+    return fields.any { it.lowercase().contains(q) }
+}
+
 /** Kecocokan cari lagu: judul/artis/album, tidak peka huruf besar. */
 internal fun trackMatchesQuery(title: String, artist: String, album: String, query: String): Boolean {
     val q = query.trim().lowercase()
@@ -4120,6 +4631,144 @@ internal fun trackMatchesQuery(title: String, artist: String, album: String, que
         title.lowercase().contains(q) ||
         artist.lowercase().contains(q) ||
         album.lowercase().contains(q)
+}
+
+/**
+ * Bilah bawah gabungan referensi King: mini player (sampul kecil, judul,
+ * artis, play/pause, garis progres tipis yang bisa digeser) menempel di
+ * atas navigasi 4 ikon (pustaka, equalizer, cari, pengaturan lainnya).
+ * Tampil di semua layar selain Putar utama; di Putar hanya navigasinya.
+ */
+@Composable
+private fun MainBottomBar(
+    selected: String,
+    showMiniPlayer: Boolean,
+    artwork: Bitmap?,
+    title: String,
+    artist: String,
+    playing: Boolean,
+    position: Long,
+    duration: Long,
+    onMiniClick: () -> Unit,
+    onPlayPause: () -> Unit,
+    onSeek: (Long) -> Unit,
+    onLibrary: () -> Unit,
+    onEqualizer: () -> Unit,
+    onSearch: () -> Unit,
+    onMoreSettings: () -> Unit
+) {
+    var miniSeeking by remember { mutableStateOf(false) }
+    var miniSeekPosition by remember { mutableFloatStateOf(0f) }
+    Surface(
+        color = ShyntaxBottomBar,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        tonalElevation = 8.dp,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
+            if (showMiniPlayer) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth().clickable { onMiniClick() }
+                ) {
+                    if (artwork != null) {
+                        Image(
+                            artwork.asImageBitmap(), "Sampul lagu",
+                            Modifier.size(48.dp).background(PanelRaised, RoundedCornerShape(10.dp)),
+                            contentScale = ContentScale.Crop
+                        )
+                    } else {
+                        Box(
+                            Modifier.size(48.dp).background(PanelRaised, RoundedCornerShape(10.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Default.MusicNote, null, tint = Ice)
+                        }
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            title.ifBlank { "Belum ada lagu" },
+                            color = ShyntaxText, fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            artist.ifBlank { "Shyntax Audio" },
+                            color = MutedText, fontSize = 12.sp, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    IconButton(onClick = onPlayPause, modifier = Modifier.size(48.dp)) {
+                        Icon(
+                            if (playing) Icons.Default.Pause else Icons.Default.PlayArrow,
+                            "Putar/Jeda", tint = ShyntaxText, modifier = Modifier.size(32.dp)
+                        )
+                    }
+                }
+                val miniMax = duration.coerceAtLeast(1L).toFloat()
+                val miniValue = if (duration > 0L) {
+                    (if (miniSeeking) miniSeekPosition else position.toFloat())
+                        .coerceIn(0f, miniMax)
+                } else {
+                    0f
+                }
+                Slider(
+                    value = miniValue,
+                    onValueChange = { miniSeeking = true; miniSeekPosition = it },
+                    onValueChangeFinished = {
+                        onSeek(miniSeekPosition.toLong().coerceIn(0L, duration.coerceAtLeast(0L)))
+                        miniSeeking = false
+                    },
+                    valueRange = 0f..miniMax,
+                    colors = SliderDefaults.colors(
+                        thumbColor = Ice,
+                        activeTrackColor = Ice,
+                        inactiveTrackColor = ShyntaxInactiveTrack
+                    ),
+                    modifier = Modifier.fillMaxWidth().height(24.dp)
+                )
+            }
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceAround,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                MainNavItem(Icons.Default.GridView, "Pustaka", selected == "Pustaka", onLibrary)
+                MainNavItem(Icons.Default.GraphicEq, "Equalizer", selected == "Equalizer", onEqualizer)
+                MainNavItem(Icons.Default.Search, "Cari", selected == "Cari", onSearch)
+                MainNavItem(Icons.Default.Menu, "Lainnya", selected == "Lainnya", onMoreSettings)
+            }
+        }
+    }
+}
+
+@Composable
+private fun MainNavItem(
+    icon: ImageVector,
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier
+            .clickable { onClick() }
+            .padding(horizontal = 14.dp, vertical = 6.dp)
+    ) {
+        Icon(
+            icon,
+            contentDescription = label,
+            tint = if (selected) Ice else MutedText,
+            modifier = Modifier.size(28.dp)
+        )
+        Text(
+            label,
+            color = if (selected) Ice else MutedText,
+            fontSize = 10.sp,
+            maxLines = 1
+        )
+    }
 }
 
 @Composable

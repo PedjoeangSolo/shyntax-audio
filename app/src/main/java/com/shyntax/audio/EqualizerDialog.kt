@@ -77,7 +77,8 @@ fun EqualizerDialog(
     eqParametricActive: Boolean = false,
     parametricFrequencies: List<Float> = AudioEffectSettings.DEFAULT_PARAMETRIC_FREQUENCIES,
     parametricGains: List<Float> = AudioEffectSettings.DEFAULT_PARAMETRIC_GAINS,
-    parametricQs: List<Float> = AudioEffectSettings.DEFAULT_PARAMETRIC_QS
+    parametricQs: List<Float> = AudioEffectSettings.DEFAULT_PARAMETRIC_QS,
+    bottomBar: @androidx.compose.runtime.Composable () -> Unit = {}
 ) {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("shyntax_eq_custom_presets", Context.MODE_PRIVATE) }
@@ -153,10 +154,12 @@ fun EqualizerDialog(
         )
     }
 
-    AlertDialog(
+    androidx.compose.material3.ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = ShyntaxBackground,
-        title = {
+        containerColor = ShyntaxBackground
+    ) {
+        Column(Modifier.padding(horizontal = 16.dp)) {
+            run {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     "SHYNTAX",
@@ -177,12 +180,11 @@ fun EqualizerDialog(
                     fontSize = 12.sp
                 )
             }
-        },
-        text = {
+            }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 640.dp)
+                    .heightIn(max = 520.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
@@ -626,13 +628,12 @@ fun EqualizerDialog(
                     ReverbPanel(reverb = reverb, onReverbChange = onReverbChange)
                 }
             }
-        },
-        confirmButton = {
             TextButton(onClick = onDismiss) {
                 Text("SELESAI", color = ShyntaxIce, fontWeight = FontWeight.Bold)
             }
+            bottomBar()
         }
-    )
+    }
 }
 
 @Composable
