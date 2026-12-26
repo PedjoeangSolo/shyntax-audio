@@ -396,8 +396,10 @@ class MainActivity : ComponentActivity() {
             var lastPersistAt = 0L
             while (isActive) {
                 controller?.let { player ->
-                    position = player.currentPosition.coerceAtLeast(0L)
-                    duration = player.duration.takeIf { it > 0 } ?: 0L
+                    val newPosition = player.currentPosition.coerceAtLeast(0L)
+                    if (newPosition != position) position = newPosition
+                    val newDuration = player.duration.takeIf { it > 0 } ?: 0L
+                    if (newDuration != duration) duration = newDuration
                     // Pudarsilang + replay gain diterapkan ke volume pemutar.
                     val fadeVolume = ShyntaxFeatureLogic.crossfadeVolume(
                         position, duration, featureSettings.crossfadeSeconds
@@ -407,7 +409,10 @@ class MainActivity : ComponentActivity() {
                     } else {
                         1f
                     }
-                    player.volume = (fadeVolume * gainVolume).coerceIn(0f, 1f)
+                    val targetVolume = (fadeVolume * gainVolume).coerceIn(0f, 1f)
+                    if (kotlin.math.abs(player.volume - targetVolume) > 0.001f) {
+                        player.volume = targetVolume
+                    }
                     val loopStart = abRepeatStart
                     val loopEnd = abRepeatEnd
                     if (player.isPlaying && loopStart != null && loopEnd != null && player.currentPosition >= loopEnd) {
@@ -467,7 +472,7 @@ class MainActivity : ComponentActivity() {
                     output = AudioOutputMonitor.outputLayer
                 )
                 AudioHome(
-                    tracks = tracks.toList(), libraryRestoreFinished = libraryRestoreFinished,
+                    tracks = tracks, libraryRestoreFinished = libraryRestoreFinished,
                     recentTrackUris = recentTrackUris.toList(), title = currentTitle, playing = playing,
                     position = position, duration = duration,
                     playingTrackIndex = currentTrackIndex, shuffleEnabled = shuffleEnabled, repeatMode = repeatMode,
@@ -3382,22 +3387,6 @@ MainBottomBar(
                 .fillMaxSize()
                 .background(Background)
                 .testTag(ShyntaxTestTags.NOW_PLAYING_SCREEN)
-                .pointerInput(visualizerDisplayState.mode) {
-                    awaitPointerEventScope {
-                        while (true) {
-                            val event = awaitPointerEvent(PointerEventPass.Initial)
-                            val pressed = event.changes.any { it.pressed && !it.previousPressed }
-                            if (pressed) {
-                                // Sentuhan saat fullscreen tersembunyi hanya
-                                // memunculkan UI, tidak menekan tombol di bawahnya.
-                                if (fullscreenHiddenState.value) {
-                                    event.changes.forEach { it.consume() }
-                                }
-                                visualizerTouchState.value()
-                            }
-                        }
-                    }
-                }
         ) {
             if (visualizerDisplayState.visualizerActive) {
                 VisualizerBackground(
@@ -3780,6 +3769,15 @@ MainBottomBar(
             onSearch = { showSoundEngine = false; searchMode = true; tab = "Lagu"; showLibraryChoice = true },
             onMoreSettings = { showSettings = true }
         )
+            }
+            if (fullscreenHidden) {
+                // Sentuhan saat fullscreen tersembunyi hanya memunculkan UI.
+                Box(
+                    Modifier.fillMaxSize().clickable(
+                        interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                        indication = null
+                    ) { onVisualizerTouch() }
+                )
             }
         }
     }
