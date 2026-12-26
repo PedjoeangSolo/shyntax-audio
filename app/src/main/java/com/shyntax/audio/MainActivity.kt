@@ -3331,14 +3331,8 @@ MainBottomBar(
         // Mode Background-lalu-fullscreen: UI fade out sesudah 2 detik tanpa
         // sentuhan, system bar sembunyi; sentuh layar memunculkan UI lagi
         // dan timer mulai ulang; Back keluar ke mode Background.
-        val visualizerUiAlpha by animateFloatAsState(
-            targetValue = if (visualizerDisplayState.uiVisible) 1f else 0f,
-            label = "visualizerUiAlpha"
-        )
-        val visualizerScrimAlpha by animateFloatAsState(
-            targetValue = if (visualizerDisplayState.uiVisible) featureSettings.controlTransparency else 0f,
-            label = "visualizerScrimAlpha"
-        )
+        val visualizerUiAlpha = if (visualizerDisplayState.uiVisible) 1f else 0f
+        val visualizerScrimAlpha = if (visualizerDisplayState.uiVisible) featureSettings.controlTransparency else 0f
         LaunchedEffect(
             visualizerDisplayState.mode,
             visualizerDisplayState.uiVisible,
