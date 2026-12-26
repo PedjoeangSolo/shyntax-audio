@@ -200,7 +200,7 @@ class EmptyLibraryTest {
         if (composeRule.onAllNodesWithTag(ShyntaxTestTags.NOW_PLAYING_SCREEN)
                 .fetchSemanticsNodes().isNotEmpty()
         ) {
-            composeRule.onNodeWithText("Pustaka").performClick()
+            composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_LIBRARY).performClick()
         }
         composeRule.waitUntil(timeoutMillis = 10_000) {
             composeRule.onAllNodesWithText("Semua Lagu").fetchSemanticsNodes().isNotEmpty()
@@ -375,7 +375,7 @@ class EmptyLibraryTest {
         composeRule.onNodeWithText("NOW PLAYING").assertIsDisplayed()
         composeRule.onNodeWithText("MUSIC LIBRARY").assertDoesNotExist()
 
-        composeRule.onNodeWithText("Pustaka").performClick()
+        composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_LIBRARY).performClick()
         composeRule.waitUntil(timeoutMillis = 10_000) {
             composeRule.onAllNodesWithText("Semua Lagu").fetchSemanticsNodes().isNotEmpty()
         }

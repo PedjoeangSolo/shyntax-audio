@@ -63,7 +63,7 @@ class LibraryBackNavigationTest {
         if (composeRule.onAllNodesWithTag(ShyntaxTestTags.NOW_PLAYING_SCREEN)
                 .fetchSemanticsNodes().isNotEmpty()
         ) {
-            composeRule.onNodeWithText("Pustaka").performClick()
+            composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_LIBRARY).performClick()
         }
         composeRule.waitUntil(timeoutMillis = 10_000) {
             composeRule.onAllNodesWithText("Semua Lagu").fetchSemanticsNodes().isNotEmpty()
@@ -240,12 +240,12 @@ class LibraryBackNavigationTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithText("ALBUM TIDAK DIKETAHUI").assertIsDisplayed()
 
-        composeRule.onNodeWithText("Putar").performClick()
+        composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_PLAYER).performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag(ShyntaxTestTags.NOW_PLAYING_SCREEN).assertIsDisplayed()
         composeRule.onNodeWithText("NOW PLAYING").assertIsDisplayed()
 
-        composeRule.onNodeWithText("Pustaka").performClick()
+        composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_LIBRARY).performClick()
         composeRule.waitForIdle()
 
         composeRule.onNodeWithText("ALBUM TIDAK DIKETAHUI").assertIsDisplayed()

@@ -81,7 +81,7 @@ object ShyntaxFeatureLogic {
     /** Baca REPLAYGAIN_TRACK_GAIN dari teks tag mentah, mis. "-7.50 dB". */
     fun replayGainDbFromTagText(text: String): Double? {
         val match = Regex(
-            """REPLAYGAIN_TRACK_GAIN\D{0,8}([+-]?\d+(?:\.\d+)?)\s*dB""",
+            """REPLAYGAIN_TRACK_GAIN[^0-9+\-]{0,8}([+-]?\d+(?:\.\d+)?)\s*dB""",
             RegexOption.IGNORE_CASE
         ).find(text) ?: return null
         return match.groupValues[1].toDoubleOrNull()?.coerceIn(-24.0, 12.0)

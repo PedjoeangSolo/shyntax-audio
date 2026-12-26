@@ -244,7 +244,7 @@ class ShyntaxThemeTest {
         val library = drawnMeanLuminance(activity)
         assertTrue("Library should be light, mean luminance $library", library > 0.55)
 
-        composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_AUDIO).performClick()
+        composeRule.onNodeWithText("Mesin Suara").performScrollTo().performClick()
         PendingFrame.settle(composeRule, activity)
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_SCREEN).assertIsDisplayed()
         val soundEngine = drawnMeanLuminance(activity)

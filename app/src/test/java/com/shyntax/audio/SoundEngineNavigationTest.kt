@@ -122,7 +122,9 @@ class SoundEngineNavigationTest {
     fun openFromNowPlaying_bottomAudioTab_showsMesinTabAndThreeModeOptions() {
         val activity = launchSeededNowPlaying()
 
-        composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_AUDIO).performClick()
+        composeRule.onNodeWithContentDescription("Menu").performClick()
+        PendingFrame.settle(composeRule, activity)
+        composeRule.onNodeWithText("Mesin Suara").performClick()
         PendingFrame.settle(composeRule, activity)
 
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_SCREEN).assertIsDisplayed()
@@ -142,7 +144,9 @@ class SoundEngineNavigationTest {
     fun switchToDiagnostikTab_showsAllThreeDiagnosticLayers() {
         val activity = launchSeededNowPlaying()
 
-        composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_AUDIO).performClick()
+        composeRule.onNodeWithContentDescription("Menu").performClick()
+        PendingFrame.settle(composeRule, activity)
+        composeRule.onNodeWithText("Mesin Suara").performClick()
         PendingFrame.settle(composeRule, activity)
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_TAB_DIAGNOSTICS).performClick()
         PendingFrame.settle(composeRule, activity)
@@ -163,7 +167,9 @@ class SoundEngineNavigationTest {
     fun backFromSoundEngine_openedFromNowPlaying_returnsToNowPlaying() {
         val activity = launchSeededNowPlaying()
 
-        composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_AUDIO).performClick()
+        composeRule.onNodeWithContentDescription("Menu").performClick()
+        PendingFrame.settle(composeRule, activity)
+        composeRule.onNodeWithText("Mesin Suara").performClick()
         PendingFrame.settle(composeRule, activity)
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_SCREEN).assertIsDisplayed()
 
@@ -184,7 +190,7 @@ class SoundEngineNavigationTest {
                 .fetchSemanticsNodes().isNotEmpty()
         }
         composeRule.onNodeWithTag(ShyntaxTestTags.LIBRARY_SCREEN).assertIsDisplayed()
-        composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_AUDIO).performClick()
+        composeRule.onNodeWithText("Mesin Suara").performScrollTo().performClick()
         PendingFrame.settle(composeRule, activity)
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_SCREEN).assertIsDisplayed()
 
@@ -220,7 +226,9 @@ class SoundEngineNavigationTest {
     fun selectBypassMode_inMesinTab_persistsAndUpdatesRuntimeStateSafely() {
         val activity = launchSeededNowPlaying()
 
-        composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_AUDIO).performClick()
+        composeRule.onNodeWithContentDescription("Menu").performClick()
+        PendingFrame.settle(composeRule, activity)
+        composeRule.onNodeWithText("Mesin Suara").performClick()
         PendingFrame.settle(composeRule, activity)
 
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_MODE_BYPASS)

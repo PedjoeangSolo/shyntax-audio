@@ -3443,6 +3443,8 @@ MainBottomBar(
                         .padding(horizontal = 16.dp, vertical = 8.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
+                    Text("NOW PLAYING", color = MutedText, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.6.sp, modifier = Modifier.align(Alignment.Start))
+                    Spacer(Modifier.height(6.dp))
                     // Tata letak utama mengikuti referensi King (beta.5):
                     // sampul besar selebar layar, judul+artis, baris ikon
                     // kecil, waveform di belakang transport bundar, label
@@ -4656,7 +4658,7 @@ private fun MainBottomBar(
             if (showMiniPlayer) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth().clickable { onMiniClick() }
+                    modifier = Modifier.fillMaxWidth().testTag(ShyntaxTestTags.BOTTOM_NAV_PLAYER).clickable { onMiniClick() }
                 ) {
                     if (artwork != null) {
                         Image(
@@ -4721,10 +4723,10 @@ private fun MainBottomBar(
                 horizontalArrangement = Arrangement.SpaceAround,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                MainNavItem(Icons.Default.GridView, "Pustaka", selected == "Pustaka", onLibrary)
-                MainNavItem(Icons.Default.GraphicEq, "Equalizer", selected == "Equalizer", onEqualizer)
-                MainNavItem(Icons.Default.Search, "Cari", selected == "Cari", onSearch)
-                MainNavItem(Icons.Default.Menu, "Lainnya", selected == "Lainnya", onMoreSettings)
+                MainNavItem(Icons.Default.GridView, "Pustaka", selected == "Pustaka", onLibrary, ShyntaxTestTags.BOTTOM_NAV_LIBRARY)
+                MainNavItem(Icons.Default.GraphicEq, "Equalizer", selected == "Equalizer", onEqualizer, ShyntaxTestTags.BOTTOM_NAV_AUDIO)
+                MainNavItem(Icons.Default.Search, "Cari", selected == "Cari", onSearch, "bottom_nav_search")
+                MainNavItem(Icons.Default.Menu, "Lainnya", selected == "Lainnya", onMoreSettings, "bottom_nav_more")
             }
         }
     }
@@ -4735,11 +4737,13 @@ private fun MainNavItem(
     icon: ImageVector,
     label: String,
     selected: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    testTag: String = ""
 ) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
+            .testTag(testTag)
             .clickable { onClick() }
             .padding(horizontal = 14.dp, vertical = 6.dp)
     ) {

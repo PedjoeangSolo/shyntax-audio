@@ -138,7 +138,9 @@ class UiPreviewScreenshotTest {
         val activity = launchSeeded()
 
         // 3. Sound Engine — Mesin tab
-        composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_AUDIO).performClick()
+        composeRule.onNodeWithContentDescription("Menu").performClick()
+        PendingFrame.settle(composeRule, activity)
+        composeRule.onNodeWithText("Mesin Suara").performClick()
         PendingFrame.settle(composeRule, activity)
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_PANEL_ENGINE).assertIsDisplayed()
         captureActivityView(activity, "phone_411dp_sound_engine_mesin.png")
@@ -169,7 +171,9 @@ class UiPreviewScreenshotTest {
         captureActivityView(activity, "compact_360dp_now_playing.png")
 
         // 2. Sound Engine — Mesin tab on compact 360x640dp screen
-        composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_AUDIO).performClick()
+        composeRule.onNodeWithContentDescription("Menu").performClick()
+        PendingFrame.settle(composeRule, activity)
+        composeRule.onNodeWithText("Mesin Suara").performClick()
         PendingFrame.settle(composeRule, activity)
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_PANEL_ENGINE).assertIsDisplayed()
         captureActivityView(activity, "compact_360dp_sound_engine_mesin.png")
