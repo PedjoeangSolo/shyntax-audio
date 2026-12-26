@@ -1528,6 +1528,7 @@ class MainActivity : ComponentActivity() {
             parametricFrequencies = parametricFrequencies,
             parametricGains = parametricGains,
             parametricQs = parametricQs
+        ).normalized()
     }
 
     private fun persistAndDispatchAudioEffects(saveDsp: Boolean = false, saveEq: Boolean = false) {
