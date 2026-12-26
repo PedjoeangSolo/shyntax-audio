@@ -3423,7 +3423,7 @@ MainBottomBar(
             } else if (dynamicBackground && artwork != null) {
                 Image(
                     artwork.asImageBitmap(), null,
-                    Modifier.fillMaxSize().blur(featureSettings.backgroundBlurDp.dp),
+                    Modifier.fillMaxSize(),
                     contentScale = ContentScale.Crop,
                     alpha = featureSettings.backgroundIntensity,
                     colorFilter = androidx.compose.ui.graphics.ColorFilter.colorMatrix(
@@ -3607,7 +3607,7 @@ MainBottomBar(
                         Modifier.fillMaxWidth().height(150.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        val barHeights = waveformBarHeights(visualizerFft, 48)
+                        val barHeights = remember(title) { waveformBarHeights(FloatArray(64) { i -> ((title.hashCode() shr (i % 24)) and 15) / 15f }, 48) }
                         val progressFraction = if (duration > 0L) {
                             (displayedPositionMs.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
                         } else {
