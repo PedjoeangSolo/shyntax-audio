@@ -36,6 +36,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -2423,10 +2424,7 @@ private fun AudioHome(
                     "Folder" -> track.folderPath == groupFilter
                     else -> true
                 }) &&
-                (normalizedQuery.isBlank() ||
-                    track.title.lowercase().contains(normalizedQuery) ||
-                    track.artist.lowercase().contains(normalizedQuery) ||
-                    track.album.lowercase().contains(normalizedQuery))
+                trackMatchesQuery(track.title, track.artist, track.album, normalizedQuery)
         }
         when (sortBy) {
             "Judul Z–A" -> filtered.sortedByDescending { it.value.title.lowercase() }
@@ -3294,46 +3292,64 @@ private fun AudioHome(
                         .padding(horizontal = 16.dp, vertical = 8.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    // Header: Brand + honest "NOW PLAYING" (never static HI-RES)
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Default.GraphicEq, null, tint = Ice, modifier = Modifier.size(20.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text(
-                                    text = buildAnnotatedString {
-                                        withStyle(SpanStyle(color = ShyntaxText)) { append("SHYNTAX") }
-                                        withStyle(SpanStyle(color = Ice)) { append(" AUDIO") }
-                                    },
-                                    fontSize = 18.sp,
-                                    fontWeight = FontWeight.Black,
-                                    letterSpacing = 1.2.sp,
-                                    maxLines = 1,
-                                    softWrap = false
+                    // Tata letak utama mengikuti referensi King (beta.5):
+                    // sampul besar selebar layar, judul+artis, baris ikon
+                    // kecil, waveform di belakang transport bundar, label
+                    // output, bilah bawah 4 ikon. Identitas Shyntax sendiri.
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(1f)
+                            .background(PanelRaised, RoundedCornerShape(18.dp))
+                    ) {
+                        if (artwork != null) {
+                            Image(
+                                artwork.asImageBitmap(), "Sampul album",
+                                Modifier.fillMaxSize(), contentScale = ContentScale.Crop
+                            )
+                        } else {
+                            Box(
+                                Modifier.fillMaxSize().background(
+                                    androidx.compose.ui.graphics.Brush.linearGradient(
+                                        listOf(Color(0xFF14425C), Color(0xFF0E1A24), Color(0xFF123240))
+                                    )
+                                ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(Icons.Default.MusicNote, null, tint = ArtworkIce, modifier = Modifier.size(96.dp))
+                            }
+                        }
+                        Row(
+                            Modifier.align(Alignment.BottomStart).padding(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            IconButton(
+                                onClick = { if (activeIndex in tracks.indices) onFavorite(activeIndex) },
+                                modifier = Modifier.size(44.dp)
+                                    .background(Color.Black.copy(alpha = 0.45f), CircleShape)
+                            ) {
+                                Icon(
+                                    if (activeTrack?.isFavorite == true) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                                    contentDescription = if (activeTrack?.isFavorite == true) "Hapus dari favorit" else "Tambah ke favorit",
+                                    tint = if (activeTrack?.isFavorite == true) Ice else Color.White
                                 )
                             }
-                            Text(
-                                text = "NOW PLAYING",
-                                color = MutedText,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = 1.6.sp,
-                                maxLines = 1,
-                                softWrap = false
-                            )
+                            IconButton(
+                                onClick = { onShowLyricsControls(true) },
+                                modifier = Modifier.size(44.dp)
+                                    .background(Color.Black.copy(alpha = 0.45f), CircleShape)
+                            ) {
+                                Icon(Icons.Default.Lyrics, "Lirik", tint = Color.White)
+                            }
                         }
-                        VisualizerModeButton(
-                            displayMode = visualizerDisplayState.mode,
-                            onCycleMode = onCycleVisualizerDisplayMode,
-                            onOpenSettings = { onShowVisualizerSettings(true) }
-                        )
-                        IconButton(onClick = { dynamicBackground = !dynamicBackground }, modifier = Modifier.size(48.dp)) {
-                            Icon(if (dynamicBackground) Icons.Default.ColorLens else Icons.Default.DarkMode, "Ganti tampilan latar", tint = Ice)
-                        }
-                        Box {
+                        Box(Modifier.align(Alignment.BottomEnd).padding(10.dp)) {
                             var menuExpanded by remember { mutableStateOf(false) }
-                            IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(48.dp)) {
-                                Icon(Icons.Default.MoreVert, "Menu", tint = ShyntaxText)
+                            IconButton(
+                                onClick = { menuExpanded = true },
+                                modifier = Modifier.size(44.dp)
+                                    .background(Color.Black.copy(alpha = 0.45f), CircleShape)
+                            ) {
+                                Icon(Icons.Default.MoreVert, "Menu", tint = Color.White)
                             }
                             DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
                                 if (activeTrack != null) {
@@ -3342,108 +3358,170 @@ private fun AudioHome(
                                         onClick = { menuExpanded = false; onOpenTrackMetadata(activeTrack) }
                                     )
                                 }
-                                DropdownMenuItem(text = { Text("Pustaka Musik") }, onClick = { menuExpanded = false; showLibraryChoice = true })
+                                DropdownMenuItem(text = { Text("Lirik") }, onClick = { menuExpanded = false; onShowLyricsControls(true) })
                                 DropdownMenuItem(text = { Text("Mesin Suara") }, onClick = { menuExpanded = false; openSoundEngine(0) })
                                 DropdownMenuItem(text = { Text("Diagnostik Audio") }, onClick = { menuExpanded = false; openSoundEngine(1) })
                                 DropdownMenuItem(text = { Text("Equalizer & DSP") }, onClick = { menuExpanded = false; eqInitialTab = 0; onShowEqualizer(true) })
-                                DropdownMenuItem(text = { Text("Visualizer") }, onClick = { menuExpanded = false; onShowVisualizerSettings(true) })
+                                DropdownMenuItem(text = { Text("Pengaturan Visualizer & Preset") }, onClick = { menuExpanded = false; onShowVisualizerSettings(true) })
                                 DropdownMenuItem(text = { Text("Pengaturan Output Audio") }, onClick = { menuExpanded = false; onShowAudioOutputSettings(true) })
+                                DropdownMenuItem(
+                                    text = { Text(if (dynamicBackground) "Matikan Latar Dinamis" else "Nyalakan Latar Dinamis") },
+                                    onClick = { menuExpanded = false; dynamicBackground = !dynamicBackground }
+                                )
                                 DropdownMenuItem(text = { Text("Pengaturan") }, onClick = { menuExpanded = false; showSettings = true })
-                            }
-                        }
-                    }
-
-                    Spacer(Modifier.height(10.dp))
-
-                    // Artwork: primary hero, capped so short screens keep controls accessible
-                    Surface(
-                        // Fixed size, not fillMaxWidth+widthIn: fillMaxWidth wins
-                        // that fight, and the 360x640 preview showed the artwork
-                        // pushing the play button below the fold.
-                        modifier = Modifier.size(maxArtworkSize),
-                        shape = RoundedCornerShape(18.dp),
-                        color = PanelRaised,
-                        shadowElevation = 18.dp,
-                        border = BorderStroke(1.dp, ShyntaxText.copy(alpha = 0.14f))
-                    ) {
-                        if (artwork != null) {
-                            Image(artwork.asImageBitmap(), "Sampul album", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-                        } else {
-                            Box(
-                                Modifier.fillMaxSize().background(
-                                    androidx.compose.ui.graphics.Brush.linearGradient(listOf(Color(0xFF14425C), Color(0xFF0E1A24), Color(0xFF123240)))
-                                ),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(Icons.Default.MusicNote, null, tint = ArtworkIce, modifier = Modifier.size(72.dp))
                             }
                         }
                     }
 
                     Spacer(Modifier.height(12.dp))
 
-                    // Track metadata (2-line title, artist, album when available) + Favorite
-                    Surface(
-                        color = Panel.copy(alpha = 0.72f),
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, ShyntaxBorder),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .let { mod ->
-                                if (activeTrack != null) mod.clickable { onOpenTrackMetadata(activeTrack) } else mod
-                            }
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .padding(end = 4.dp),
-                                verticalArrangement = Arrangement.spacedBy(2.dp)
-                            ) {
-                                Text(
-                                    text = activeTrack?.title ?: "Belum ada lagu",
-                                    color = ShyntaxText,
-                                    fontSize = if (compactLayout) 17.sp else 19.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = activeTrack?.artist ?: "Pilih lagu dari pustaka",
-                                    color = MutedText,
-                                    fontSize = 13.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                if (activeTrack != null && activeTrack.album.isNotBlank() && !activeTrack.album.equals("Album tidak diketahui", ignoreCase = true)) {
-                                    Text(
-                                        text = activeTrack.album,
-                                        color = MutedText,
-                                        fontSize = 12.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                    // Judul + artis di bawah sampul, rata kiri seperti referensi.
+                    Column(Modifier.fillMaxWidth()) {
+                        Text(
+                            text = activeTrack?.title ?: "Belum ada lagu",
+                            color = ShyntaxText,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .background(Panel.copy(alpha = 0.72f), RoundedCornerShape(999.dp))
+                                .padding(horizontal = 14.dp, vertical = 5.dp)
+                                .let { mod ->
+                                    if (activeTrack != null) mod.clickable { onOpenTrackMetadata(activeTrack) } else mod
                                 }
-                            }
-                            IconButton(
-                                onClick = { if (activeIndex in tracks.indices) onFavorite(activeIndex) },
-                                modifier = Modifier.size(48.dp)
-                            ) {
-                                Icon(
-                                    imageVector = if (activeTrack?.isFavorite == true) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                                    contentDescription = if (activeTrack?.isFavorite == true) "Hapus dari favorit" else "Tambah ke favorit",
-                                    tint = if (activeTrack?.isFavorite == true) Ice else MutedText
-                                )
-                            }
-                        }
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = listOfNotNull(
+                                activeTrack?.artist?.takeIf { it.isNotBlank() },
+                                activeTrack?.album?.takeIf {
+                                    it.isNotBlank() && !it.equals("Album tidak diketahui", ignoreCase = true)
+                                }
+                            ).joinToString(" • ").ifBlank { "Pilih lagu dari pustaka" },
+                            color = MutedText,
+                            fontSize = 14.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .background(Panel.copy(alpha = 0.55f), RoundedCornerShape(999.dp))
+                                .padding(horizontal = 14.dp, vertical = 5.dp)
+                        )
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+
+                    // Baris ikon kecil: visualizer (1 tombol 3 mode),
+                    // timer tidur, repeat, shuffle.
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        VisualizerModeButton(
+                            displayMode = visualizerDisplayState.mode,
+                            onCycleMode = onCycleVisualizerDisplayMode,
+                            onOpenSettings = { onShowVisualizerSettings(true) }
+                        )
+                        TransportToggleIconButton(
+                            icon = Icons.Default.Timer,
+                            contentDescription = if (sleepTimerEndMs > 0L) "Timer tidur aktif" else "Timer tidur",
+                            active = sleepTimerEndMs > 0L,
+                            onClick = { showSleepTimer = true }
+                        )
+                        TransportToggleIconButton(
+                            icon = if (repeatMode == Player.REPEAT_MODE_ONE) Icons.Default.RepeatOne else Icons.Default.Repeat,
+                            contentDescription = when (repeatMode) {
+                                Player.REPEAT_MODE_ONE -> "Ulang satu lagu"
+                                Player.REPEAT_MODE_ALL -> "Ulang semua lagu"
+                                else -> "Ulang nonaktif"
+                            },
+                            active = repeatMode != Player.REPEAT_MODE_OFF,
+                            onClick = onCycleRepeat
+                        )
+                        TransportToggleIconButton(
+                            icon = Icons.Default.Shuffle,
+                            contentDescription = if (shuffleEnabled) "Acak aktif" else "Acak nonaktif",
+                            active = shuffleEnabled,
+                            onClick = onToggleShuffle
+                        )
                     }
 
                     Spacer(Modifier.height(8.dp))
 
-                    // Clean seek bar with local drag state (no fake decorative waveform)
+                    // Waveform besar di belakang transport bundar hitam.
+                    Box(
+                        Modifier.fillMaxWidth().height(150.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        val barHeights = waveformBarHeights(visualizerFft, 48)
+                        val progressFraction = if (duration > 0L) {
+                            (displayedPositionMs.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
+                        } else {
+                            0f
+                        }
+                        Canvas(Modifier.fillMaxSize()) {
+                            val count = barHeights.size
+                            if (count > 0) {
+                                val slot = size.width / count
+                                val barWidth = (slot * 0.55f).coerceAtLeast(2f)
+                                barHeights.forEachIndexed { index, heightFraction ->
+                                    val barHeight = (heightFraction * size.height).coerceAtLeast(4f)
+                                    val played = (index + 0.5f) / count <= progressFraction
+                                    drawRoundRect(
+                                        color = if (played) Ice else ShyntaxText.copy(alpha = 0.35f),
+                                        topLeft = androidx.compose.ui.geometry.Offset(
+                                            index * slot + (slot - barWidth) / 2f,
+                                            (size.height - barHeight) / 2f
+                                        ),
+                                        size = androidx.compose.ui.geometry.Size(barWidth, barHeight),
+                                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(barWidth / 2f, barWidth / 2f)
+                                    )
+                                }
+                            }
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(18.dp)
+                        ) {
+                            FilledIconButton(
+                                onClick = onPrevious,
+                                modifier = Modifier.size(62.dp),
+                                colors = IconButtonDefaults.filledIconButtonColors(
+                                    containerColor = Color.Black.copy(alpha = 0.88f),
+                                    contentColor = Color.White
+                                )
+                            ) {
+                                Icon(Icons.Default.SkipPrevious, "Sebelumnya", modifier = Modifier.size(34.dp))
+                            }
+                            FilledIconButton(
+                                onClick = onPlayPause,
+                                modifier = Modifier.size(84.dp),
+                                colors = IconButtonDefaults.filledIconButtonColors(
+                                    containerColor = Color.Black.copy(alpha = 0.92f),
+                                    contentColor = Color.White
+                                )
+                            ) {
+                                Icon(
+                                    if (playing) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                    "Putar/Jeda",
+                                    modifier = Modifier.size(46.dp)
+                                )
+                            }
+                            FilledIconButton(
+                                onClick = onNext,
+                                modifier = Modifier.size(62.dp),
+                                colors = IconButtonDefaults.filledIconButtonColors(
+                                    containerColor = Color.Black.copy(alpha = 0.88f),
+                                    contentColor = Color.White
+                                )
+                            ) {
+                                Icon(Icons.Default.SkipNext, "Berikutnya", modifier = Modifier.size(34.dp))
+                            }
+                        }
+                    }
+
+                    // Seek tetap berfungsi di bawah waveform, waktu kiri-kanan.
                     Slider(
                         value = sliderNow,
                         onValueChange = { isSeeking = true; seekPreview = it },
@@ -3469,186 +3547,79 @@ private fun AudioHome(
                             text = timeLabel(displayedPositionMs),
                             color = ShyntaxText,
                             fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(999.dp))
+                                .padding(horizontal = 8.dp, vertical = 2.dp)
                         )
+                        // A-B repeat ringkas di tengah, tetap terjangkau.
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            val aActive = abRepeatStart != null
+                            val bActive = abRepeatEnd != null
+                            val canSetB = abRepeatStart != null && position > (abRepeatStart ?: Long.MAX_VALUE)
+                            TextButton(onClick = onSetAbStart, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)) {
+                                Text(
+                                    if (abRepeatStart == null) "Set A" else "A ${timeLabel(abRepeatStart!!)}",
+                                    color = if (aActive) Ice else MutedText, fontSize = 11.sp, maxLines = 1
+                                )
+                            }
+                            TextButton(onClick = onSetAbEnd, enabled = canSetB, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)) {
+                                Text(
+                                    if (abRepeatEnd == null) "Set B" else "B ${timeLabel(abRepeatEnd!!)}",
+                                    color = if (bActive) Ice else MutedText, fontSize = 11.sp, maxLines = 1
+                                )
+                            }
+                            if (aActive || bActive) {
+                                TextButton(onClick = onClearAbRepeat, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)) {
+                                    Text("Reset A–B", color = ShyntaxDanger, fontSize = 11.sp, maxLines = 1)
+                                }
+                            }
+                        }
                         Text(
                             text = timeLabel(duration),
                             color = MutedText,
                             fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(999.dp))
+                                .padding(horizontal = 8.dp, vertical = 2.dp)
                         )
                     }
-
-                    // Labeled A-B repeat controls with clear active states
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        val aActive = abRepeatStart != null
-                        val bActive = abRepeatEnd != null
-                        val canSetB = abRepeatStart != null && position > (abRepeatStart ?: Long.MAX_VALUE)
-                        OutlinedButton(
-                            onClick = onSetAbStart,
-                            border = BorderStroke(1.dp, if (aActive) Ice else ShyntaxBorder),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = if (aActive) ShyntaxSelectedFill else Color.Transparent,
-                                contentColor = if (aActive) Ice else ShyntaxText
-                            ),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                            modifier = Modifier.heightIn(min = 40.dp)
-                        ) {
-                            Text(
-                                text = if (abRepeatStart == null) "Set A" else "A ${timeLabel(abRepeatStart!!)}",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-                        OutlinedButton(
-                            onClick = onSetAbEnd,
-                            enabled = canSetB,
-                            border = BorderStroke(1.dp, if (bActive) Ice else ShyntaxBorder),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = if (bActive) ShyntaxSelectedFill else Color.Transparent,
-                                contentColor = if (bActive) Ice else ShyntaxText,
-                                disabledContentColor = MutedText.copy(alpha = 0.6f)
-                            ),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                            modifier = Modifier.heightIn(min = 40.dp)
-                        ) {
-                            Text(
-                                text = if (abRepeatEnd == null) "Set B" else "B ${timeLabel(abRepeatEnd!!)}",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-                        if (aActive || bActive) {
-                            TextButton(
-                                onClick = onClearAbRepeat,
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                                modifier = Modifier.heightIn(min = 40.dp)
-                            ) {
-                                Text(
-                                    text = "Reset A–B",
-                                    color = ShyntaxDanger,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
-                            }
-                        }
-                    }
-
-                    Spacer(Modifier.height(8.dp))
-
-                    // Transport controls: prominent Play/Pause, clear Prev/Next, distinct active Shuffle & Repeat
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        TransportToggleIconButton(
-                            icon = Icons.Default.Shuffle,
-                            contentDescription = if (shuffleEnabled) "Acak aktif" else "Acak nonaktif",
-                            active = shuffleEnabled,
-                            onClick = onToggleShuffle
-                        )
-                        IconButton(onClick = onPrevious, modifier = Modifier.size(52.dp)) {
-                            Icon(Icons.Default.SkipPrevious, "Sebelumnya", tint = ShyntaxText, modifier = Modifier.size(34.dp))
-                        }
-                        FilledIconButton(
-                            onClick = onPlayPause,
-                            modifier = Modifier.size(70.dp),
-                            colors = IconButtonDefaults.filledIconButtonColors(
-                                containerColor = ShyntaxPlayButton,
-                                contentColor = ShyntaxOnPlayButton
-                            )
-                        ) {
-                            Icon(if (playing) Icons.Default.Pause else Icons.Default.PlayArrow, "Putar/Jeda", modifier = Modifier.size(40.dp))
-                        }
-                        IconButton(onClick = onNext, modifier = Modifier.size(52.dp)) {
-                            Icon(Icons.Default.SkipNext, "Berikutnya", tint = ShyntaxText, modifier = Modifier.size(34.dp))
-                        }
-                        TransportToggleIconButton(
-                            icon = if (repeatMode == Player.REPEAT_MODE_ONE) Icons.Default.RepeatOne else Icons.Default.Repeat,
-                            contentDescription = when (repeatMode) {
-                                Player.REPEAT_MODE_ONE -> "Ulang satu lagu"
-                                Player.REPEAT_MODE_ALL -> "Ulang semua lagu"
-                                else -> "Ulang nonaktif"
-                            },
-                            active = repeatMode != Player.REPEAT_MODE_OFF,
-                            onClick = onCycleRepeat
-                        )
-                    }
-
-                    Spacer(Modifier.height(12.dp))
-
-                    // Compact honest two-row status card (clickable -> Sound Engine Diagnostik tab)
-                    NowPlayingStatusCard(
-                        diagnostics = diagnostics,
-                        onClick = { openSoundEngine(1) }
-                    )
 
                     Spacer(Modifier.height(10.dp))
 
-                    // Labeled 5-action row: icon above, readable 1-line label below
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    // Label output audio kecil, jujur dari diagnostik,
+                    // ketuk membuka diagnostik.
+                    Surface(
+                        color = Color.Black.copy(alpha = 0.55f),
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier.clickable { openSoundEngine(1) }
                     ) {
-                        NowPlayingActionButton(
-                            label = "Suara",
-                            icon = Icons.Default.GraphicEq,
-                            active = false,
-                            onClick = { openSoundEngine(0) },
-                            modifier = Modifier.weight(1f)
-                        )
-                        NowPlayingActionButton(
-                            label = "EQ",
-                            icon = Icons.Default.Tune,
-                            active = eqEnabled,
-                            onClick = { eqInitialTab = 0; onShowEqualizer(true) },
-                            modifier = Modifier.weight(1f)
-                        )
-                        NowPlayingActionButton(
-                            label = "Lirik",
-                            icon = Icons.Default.Lyrics,
-                            active = false,
-                            onClick = { onShowLyricsControls(true) },
-                            modifier = Modifier.weight(1f)
-                        )
-                        NowPlayingActionButton(
-                            label = "Timer",
-                            icon = Icons.Default.Timer,
-                            active = sleepTimerEndMs > 0L,
-                            onClick = { showSleepTimer = true },
-                            modifier = Modifier.weight(1f)
-                        )
-                        NowPlayingActionButton(
-                            label = "Visual",
-                            icon = Icons.Default.Waves,
-                            active = false,
-                            onClick = { onShowVisualizerSettings(true) },
-                            modifier = Modifier.weight(1f)
-                        )
+                        Row(
+                            Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(Icons.Default.VolumeUp, null, tint = Ice, modifier = Modifier.size(16.dp))
+                            Text(
+                                text = "${diagnostics.output.route.playerBarLabel} • ${compactSourceSummary(diagnostics.source)}",
+                                color = ShyntaxText,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.6.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                     Spacer(Modifier.height(8.dp))
-                }
-
-                // Bottom bar pinned below scrollable area so controls never clip
-                ShyntaxBottomBar(
-                    selected = "Pemutar",
-                    onPlayer = {},
+                // Bilah bawah 4 ikon referensi King: daftar pustaka,
+                // equalizer, cari lagu, pengaturan lainnya.
+                PlayerBottomBar(
                     onLibrary = { showLibraryChoice = true },
-                    onLyrics = { onShowLyricsControls(true) },
-                    onAudio = { openSoundEngine(0) }
+                    onEqualizer = { eqInitialTab = 0; onShowEqualizer(true) },
+                    onSearch = { tab = "Lagu"; showLibraryChoice = true },
+                    onMoreSettings = { showSettings = true }
                 )
             }
         }
@@ -4124,6 +4095,73 @@ private fun TrackArtwork(uri: Uri, modifier: Modifier = Modifier, releaseMbid: S
                 Icon(Icons.Default.MusicNote, null, tint = ArtworkIce, modifier = Modifier.size(25.dp))
             }
         }
+    }
+}
+
+/** Tinggi bar waveform 0..1 dari FFT; kosong/rata bila belum ada data. */
+internal fun waveformBarHeights(fft: FloatArray, count: Int): List<Float> {
+    if (count <= 0) return emptyList()
+    if (fft.isEmpty()) return List(count) { 0.12f }
+    return List(count) { index ->
+        val start = index * fft.size / count
+        val end = ((index + 1) * fft.size / count).coerceAtLeast(start + 1)
+        var peak = 0f
+        for (i in start until end.coerceAtMost(fft.size)) {
+            peak = maxOf(peak, fft[i])
+        }
+        (0.10f + peak.coerceIn(0f, 1f) * 0.90f).coerceIn(0.10f, 1f)
+    }
+}
+
+/** Kecocokan cari lagu: judul/artis/album, tidak peka huruf besar. */
+internal fun trackMatchesQuery(title: String, artist: String, album: String, query: String): Boolean {
+    val q = query.trim().lowercase()
+    return q.isBlank() ||
+        title.lowercase().contains(q) ||
+        artist.lowercase().contains(q) ||
+        album.lowercase().contains(q)
+}
+
+@Composable
+private fun PlayerBottomBar(
+    onLibrary: () -> Unit,
+    onEqualizer: () -> Unit,
+    onSearch: () -> Unit,
+    onMoreSettings: () -> Unit
+) {
+    NavigationBar(
+        containerColor = ShyntaxBottomBar,
+        contentColor = Ice,
+        tonalElevation = 8.dp,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        val colors = NavigationBarItemDefaults.colors(
+            selectedIconColor = ShyntaxOnIce,
+            selectedTextColor = Ice,
+            indicatorColor = Ice,
+            unselectedIconColor = MutedText,
+            unselectedTextColor = MutedText
+        )
+        NavigationBarItem(
+            selected = false, onClick = onLibrary,
+            icon = { Icon(Icons.Default.LibraryMusic, contentDescription = "Daftar pustaka") },
+            label = { Text("Pustaka") }, colors = colors
+        )
+        NavigationBarItem(
+            selected = false, onClick = onEqualizer,
+            icon = { Icon(Icons.Default.GraphicEq, contentDescription = "Equalizer") },
+            label = { Text("Equalizer") }, colors = colors
+        )
+        NavigationBarItem(
+            selected = false, onClick = onSearch,
+            icon = { Icon(Icons.Default.Search, contentDescription = "Cari lagu") },
+            label = { Text("Cari") }, colors = colors
+        )
+        NavigationBarItem(
+            selected = false, onClick = onMoreSettings,
+            icon = { Icon(Icons.Default.Menu, contentDescription = "Pengaturan lainnya") },
+            label = { Text("Lainnya") }, colors = colors
+        )
     }
 }
 
