@@ -366,6 +366,32 @@ object FrameDiagnostics {
  */
 object PendingFrame {
 
+    /**
+     * waitUntil pengganti saat jam tes dijeda: majukan frame + kuras looper
+     * tiap putaran supaya restore async (IO) benar-benar terkomposisi, tanpa
+     * sinkronisasi idle Espresso yang berputar 60 detik (run 52020562857)
+     * dan tanpa jam beku yang membuat kondisi tak pernah terpenuhi
+     * (run 52022834956). Timeout sama 10 detik, asersi tidak diubah.
+     */
+    fun await(
+        rule: androidx.compose.ui.test.junit4.ComposeTestRule,
+        activity: Activity,
+        timeoutMillis: Long = 10_000,
+        condition: () -> Boolean
+    ) {
+        val deadline = System.currentTimeMillis() + timeoutMillis
+        while (true) {
+            runCatching { rule.mainClock.advanceTimeByFrame() }
+            runCatching { org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle() }
+            runCatching { drawDecor(activity) }
+            if (runCatching { condition() }.getOrDefault(false)) return
+            check(System.currentTimeMillis() < deadline) {
+                "Condition still not satisfied after $timeoutMillis ms"
+            }
+            Thread.sleep(50)
+        }
+    }
+
     fun settle(rule: androidx.compose.ui.test.junit4.ComposeTestRule, activity: Activity) {
         repeat(10) {
             // Majukan jam tes dulu supaya rekomposisi dan layout hasil klik

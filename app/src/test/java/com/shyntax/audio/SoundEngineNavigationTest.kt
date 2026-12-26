@@ -72,7 +72,7 @@ class SoundEngineNavigationTest {
         composeRule.mainClock.autoAdvance = false
         scenario = LibraryTestSeed.launch(listOf(LibraryTestSeed.SEEDED_TRACK_URI))
         scenario!!.onActivity { launched = it }
-        composeRule.waitUntil(timeoutMillis = 10_000) {
+        PendingFrame.await(composeRule, launched!!) {
             composeRule.onAllNodesWithTag(ShyntaxTestTags.NOW_PLAYING_SCREEN)
                 .fetchSemanticsNodes().isNotEmpty()
         }
@@ -83,7 +83,7 @@ class SoundEngineNavigationTest {
         // while UiPreviewScreenshotTest, whose helper already waits for
         // the seeded track, drove the identical navigation and passed.
         // Same proven wait here, so every test starts from a settled app.
-        composeRule.waitUntil(timeoutMillis = 10_000) {
+        PendingFrame.await(composeRule, launched!!) {
             composeRule.onAllNodesWithText("Belum ada lagu").fetchSemanticsNodes().isEmpty()
         }
         PendingFrame.settle(composeRule, launched!!)
@@ -187,7 +187,7 @@ class SoundEngineNavigationTest {
 
         composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_LIBRARY).performClick()
         PendingFrame.settle(composeRule, activity)
-        composeRule.waitUntil(timeoutMillis = 10_000) {
+        PendingFrame.await(composeRule, launched!!) {
             composeRule.onAllNodesWithText("Semua Lagu")
                 .fetchSemanticsNodes().isNotEmpty()
         }

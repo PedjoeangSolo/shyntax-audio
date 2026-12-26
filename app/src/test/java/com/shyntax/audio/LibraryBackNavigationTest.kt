@@ -57,7 +57,7 @@ class LibraryBackNavigationTest {
         // D2 v2: a filled cold start opens on Now Playing, so go to the
         // library first. restoreLibrary() is async (Dispatchers.IO), so the
         // category list can still appear after the tap.
-        composeRule.waitUntil(timeoutMillis = 10_000) {
+        PendingFrame.await(composeRule, launched!!) {
             composeRule.onAllNodesWithText("Pustaka").fetchSemanticsNodes().isNotEmpty() ||
                 composeRule.onAllNodesWithText("Semua Lagu").fetchSemanticsNodes().isNotEmpty()
         }
@@ -66,7 +66,7 @@ class LibraryBackNavigationTest {
         ) {
             composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_LIBRARY).performClick()
         }
-        composeRule.waitUntil(timeoutMillis = 10_000) {
+        PendingFrame.await(composeRule, launched!!) {
             composeRule.onAllNodesWithText("Semua Lagu").fetchSemanticsNodes().isNotEmpty()
         }
         return launched!!

@@ -310,11 +310,11 @@ class ShyntaxThemeTest {
         composeRule.mainClock.autoAdvance = false
         scenario = ActivityScenario.launch(MainActivity::class.java)
         scenario!!.onActivity { launched = it }
-        composeRule.waitUntil(timeoutMillis = 10_000) {
+        PendingFrame.await(composeRule, launched!!) {
             composeRule.onAllNodesWithTag(ShyntaxTestTags.NOW_PLAYING_SCREEN)
                 .fetchSemanticsNodes().isNotEmpty()
         }
-        composeRule.waitUntil(timeoutMillis = 10_000) {
+        PendingFrame.await(composeRule, launched!!) {
             composeRule.onAllNodesWithText("Belum ada lagu").fetchSemanticsNodes().isEmpty()
         }
         PendingFrame.settle(composeRule, launched!!)

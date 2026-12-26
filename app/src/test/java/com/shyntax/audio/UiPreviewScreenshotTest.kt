@@ -76,13 +76,13 @@ class UiPreviewScreenshotTest {
         composeRule.mainClock.autoAdvance = false
         scenario = LibraryTestSeed.launch(listOf(LibraryTestSeed.SEEDED_TRACK_URI))
         scenario!!.onActivity { launched = it }
-        composeRule.waitUntil(timeoutMillis = 10_000) {
+        PendingFrame.await(composeRule, launched!!) {
             composeRule.onAllNodesWithTag(ShyntaxTestTags.NOW_PLAYING_SCREEN)
                 .fetchSemanticsNodes().isNotEmpty()
         }
         // Restore is async: wait for the seeded track so previews do not
         // capture the transient "Belum ada lagu" state.
-        composeRule.waitUntil(timeoutMillis = 10_000) {
+        PendingFrame.await(composeRule, launched!!) {
             composeRule.onAllNodesWithText("Belum ada lagu").fetchSemanticsNodes().isEmpty()
         }
         PendingFrame.settle(composeRule, launched!!)
@@ -156,7 +156,7 @@ class UiPreviewScreenshotTest {
         // 5. Library (seeded)
         composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_LIBRARY).performClick()
         PendingFrame.settle(composeRule, activity)
-        composeRule.waitUntil(timeoutMillis = 10_000) {
+        PendingFrame.await(composeRule, launched!!) {
             composeRule.onAllNodesWithText("Semua Lagu").fetchSemanticsNodes().isNotEmpty()
         }
         composeRule.onNodeWithTag(ShyntaxTestTags.LIBRARY_SCREEN).assertIsDisplayed()
@@ -183,7 +183,7 @@ class UiPreviewScreenshotTest {
         // 3. Library on compact 360x640dp screen
         composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_LIBRARY).performClick()
         PendingFrame.settle(composeRule, activity)
-        composeRule.waitUntil(timeoutMillis = 10_000) {
+        PendingFrame.await(composeRule, launched!!) {
             composeRule.onAllNodesWithText("Semua Lagu").fetchSemanticsNodes().isNotEmpty()
         }
         composeRule.onNodeWithTag(ShyntaxTestTags.LIBRARY_SCREEN).assertIsDisplayed()
