@@ -13,6 +13,8 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeUp
 import androidx.test.core.app.ActivityScenario
 import org.junit.After
 import org.junit.Before
@@ -124,9 +126,17 @@ class UiPreviewScreenshotTest {
             composeRule.onAllNodesWithText("Kontrol nada, tempo & efek DSP")
                 .fetchSemanticsNodes().isNotEmpty()
         }
+        runCatching { composeRule.mainClock.advanceTimeBy(1_000) }
+        PendingFrame.settle(composeRule, activity)
+        composeRule.onNodeWithText("Kontrol nada, tempo & efek DSP").performTouchInput {
+            swipeUp(endY = -600f)
+        }
+        runCatching { composeRule.mainClock.advanceTimeBy(1_000) }
+        PendingFrame.settle(composeRule, activity)
         composeRule.onNodeWithText("Kontrol nada, tempo & efek DSP").assertIsDisplayed()
         captureTopDialogWindowOrLog("phone_411dp_equalizer.png")
         composeRule.onNodeWithText("SELESAI").performClick()
+        runCatching { composeRule.mainClock.advanceTimeBy(1_000) }
         PendingFrame.settle(composeRule, activity)
         composeRule.onNodeWithTag(ShyntaxTestTags.NOW_PLAYING_SCREEN).assertIsDisplayed()
     }

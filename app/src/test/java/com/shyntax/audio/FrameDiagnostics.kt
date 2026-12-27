@@ -418,11 +418,17 @@ object PendingFrame {
         activity: Activity,
         node: SemanticsNodeInteraction
     ): SemanticsNodeInteraction {
-        node.performScrollTo()
-        // BringIntoView launches a scroll coroutine awaiting Compose clock frames;
-        // advance clock time + drain/draw so waitForIdle cannot spin to OOM on a
-        // paused clock (run 52024007122).
-        runCatching { rule.mainClock.advanceTimeBy(1_000) }
+        // Settle pending frames while paused, then let performScrollTo's
+        // BringIntoView coroutine advance the Compose clock so its internal
+        // waitForIdle cannot spin to OOM (runs 52024007122, 52030392604).
+        settle(rule, activity)
+        val previous = rule.mainClock.autoAdvance
+        rule.mainClock.autoAdvance = true
+        try {
+            node.performScrollTo()
+        } finally {
+            rule.mainClock.autoAdvance = previous
+        }
         settle(rule, activity)
         return node
     }

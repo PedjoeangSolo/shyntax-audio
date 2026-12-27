@@ -282,10 +282,16 @@ class ShyntaxThemeTest {
         PendingFrame.await(composeRule, activity) {
             composeRule.onAllNodesWithText("Tampilan dan Nuansa").fetchSemanticsNodes().isNotEmpty()
         }
+        // ModalBottomSheet animates its slide-up offset on the Compose clock.
+        runCatching { composeRule.mainClock.advanceTimeBy(1_000) }
+        PendingFrame.settle(composeRule, activity)
         // Beta.5 Settings sheet nests theme chips under "Tampilan dan Nuansa".
         composeRule.onNodeWithText("Tampilan dan Nuansa").performClick()
         PendingFrame.settle(composeRule, activity)
-        composeRule.onNodeWithTag(ShyntaxTestTags.THEME_OPTION_LIGHT).assertIsDisplayed()
+        PendingFrame.scrollTo(
+            composeRule, activity,
+            composeRule.onNodeWithTag(ShyntaxTestTags.THEME_OPTION_LIGHT)
+        ).assertIsDisplayed()
 
         composeRule.onNodeWithTag(ShyntaxTestTags.THEME_OPTION_LIGHT).performClick()
         PendingFrame.settle(composeRule, activity)
@@ -296,6 +302,7 @@ class ShyntaxThemeTest {
         assertEquals("light", stored)
 
         composeRule.onNodeWithContentDescription("Tutup pengaturan").performClick()
+        runCatching { composeRule.mainClock.advanceTimeBy(1_000) }
         PendingFrame.settle(composeRule, activity)
         composeRule.onNodeWithTag(ShyntaxTestTags.LIBRARY_SCREEN).assertIsDisplayed()
         val luminance = drawnMeanLuminance(activity)
