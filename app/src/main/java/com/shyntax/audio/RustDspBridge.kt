@@ -94,7 +94,10 @@ data class RustDspParams(
     val bassBoost: Float = 0f,
     val trebleDb: Float = 0f,
     val loudnessMb: Float = 0f,
-    val reverb: ReverbSettings = ReverbSettings()
+    val reverb: ReverbSettings = ReverbSettings(),
+    val crossfeedPct: Float = 0f,
+    val mono: Boolean = false,
+    val ditherBits: Int = 0
 ) {
     companion object {
         val GRAPHIC_31_FREQUENCIES_HZ: FloatArray = floatArrayOf(
@@ -131,7 +134,7 @@ data class RustDspParams(
             settings: AudioEffectSettings,
             limiterEnabled: Boolean = false,
             enabled: Boolean = true,
-            balance: Float = 0f
+            balance: Float = settings.balance
         ): RustDspParams {
             val safe = settings.normalized()
             val eqMode = when {
@@ -181,7 +184,10 @@ data class RustDspParams(
                 bassBoost = safe.bass.coerceIn(0, 100) / 100f,
                 trebleDb = safe.treble.coerceIn(-12, 12).toFloat(),
                 loudnessMb = safe.loudness.coerceIn(0, 1000).toFloat(),
-                reverb = safe.reverb
+                reverb = safe.reverb,
+                crossfeedPct = safe.crossfeed.toFloat(),
+                mono = safe.mono,
+                ditherBits = safe.ditherBits
             )
         }
     }
@@ -356,6 +362,8 @@ internal interface RustDspBackend {
     fun create(sampleRate: Int, channels: Int): Long
     fun setEnabled(handle: Long, enabled: Boolean): Int
     fun setGain(handle: Long, gain: Float): Int
+    fun setAudiophileOptions(handle: Long, crossfeedPct: Float, mono: Boolean, ditherBits: Int): Int =
+        RustDspBridge.STATUS_OK
     fun applySnapshot(handle: Long, snapshot: ByteBuffer, byteLength: Int): Int
     fun readMeter(handle: Long, outBuffer: ByteBuffer, byteLength: Int): Int
     fun resetMeter(handle: Long): Int
@@ -495,7 +503,12 @@ class RustDspEngine internal constructor(
                 RustDspBridge.STATUS_INVALID_SNAPSHOT
             } else {
                 try {
-                    backend.applySnapshot(handle, snapshotBuffer, RustDspBridge.SNAPSHOT_V2_BYTE_SIZE)
+                    val snapStatus = backend.applySnapshot(handle, snapshotBuffer, RustDspBridge.SNAPSHOT_V2_BYTE_SIZE)
+                    if (snapStatus == RustDspBridge.STATUS_OK) {
+                        backend.setAudiophileOptions(handle, params.crossfeedPct, params.mono, params.ditherBits)
+                    } else {
+                        snapStatus
+                    }
                 } catch (_: LinkageError) {
                     RustDspBridge.STATUS_NATIVE_UNAVAILABLE
                 }
@@ -956,6 +969,13 @@ object RustDspBridge {
         override fun setGain(handle: Long, gain: Float): Int =
             nativeSetGain(handle, gain)
 
+        override fun setAudiophileOptions(
+            handle: Long,
+            crossfeedPct: Float,
+            mono: Boolean,
+            ditherBits: Int
+        ): Int = nativeSetAudiophileOptions(handle, crossfeedPct, mono, ditherBits)
+
         override fun applySnapshot(handle: Long, snapshot: ByteBuffer, byteLength: Int): Int =
             nativeApplySnapshot(handle, snapshot, byteLength)
 
@@ -1115,6 +1135,12 @@ object RustDspBridge {
     private external fun nativeCreate(sampleRate: Int, channels: Int): Long
     private external fun nativeSetEnabled(handle: Long, enabled: Boolean): Int
     private external fun nativeSetGain(handle: Long, gain: Float): Int
+    private external fun nativeSetAudiophileOptions(
+        handle: Long,
+        crossfeedPct: Float,
+        mono: Boolean,
+        ditherBits: Int
+    ): Int
     private external fun nativeApplySnapshot(handle: Long, snapshot: ByteBuffer, byteLength: Int): Int
     private external fun nativeReadMeter(handle: Long, outBuffer: ByteBuffer, byteLength: Int): Int
     private external fun nativeResetMeter(handle: Long): Int

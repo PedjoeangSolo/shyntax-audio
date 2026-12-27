@@ -263,6 +263,43 @@ pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeSetGain<'local
         .unwrap_or(STATUS_INTERNAL_PANIC)
 }
 
+/// Pure-Rust handle `set_audiophile_options` helper (BS2B crossfeed, mono downmix, TPDF dither).
+///
+/// # Safety
+/// Same requirements as [`set_enabled_handle`].
+pub(crate) unsafe fn set_audiophile_options_handle(
+    handle: i64,
+    crossfeed_pct: f32,
+    mono: bool,
+    dither_bits: i32,
+) -> i32 {
+    let Some(ptr) = handle_to_ptr(handle) else {
+        return STATUS_INVALID_HANDLE;
+    };
+    let engine = &mut *ptr;
+    let bits = if dither_bits == 16 || dither_bits == 24 {
+        dither_bits as u8
+    } else {
+        0
+    };
+    engine.set_audiophile_options(crossfeed_pct, mono, bits)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeSetAudiophileOptions<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    crossfeed_pct: jfloat,
+    mono: jboolean,
+    dither_bits: jint,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        set_audiophile_options_handle(handle, crossfeed_pct, mono != JNI_FALSE, dither_bits)
+    }))
+    .unwrap_or(STATUS_INTERNAL_PANIC)
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeApplySnapshot<'local>(
     env: JNIEnv<'local>,
@@ -1261,5 +1298,42 @@ mod bench_dsp {
             realtime_x >= min_realtime_x,
             "Resampler High regression ({profile}): {realtime_x:.2}x realtime ({ns_per_out_frame:.1} ns/out-frame), expected >= {min_realtime_x:.1}x"
         );
+    }
+
+    #[test]
+    fn audiophile_options_handle_applies_dither_mono_and_crossfeed() {
+        use crate::{
+            create_handle, destroy_handle, process_handle_raw_bytes, set_audiophile_options_handle,
+            STATUS_INVALID_HANDLE, STATUS_INVALID_SNAPSHOT, STATUS_OK,
+        };
+        let handle = create_handle(48_000, 2);
+        assert_ne!(handle, 0);
+        unsafe {
+            assert_eq!(set_audiophile_options_handle(0, 50.0, false, 16), STATUS_INVALID_HANDLE);
+            assert_eq!(set_audiophile_options_handle(handle, f32::NAN, false, 16), STATUS_INVALID_SNAPSHOT);
+
+            // 16-bit TPDF dither adds bounded sub-LSB noise to silence
+            assert_eq!(set_audiophile_options_handle(handle, 0.0, false, 16), STATUS_OK);
+            let mut buf = [0.0_f32; 64];
+            let byte_len = buf.len() * 4;
+            assert_eq!(
+                process_handle_raw_bytes(handle, buf.as_mut_ptr() as *mut u8, byte_len, buf.len() as i32),
+                STATUS_OK
+            );
+            let max_abs = buf.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+            assert!(max_abs > 1e-6 && max_abs <= 1.0 / 32_768.0 + 1e-7, "unexpected dither peak {max_abs}");
+
+            // Mono downmix + zero dither sums L/R cleanly
+            assert_eq!(set_audiophile_options_handle(handle, 0.0, true, 0), STATUS_OK);
+            let mut stereo = [0.8_f32, 0.2_f32];
+            assert_eq!(
+                process_handle_raw_bytes(handle, stereo.as_mut_ptr() as *mut u8, 8, 2),
+                STATUS_OK
+            );
+            assert!((stereo[0] - 0.5).abs() < 1e-5);
+            assert!((stereo[1] - 0.5).abs() < 1e-5);
+
+            destroy_handle(handle);
+        }
     }
 }

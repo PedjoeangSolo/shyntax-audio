@@ -24,10 +24,21 @@ import androidx.compose.ui.window.DialogProperties
 
 data class LyricLine(val timeMs: Long?, val text: String)
 
+fun parseLrcOffsetMs(raw: String): Long {
+    val match = Regex("""\[offset:\s*([+-]?\d+)\s*]""", RegexOption.IGNORE_CASE).find(raw)
+        ?: return 0L
+    return (match.groupValues[1].toLongOrNull() ?: 0L).coerceIn(-60_000L, 60_000L)
+}
+
 fun parseLyrics(raw: String): List<LyricLine> {
     val timestamp = Regex("""\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?]""")
+    val metadataTag = Regex("""^\[[a-zA-Z]+:.*]$""")
     val result = mutableListOf<LyricLine>()
     raw.lineSequence().forEach { line ->
+        val trimmed = line.trim()
+        if (metadataTag.matches(trimmed) && !timestamp.containsMatchIn(trimmed)) {
+            return@forEach
+        }
         val matches = timestamp.findAll(line).toList()
         val text = timestamp.replace(line, "").trim()
         if (matches.isEmpty()) {
@@ -96,8 +107,8 @@ private fun artworkTint(bitmap: Bitmap?, isDark: Boolean): Color {
 /**
  * Full-screen Spotify-style lyrics: large bold lines over an artwork-tinted
  * backdrop, the line being sung at full strength, the rest dimmed, auto-scrolling
- * with playback. Tapping a timestamped line seeks to it. Tempo & pitch controls
- * live in the Equalizer dialog now, not here.
+ * with playback. Tapping a timestamped line seeks to it. Includes live sync
+ * offset controls (-0.5s / +0.5s / Reset) and automatic [offset:ms] LRC support.
  */
 @Composable
 fun LyricsDialog(
@@ -112,7 +123,9 @@ fun LyricsDialog(
 ) {
     val lines = remember(lyrics) { parseLyrics(lyrics) }
     val synced = lines.any { it.timeMs != null }
-    val activeIndex = if (synced) lines.indexOfLast { it.timeMs != null && it.timeMs <= positionMs } else -1
+    var offsetMs by remember(lyrics) { mutableLongStateOf(parseLrcOffsetMs(lyrics)) }
+    val effectivePosMs = (positionMs + offsetMs).coerceAtLeast(0L)
+    val activeIndex = if (synced) lines.indexOfLast { it.timeMs != null && it.timeMs <= effectivePosMs } else -1
     val isDark = ShyntaxThemeState.palette.isDark
     val tint = remember(artwork, isDark) { artworkTint(artwork, isDark) }
     // Dimmed lines need more opacity in Terang: dark text at 42% over a pale
@@ -144,6 +157,35 @@ fun LyricsDialog(
             ) {
                 Button(onClick = onFetchOnline, modifier = Modifier.weight(1f)) { Text("Cari Lirik Online") }
                 OutlinedButton(onClick = onImportLyrics, modifier = Modifier.weight(1f)) { Text("Impor dari File") }
+            }
+            if (synced) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Sinkron:", color = ShyntaxMuted, fontSize = 12.sp)
+                    OutlinedButton(
+                        onClick = { offsetMs = (offsetMs - 500L).coerceAtLeast(-30_000L) },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                    ) { Text("-0.5s", fontSize = 12.sp) }
+                    Text(
+                        String.format(java.util.Locale.US, "%+.1fs", offsetMs / 1000.0),
+                        color = if (offsetMs != 0L) ShyntaxIce else ShyntaxText,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    OutlinedButton(
+                        onClick = { offsetMs = (offsetMs + 500L).coerceAtMost(30_000L) },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                    ) { Text("+0.5s", fontSize = 12.sp) }
+                    if (offsetMs != 0L) {
+                        TextButton(
+                            onClick = { offsetMs = 0L },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) { Text("Reset", color = ShyntaxIce, fontSize = 12.sp) }
+                    }
+                }
             }
             if (onlineStatus.isNotBlank()) {
                 Text(
@@ -177,7 +219,7 @@ fun LyricsDialog(
                             },
                             fontSize = 24.sp, lineHeight = 33.sp, fontWeight = FontWeight.Bold,
                             modifier = Modifier.fillMaxWidth()
-                                .then(if (timeMs != null) Modifier.clickable { onSeek(timeMs) } else Modifier)
+                                .then(if (timeMs != null) Modifier.clickable { onSeek((timeMs - offsetMs).coerceAtLeast(0L)) } else Modifier)
                                 .padding(vertical = 9.dp)
                         )
                     }

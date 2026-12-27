@@ -526,6 +526,8 @@ pub struct DspEngine {
     reverb: StereoReverb,
     stereo: StereoProcessor,
     limiter: PeakLimiter,
+    dither_bits: u8,
+    dither_rng: u32,
     meter: PostDspMeter,
 }
 
@@ -573,6 +575,8 @@ impl DspEngine {
             reverb: StereoReverb::new(fs),
             stereo: StereoProcessor::new(fs),
             limiter: PeakLimiter::new(fs),
+            dither_bits: 0,
+            dither_rng: 0x6D2B_79F5,
             meter: PostDspMeter::new(),
         })
     }
@@ -629,6 +633,28 @@ impl DspEngine {
             return STATUS_INVALID_GAIN;
         }
         self.legacy_gain = if gain == 0.0 { 0.0 } else { gain };
+        STATUS_OK
+    }
+
+    /// Sets audiophile stereo/dither options (BS2B crossfeed `0..=100%`, mono downmix,
+    /// and TPDF dither `0=Off | 16 | 24` bits) independently of Snapshot V2 binary layout.
+    #[inline]
+    pub fn set_audiophile_options(
+        &mut self,
+        crossfeed_pct: f32,
+        mono: bool,
+        dither_bits: u8,
+    ) -> i32 {
+        if !crossfeed_pct.is_finite() {
+            return STATUS_INVALID_SNAPSHOT;
+        }
+        let cf = (crossfeed_pct.clamp(0.0, 100.0)) / 100.0;
+        self.stereo.set_crossfeed_and_mono(cf, mono);
+        self.dither_bits = if matches!(dither_bits, 16 | 24) {
+            dither_bits
+        } else {
+            0
+        };
         STATUS_OK
     }
 
@@ -751,6 +777,16 @@ impl DspEngine {
         STATUS_OK
     }
 
+    #[inline]
+    fn next_uniform_f32(&mut self) -> f32 {
+        let mut x = self.dither_rng;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.dither_rng = x;
+        (x as f32) / (u32::MAX as f32)
+    }
+
     /// Returns `true` when every DSP stage is completely settled at unity/flat
     /// (allowing bit-exact pass-through without writing to the buffer).
     #[inline]
@@ -762,6 +798,7 @@ impl DspEngine {
             || !self.loudness.is_settled_neutral()
             || !self.reverb.is_settled_neutral()
             || self.limiter.is_enabled()
+            || self.dither_bits != 0
         {
             return false;
         }
@@ -845,7 +882,7 @@ impl DspEngine {
             self.reverb.process_frame(frame);
         }
 
-        // 7. Stereo width -> balance (2-channel only).
+        // 7. Stereo width -> BS2B crossfeed -> balance (2-channel only).
         if self.channels == 2 && !self.stereo.is_settled_neutral() {
             self.stereo.process_frame(frame);
         }
@@ -853,7 +890,21 @@ impl DspEngine {
         // 8. Linked-channel peak limiter.
         let limiter_gain = self.limiter.process_frame(frame);
 
-        // 9. Post-DSP meter.
+        // 9. TPDF Dither (sub-LSB triangular noise for 16-bit / 24-bit DAC output).
+        if self.dither_bits != 0 {
+            let lsb = if self.dither_bits == 16 {
+                1.0_f32 / 32_768.0
+            } else {
+                1.0_f32 / 8_388_608.0
+            };
+            for sample in frame.iter_mut() {
+                let r1 = self.next_uniform_f32();
+                let r2 = self.next_uniform_f32();
+                *sample = (*sample + (r1 - r2) * lsb).clamp(-1.0, 1.0);
+            }
+        }
+
+        // 10. Post-DSP meter.
         self.meter.observe_frame(frame, limiter_gain);
     }
 

@@ -166,6 +166,7 @@ class MainActivity : ComponentActivity() {
     private var libraryRestoreGeneration = 0L
     private val playbackQueue = mutableStateListOf<Track>()
     private val recentTrackUris = mutableStateListOf<String>()
+    private val trackPlayCounts = mutableStateMapOf<String, Int>()
     private var abRepeatStart by mutableStateOf<Long?>(null)
     private var abRepeatEnd by mutableStateOf<Long?>(null)
     private var currentTitle by mutableStateOf("Belum ada lagu")
@@ -214,6 +215,10 @@ class MainActivity : ComponentActivity() {
     private var dspTreble by mutableIntStateOf(0)
     private var dspWidth by mutableIntStateOf(0)
     private var dspLoudness by mutableIntStateOf(0)
+    private var dspCrossfeed by mutableIntStateOf(0)
+    private var dspBalance by mutableFloatStateOf(0f)
+    private var dspMono by mutableStateOf(false)
+    private var dspDitherBits by mutableIntStateOf(0)
     private var reverbSettings by mutableStateOf(ReverbSettings())
     private var limiterEnabled by mutableStateOf(false)
     private val eqLevels = mutableStateListOf<Float>().apply { repeat(31) { add(0f) } }
@@ -475,7 +480,7 @@ class MainActivity : ComponentActivity() {
                 )
                 AudioHome(
                     tracks = tracks, libraryRestoreFinished = libraryRestoreFinished,
-                    recentTrackUris = recentTrackUris.toList(), title = currentTitle, playing = playing,
+                    recentTrackUris = recentTrackUris.toList(), trackPlayCounts = trackPlayCounts.toMap(), title = currentTitle, playing = playing,
                     position = position, duration = duration,
                     playingTrackIndex = currentTrackIndex, shuffleEnabled = shuffleEnabled, repeatMode = repeatMode,
                     onToggleShuffle = { controller?.let { it.shuffleModeEnabled = !it.shuffleModeEnabled } },
@@ -596,6 +601,7 @@ class MainActivity : ComponentActivity() {
                     onVisualizerFps = { visualizerFps = it; getSharedPreferences("shyntax_visualizer", MODE_PRIVATE).edit().putInt("fps", it).apply(); visualizerController?.setFrameRate(it) },
                     onVisualizerQuality = { visualizerQuality = it; getSharedPreferences("shyntax_visualizer", MODE_PRIVATE).edit().putInt("quality", it).apply(); visualizerController?.setQuality(it) },
                     dspBass = dspBass, dspTreble = dspTreble, dspWidth = dspWidth, dspLoudness = dspLoudness, reverb = reverbSettings,
+                    dspCrossfeed = dspCrossfeed, dspBalance = dspBalance, dspMono = dspMono, dspDitherBits = dspDitherBits,
                     limiterEnabled = limiterEnabled,
                     onLimiterChange = { enabled ->
                         limiterEnabled = enabled
@@ -606,6 +612,38 @@ class MainActivity : ComponentActivity() {
                         dspBass = bass; dspTreble = treble; dspWidth = width; dspLoudness = loudness
                         if (treble != 0) eqEnabled = true
                         persistAndDispatchAudioEffects(saveDsp = true, saveEq = treble != 0)
+                    },
+                    onAudiophileDspChange = { crossfeed, balance, mono, ditherBits ->
+                        dspCrossfeed = crossfeed.coerceIn(0, 100)
+                        dspBalance = balance.coerceIn(-1f, 1f)
+                        dspMono = mono
+                        dspDitherBits = if (ditherBits == 16 || ditherBits == 24) ditherBits else 0
+                        persistAndDispatchAudioEffects(saveDsp = true)
+                    },
+                    onApplyImportedProfile = { imported ->
+                        val s = imported.settings.normalized()
+                        dspBass = s.bass
+                        dspTreble = s.treble
+                        dspWidth = s.width
+                        dspLoudness = s.loudness
+                        dspCrossfeed = s.crossfeed
+                        dspBalance = s.balance
+                        dspMono = s.mono
+                        dspDitherBits = s.ditherBits
+                        eqEnabled = s.eqEnabled
+                        eqBandCount = s.eqBandCount
+                        eqPreamp = s.eqPreamp
+                        s.eqLevels.forEachIndexed { i, v -> if (i in eqLevels.indices) eqLevels[i] = v }
+                        eqParametricActive = s.eqParametricActive
+                        parametricFrequencies = s.parametricFrequencies
+                        parametricGains = s.parametricGains
+                        parametricQs = s.parametricQs
+                        imported.limiterEnabled?.let { lim ->
+                            limiterEnabled = lim
+                            AudioEffectSettingsStore.saveLimiterEnabled(this, lim)
+                            AudioEffectsBridge.dispatchLimiterEnabled(lim)
+                        }
+                        persistAndDispatchAudioEffects(saveDsp = true, saveEq = true)
                     },
                     onReverbChange = { settings ->
                         reverbSettings = settings
@@ -1511,6 +1549,10 @@ class MainActivity : ComponentActivity() {
         dspTreble = loaded.treble
         dspWidth = loaded.width
         dspLoudness = loaded.loudness
+        dspCrossfeed = loaded.crossfeed
+        dspBalance = loaded.balance
+        dspMono = loaded.mono
+        dspDitherBits = loaded.ditherBits
         reverbSettings = loaded.reverb
         eqEnabled = loaded.eqEnabled
         eqBandCount = loaded.eqBandCount
@@ -1528,6 +1570,10 @@ class MainActivity : ComponentActivity() {
             treble = dspTreble,
             width = dspWidth,
             loudness = dspLoudness,
+            crossfeed = dspCrossfeed,
+            balance = dspBalance,
+            mono = dspMono,
+            ditherBits = dspDitherBits,
             reverb = reverbSettings,
             eqEnabled = eqEnabled,
             eqBandCount = eqBandCount,
@@ -2119,12 +2165,23 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun restorePlayHistory() {
-        val raw = getSharedPreferences(PREFS, MODE_PRIVATE).getString("recent_track_uris", "[]") ?: "[]"
+        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        val raw = prefs.getString("recent_track_uris", "[]") ?: "[]"
         runCatching {
             val array = org.json.JSONArray(raw)
             for (i in 0 until array.length()) {
                 val uri = array.optString(i).takeIf { it.isNotBlank() } ?: continue
                 if (recentTrackUris.size < 50 && uri !in recentTrackUris) recentTrackUris.add(uri)
+            }
+        }
+        val rawCounts = prefs.getString("track_play_counts", "{}") ?: "{}"
+        runCatching {
+            val obj = org.json.JSONObject(rawCounts)
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val c = obj.optInt(k, 0)
+                if (k.isNotBlank() && c > 0) trackPlayCounts[k] = c
             }
         }
     }
@@ -2134,10 +2191,17 @@ class MainActivity : ComponentActivity() {
         recentTrackUris.remove(value)
         recentTrackUris.add(0, value)
         while (recentTrackUris.size > 50) recentTrackUris.removeAt(recentTrackUris.lastIndex)
+        trackPlayCounts[value] = (trackPlayCounts[value] ?: 0) + 1
         val array = org.json.JSONArray()
         recentTrackUris.forEach { array.put(it) }
+        val countsObj = org.json.JSONObject()
+        trackPlayCounts.entries.sortedByDescending { it.value }.take(200).forEach { (k, v) ->
+            countsObj.put(k, v)
+        }
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-            .putString("recent_track_uris", array.toString()).apply()
+            .putString("recent_track_uris", array.toString())
+            .putString("track_play_counts", countsObj.toString())
+            .apply()
     }
 
     private fun playTrack(index: Int) {
@@ -2313,7 +2377,7 @@ private fun LoadingLibrary() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AudioHome(
-    tracks: List<Track>, libraryRestoreFinished: Boolean, recentTrackUris: List<String>, title: String, playing: Boolean, position: Long, duration: Long,
+    tracks: List<Track>, libraryRestoreFinished: Boolean, recentTrackUris: List<String>, trackPlayCounts: Map<String, Int>, title: String, playing: Boolean, position: Long, duration: Long,
     playingTrackIndex: Int, shuffleEnabled: Boolean, repeatMode: Int,
     onToggleShuffle: () -> Unit, onCycleRepeat: () -> Unit,
     abRepeatStart: Long?, abRepeatEnd: Long?, onSetAbStart: () -> Unit, onSetAbEnd: () -> Unit, onClearAbRepeat: () -> Unit,
@@ -2355,8 +2419,11 @@ private fun AudioHome(
     visualizerFps: Int, visualizerQuality: Int, visualizerStatus: String,
     onVisualizerMode: (String) -> Unit, onVisualizerFps: (Int) -> Unit, onVisualizerQuality: (Int) -> Unit,
     dspBass: Int, dspTreble: Int, dspWidth: Int, dspLoudness: Int, reverb: ReverbSettings,
+    dspCrossfeed: Int, dspBalance: Float, dspMono: Boolean, dspDitherBits: Int,
     limiterEnabled: Boolean, onLimiterChange: (Boolean) -> Unit,
     onDspChange: (Int, Int, Int, Int) -> Unit,
+    onAudiophileDspChange: (Int, Float, Boolean, Int) -> Unit,
+    onApplyImportedProfile: (ImportedEqProfile) -> Unit,
     onReverbChange: (ReverbSettings) -> Unit,
     onShowEqualizer: (Boolean) -> Unit, onEqToggle: (Boolean) -> Unit, onEqBandCount: (Int) -> Unit,
     onEqPreampChange: (Float) -> Unit, onEqBassBoostChange: (Int) -> Unit,
@@ -2530,12 +2597,13 @@ private fun AudioHome(
         }
     }
 
-    val visibleTracks = remember(tracks, recentTrackUris, tab, groupFilter, favoritesOnly, query, sortBy, searchCategory) {
+    val visibleTracks = remember(tracks, recentTrackUris, trackPlayCounts, tab, groupFilter, favoritesOnly, query, sortBy, searchCategory) {
         val recentPositions = recentTrackUris.withIndex().associate { it.value to it.index }
         val normalizedQuery = query.lowercase()
         val filtered = tracks.withIndex().filter { (_, track) ->
             (!favoritesOnly || track.isFavorite) &&
                 (tab != "Riwayat" || recentPositions.containsKey(track.uri.toString())) &&
+                (tab != "Top" || (trackPlayCounts[track.uri.toString()] ?: 0) > 0) &&
                 (groupFilter == null || when (tab) {
                     "Album" -> track.album == groupFilter
                     "Artis" -> track.artist == groupFilter
@@ -2551,11 +2619,12 @@ private fun AudioHome(
                     track.albumArtist, track.folderName, searchCategory, normalizedQuery
                 )
         }
-        when (sortBy) {
-            "Judul Z–A" -> filtered.sortedByDescending { it.value.title.lowercase() }
-            "Artis" -> filtered.sortedBy { it.value.artist.lowercase() }
-            "Album" -> filtered.sortedBy { it.value.album.lowercase() }
-            "Riwayat" -> filtered.sortedBy { recentPositions[it.value.uri.toString()] ?: Int.MAX_VALUE }
+        when {
+            tab == "Top" || sortBy == "Terpopuler" -> filtered.sortedByDescending { trackPlayCounts[it.value.uri.toString()] ?: 0 }
+            sortBy == "Judul Z–A" -> filtered.sortedByDescending { it.value.title.lowercase() }
+            sortBy == "Artis" -> filtered.sortedBy { it.value.artist.lowercase() }
+            sortBy == "Album" -> filtered.sortedBy { it.value.album.lowercase() }
+            sortBy == "Riwayat" -> filtered.sortedBy { recentPositions[it.value.uri.toString()] ?: Int.MAX_VALUE }
             else -> filtered.sortedBy { it.value.title.lowercase() }
         }
     }
@@ -2722,6 +2791,12 @@ private fun AudioHome(
             parametricFrequencies = parametricFrequencies,
             parametricGains = parametricGains,
             parametricQs = parametricQs,
+            dspCrossfeed = dspCrossfeed,
+            dspBalance = dspBalance,
+            dspMono = dspMono,
+            dspDitherBits = dspDitherBits,
+            onAudiophileDspChange = onAudiophileDspChange,
+            onApplyImportedProfile = onApplyImportedProfile,
             bottomBar = { MainBottomBar(
                 selected = "Equalizer",
                 showMiniPlayer = true,
@@ -2846,7 +2921,7 @@ private fun AudioHome(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(7.dp)
         ) {
-            listOf("Lagu" to "Semua", "Album" to "Album", "Artis" to "Artis", "Folder" to "Folder", "Riwayat" to "Riwayat").forEach { (tabKey, label) ->
+            listOf("Lagu" to "Semua", "Album" to "Album", "Artis" to "Artis", "Folder" to "Folder", "Riwayat" to "Riwayat", "Top" to "Top").forEach { (tabKey, label) ->
                 val isSel = tab == tabKey && !favoritesOnly
                 Box(
                     modifier = Modifier
@@ -2893,7 +2968,7 @@ private fun AudioHome(
                     onClick = { sortMenu = true }
                 )
                 DropdownMenu(expanded = sortMenu, onDismissRequest = { sortMenu = false }) {
-                    listOf("Judul A–Z", "Judul Z–A", "Artis", "Album", "Riwayat").forEach { option ->
+                    listOf("Judul A–Z", "Judul Z–A", "Artis", "Album", "Riwayat", "Terpopuler").forEach { option ->
                         DropdownMenuItem(text = { Text(option) }, onClick = { sortBy = option; sortMenu = false })
                     }
                 }
@@ -2934,6 +3009,7 @@ private fun AudioHome(
                     tab == "Folder" && groupFilter != null -> selectedFolderName.uppercase()
                     groupFilter != null -> groupFilter!!.uppercase()
                     tab == "Riwayat" -> "TERAKHIR DIPUTAR"
+                    tab == "Top" -> "PALING SERING DIPUTAR"
                     else -> when (tab) { "Album" -> "ALBUM"; "Artis" -> "ARTIS"; "Artis Album" -> "ARTIS ALBUM"; "Aliran" -> "ALIRAN"; "Tahun" -> "TAHUN"; "Komposer" -> "KOMPOSER"; "Folder" -> "FOLDER"; "Hirarki" -> "HIRARKI FOLDER"; "Daftar Putar" -> "DAFTAR PUTAR"; "Beranda" -> "PUSTAKA"; else -> "SEMUA LAGU" }
                 },
                 color = Ice, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.6.sp,

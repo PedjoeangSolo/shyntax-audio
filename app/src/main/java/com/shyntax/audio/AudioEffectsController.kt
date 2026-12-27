@@ -13,6 +13,10 @@ data class AudioEffectSettings(
     val treble: Int = 0,
     val width: Int = 0,
     val loudness: Int = 0,
+    val crossfeed: Int = 0,
+    val balance: Float = 0f,
+    val mono: Boolean = false,
+    val ditherBits: Int = 0,
     val reverb: ReverbSettings = ReverbSettings(),
     val eqEnabled: Boolean = false,
     val eqBandCount: Int = DEFAULT_EQ_BAND_COUNT,
@@ -24,7 +28,8 @@ data class AudioEffectSettings(
     val parametricQs: List<Float> = DEFAULT_PARAMETRIC_QS
 ) {
     fun hasActiveDsp(): Boolean {
-        return bass > 0 || width > 0 || loudness > 0 || reverb.enabled
+        return bass > 0 || width > 0 || loudness > 0 || crossfeed > 0 ||
+            abs(balance) >= FLAT_EPSILON || mono || ditherBits != 0 || reverb.enabled
     }
 
     fun hasNonFlatEq(): Boolean {
@@ -57,11 +62,16 @@ data class AudioEffectSettings(
         val safeQs = List(PARAMETRIC_BAND_COUNT) { index ->
             parametricQs.getOrElse(index) { 1f }.sanitizeIn(0.3f, 4f, 1f)
         }
+        val safeDither = if (ditherBits == 16 || ditherBits == 24) ditherBits else 0
         return copy(
             bass = bass.coerceIn(0, 100),
             treble = treble.coerceIn(-12, 12),
             width = width.coerceIn(0, 100),
             loudness = loudness.coerceIn(0, 1000),
+            crossfeed = crossfeed.coerceIn(0, 100),
+            balance = balance.sanitizeIn(-1f, 1f, 0f),
+            mono = mono,
+            ditherBits = safeDither,
             reverb = ReverbSettings(
                 enabled = reverb.enabled,
                 damp = reverb.damp.sanitizeIn(0f, 1f, 0f),
@@ -114,6 +124,10 @@ object AudioEffectSettingsStore {
     private const val KEY_TREBLE = "treble"
     private const val KEY_WIDTH = "width"
     private const val KEY_LOUDNESS = "loudness"
+    private const val KEY_CROSSFEED = "crossfeed"
+    private const val KEY_BALANCE = "balance"
+    private const val KEY_MONO = "mono"
+    private const val KEY_DITHER_BITS = "dither_bits"
     private const val KEY_REVERB_ON = "reverb_on"
     private const val KEY_REVERB_DAMP = "reverb_damp"
     private const val KEY_REVERB_FILTER = "reverb_filter"
@@ -169,6 +183,10 @@ object AudioEffectSettingsStore {
             treble = dspPrefs.getInt(KEY_TREBLE, 0),
             width = dspPrefs.getInt(KEY_WIDTH, 0),
             loudness = dspPrefs.getInt(KEY_LOUDNESS, 0),
+            crossfeed = dspPrefs.getInt(KEY_CROSSFEED, 0),
+            balance = dspPrefs.getFloat(KEY_BALANCE, 0f),
+            mono = dspPrefs.getBoolean(KEY_MONO, false),
+            ditherBits = dspPrefs.getInt(KEY_DITHER_BITS, 0),
             reverb = reverb,
             eqEnabled = eqPrefs.getBoolean(KEY_EQ_ENABLED, false),
             eqBandCount = savedBandCount,
@@ -188,6 +206,10 @@ object AudioEffectSettingsStore {
             .putInt(KEY_TREBLE, safe.treble)
             .putInt(KEY_WIDTH, safe.width)
             .putInt(KEY_LOUDNESS, safe.loudness)
+            .putInt(KEY_CROSSFEED, safe.crossfeed)
+            .putFloat(KEY_BALANCE, safe.balance)
+            .putBoolean(KEY_MONO, safe.mono)
+            .putInt(KEY_DITHER_BITS, safe.ditherBits)
             .putBoolean(KEY_REVERB_ON, safe.reverb.enabled)
             .putFloat(KEY_REVERB_DAMP, safe.reverb.damp)
             .putFloat(KEY_REVERB_FILTER, safe.reverb.filter)

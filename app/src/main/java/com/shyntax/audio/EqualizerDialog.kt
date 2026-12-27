@@ -43,8 +43,10 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -167,6 +169,12 @@ fun EqualizerScreen(
     parametricFrequencies: List<Float> = AudioEffectSettings.DEFAULT_PARAMETRIC_FREQUENCIES,
     parametricGains: List<Float> = AudioEffectSettings.DEFAULT_PARAMETRIC_GAINS,
     parametricQs: List<Float> = AudioEffectSettings.DEFAULT_PARAMETRIC_QS,
+    dspCrossfeed: Int = 0,
+    dspBalance: Float = 0f,
+    dspMono: Boolean = false,
+    dspDitherBits: Int = 0,
+    onAudiophileDspChange: (Int, Float, Boolean, Int) -> Unit = { _, _, _, _ -> },
+    onApplyImportedProfile: (ImportedEqProfile) -> Unit = {},
     bottomBar: @Composable () -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -182,6 +190,7 @@ fun EqualizerScreen(
     }
     var customName by remember { mutableStateOf("") }
     var showSavePresetDialog by remember { mutableStateOf(false) }
+    var showProfileSyncDialog by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     var tab by remember(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 3)) }
     var selected by remember { mutableStateOf("Flat") }
@@ -567,6 +576,18 @@ fun EqualizerScreen(
                                 Text("Auto-Preamp", color = ShyntaxWarning, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
                             }
                         }
+                        Text(
+                            text = "Sync / AutoEQ",
+                            color = ShyntaxIce,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(ShyntaxIce.copy(alpha = 0.14f))
+                                .border(1.dp, ShyntaxIce.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                                .clickable { showProfileSyncDialog = true }
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
                         Text(
                             text = if (custom.isEmpty()) "Kustom" else "Kustom (${custom.size})",
                             color = ShyntaxIce,
@@ -1435,6 +1456,13 @@ fun EqualizerScreen(
                         }
                     }
                 }
+                AudiophileDspCard(
+                    crossfeed = dspCrossfeed,
+                    balance = dspBalance,
+                    mono = dspMono,
+                    ditherBits = dspDitherBits,
+                    onApply = onAudiophileDspChange
+                )
                 ReverbPanel(reverb = reverb, onReverbChange = onReverbChange)
             }
 
@@ -1444,6 +1472,228 @@ fun EqualizerScreen(
         // Full-width edge-to-edge bottom navigation + mini-player dock
         bottomBar()
     }
+
+    if (showProfileSyncDialog) {
+        val currentSnapshot = AudioEffectSettings(
+            bass = dspBass,
+            treble = dspTreble,
+            width = dspWidth,
+            loudness = dspLoudness,
+            crossfeed = dspCrossfeed,
+            balance = dspBalance,
+            mono = dspMono,
+            ditherBits = dspDitherBits,
+            reverb = reverb,
+            eqEnabled = enabled,
+            eqBandCount = bandCount,
+            eqPreamp = preamp,
+            eqLevels = levels,
+            eqParametricActive = eqParametricActive,
+            parametricFrequencies = parametricFrequencies,
+            parametricGains = parametricGains,
+            parametricQs = parametricQs
+        )
+        EqProfileSyncDialog(
+            profileName = selected,
+            currentSettings = currentSnapshot,
+            limiterEnabled = limiterEnabled,
+            onApplyProfile = { imported ->
+                selected = imported.name
+                onApplyImportedProfile(imported)
+                showProfileSyncDialog = false
+            },
+            onDismiss = { showProfileSyncDialog = false }
+        )
+    }
+}
+
+@Composable
+private fun AudiophileDspCard(
+    crossfeed: Int,
+    balance: Float,
+    mono: Boolean,
+    ditherBits: Int,
+    onApply: (Int, Float, Boolean, Int) -> Unit
+) {
+    var cf by remember(crossfeed) { mutableFloatStateOf(crossfeed.toFloat()) }
+    var bal by remember(balance) { mutableFloatStateOf(balance) }
+    var isMono by remember(mono) { mutableStateOf(mono) }
+    var dither by remember(ditherBits) { mutableIntStateOf(ditherBits) }
+
+    val balanceLabel = when {
+        abs(bal) < 0.02f -> "Tengah (0%)"
+        bal < 0f -> String.format(Locale.US, "Kiri %d%%", (-bal * 100f).roundToInt())
+        else -> String.format(Locale.US, "Kanan %d%%", (bal * 100f).roundToInt())
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(shyntaxGlassCardBrush())
+            .border(1.dp, shyntaxGlassBorderBrush(), RoundedCornerShape(18.dp))
+            .padding(14.dp)
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                "AUDIOPHILE STEREO & DITHER (RUST DSP)",
+                color = ShyntaxIce,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.2.sp
+            )
+
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("BS2B CROSSFEED", color = ShyntaxText, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
+                Text("${cf.roundToInt()}%", color = ShyntaxIce, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+            ShyntaxAudioSlider(
+                value = cf,
+                onValueChange = {
+                    cf = it
+                    onApply(cf.roundToInt(), bal, isMono, dither)
+                },
+                valueRange = 0f..100f
+            )
+
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("BALANCE (L / R)", color = ShyntaxText, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
+                Text(balanceLabel, color = ShyntaxIce, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+            ShyntaxAudioSlider(
+                value = bal,
+                onValueChange = {
+                    bal = if (abs(it) < 0.03f) 0f else it
+                    onApply(cf.roundToInt(), bal, isMono, dither)
+                },
+                valueRange = -1f..1f,
+                centerOrigin = true
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("MONO DOWNMIX", color = ShyntaxText, fontSize = 10.5.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+                    Text("Gabung L+R menjadi mono bersih", color = ShyntaxMuted, fontSize = 11.sp)
+                }
+                Switch(
+                    checked = isMono,
+                    onCheckedChange = {
+                        isMono = it
+                        onApply(cf.roundToInt(), bal, isMono, dither)
+                    }
+                )
+            }
+
+            Text("TPDF DITHER OUTPUT", color = ShyntaxText, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(0 to "Off", 16 to "16-bit", 24 to "24-bit").forEach { (bits, label) ->
+                    val active = dither == bits
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (active) shyntaxIceGlowBrush() else shyntaxGlassCardBrush())
+                            .border(1.dp, shyntaxGlassBorderBrush(highlighted = active), RoundedCornerShape(10.dp))
+                            .clickable {
+                                dither = bits
+                                onApply(cf.roundToInt(), bal, isMono, dither)
+                            }
+                            .padding(vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            label,
+                            color = if (active) ShyntaxOnIce else ShyntaxText,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EqProfileSyncDialog(
+    profileName: String,
+    currentSettings: AudioEffectSettings,
+    limiterEnabled: Boolean,
+    onApplyProfile: (ImportedEqProfile) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val clipboard = LocalClipboardManager.current
+    var text by remember { mutableStateOf(EqProfileCodec.exportProfileJson(profileName, currentSettings, limiterEnabled)) }
+    var statusMsg by remember { mutableStateOf("Kompatibel penuh dengan SHYNTAX AUDIO Windows (JSON shyntax-eq-v2) & AutoEQ.") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ShyntaxBackground,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("SHYNTAX SYNC", color = ShyntaxIce, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.6.sp)
+                Text("Profil EQ & AutoEQ", color = ShyntaxText, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            val json = EqProfileCodec.exportProfileJson(profileName, currentSettings, limiterEnabled)
+                            text = json
+                            clipboard.setText(AnnotatedString(json))
+                            statusMsg = "JSON shyntax-eq-v2 disalin (siap tempel di Windows)."
+                        },
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    ) { Text("Salin JSON", fontSize = 11.sp) }
+                    OutlinedButton(
+                        onClick = {
+                            val geq = EqProfileCodec.exportGraphicEq(currentSettings.eqLevels)
+                            text = geq
+                            clipboard.setText(AnnotatedString(geq))
+                            statusMsg = "AutoEQ GraphicEQ disalin ke clipboard."
+                        },
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    ) { Text("Salin AutoEQ", fontSize = 11.sp) }
+                }
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    modifier = Modifier.fillMaxWidth().height(170.dp),
+                    label = { Text("Tempel JSON / GraphicEQ / ParametricEQ", fontSize = 11.sp) },
+                    textStyle = LocalTextStyle.current.copy(fontSize = 11.5.sp, color = ShyntaxText)
+                )
+                Text(statusMsg, color = ShyntaxIce, fontSize = 11.sp)
+            }
+        },
+        confirmButton = {
+            Button(onClick = {
+                val parsed = EqProfileCodec.importProfileText(text, currentSettings)
+                if (parsed != null) {
+                    onApplyProfile(parsed)
+                } else {
+                    statusMsg = "Format tidak dikenali. Tempel JSON shyntax-eq-v2 atau teks AutoEQ."
+                }
+            }) {
+                Text("Impor & Terapkan")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Tutup", color = ShyntaxIce)
+            }
+        }
+    )
 }
 
 @Composable
