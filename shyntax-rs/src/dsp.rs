@@ -28,7 +28,42 @@ pub const PRESETS: &[(&str, [f32; 10])] = &[
     ("Jazz", [3.0, 2.5, 1.5, 1.0, -1.0, -1.0, 0.0, 1.5, 2.5, 3.0]),
     ("Pop", [-1.0, 1.5, 3.0, 3.5, 1.5, -0.5, -1.0, 1.0, 2.5, 3.0]),
     ("Classical", [3.5, 2.5, 1.5, 0.0, -1.0, -1.0, 0.0, 1.5, 2.5, 3.5]),
+    ("Electronic", [5.0, 4.0, 1.0, -1.0, -2.0, 0.0, 2.0, 4.0, 5.0, 4.0]),
+    ("Acoustic", [3.0, 2.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 2.0, 1.0]),
 ];
+
+/// Parse a user-typed dB string (accepts both '.' and ',' decimals, optional '+' or 'dB' suffix)
+/// and clamp cleanly to `[-12.0, 12.0]`.
+pub fn parse_db_input(raw: &str) -> Option<f32> {
+    let cleaned = raw
+        .trim()
+        .trim_end_matches("dB")
+        .trim_end_matches("db")
+        .trim_end_matches("DB")
+        .trim()
+        .replace(',', ".");
+    let parsed: f32 = cleaned.parse().ok()?;
+    if !parsed.is_finite() {
+        return None;
+    }
+    let clamped = parsed.clamp(-12.0, 12.0);
+    let rounded = (clamped * 10.0).round() / 10.0;
+    Some(if rounded.abs() < 0.05 { 0.0 } else { rounded })
+}
+
+/// Compute recommended negative preamp dB to prevent digital clipping for the active bands.
+pub fn recommended_auto_preamp_db(bands: &[f32; BAND_COUNT], view_31: bool) -> f32 {
+    let max_boost = if view_31 {
+        bands.iter().copied().fold(0.0_f32, f32::max)
+    } else {
+        TEN_BAND_INDICES
+            .iter()
+            .map(|&idx| bands[idx])
+            .fold(0.0_f32, f32::max)
+    };
+    let target = (-max_boost).clamp(-12.0, 0.0);
+    ((target * 2.0).round() / 2.0).clamp(-12.0, 0.0)
+}
 
 /// Interpolate a 10-band preset curve smoothly across all 31 bands.
 pub fn expand_10_to_31(curve: &[f32; 10]) -> [f32; BAND_COUNT] {
@@ -448,5 +483,27 @@ mod tests {
         let (l, _) = dsp.process_frame(0.2, 0.2);
         // +6 dB is ~1.995x
         assert!((l - 0.2 * 10.0_f32.powf(6.0 / 20.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn parse_db_input_handles_decimals_commas_suffixes_and_clamping() {
+        assert_eq!(parse_db_input("4.5"), Some(4.5));
+        assert_eq!(parse_db_input("-3,2 dB"), Some(-3.2));
+        assert_eq!(parse_db_input("+7.3"), Some(7.3));
+        assert_eq!(parse_db_input("25"), Some(12.0));
+        assert_eq!(parse_db_input("-99"), Some(-12.0));
+        assert_eq!(parse_db_input("-0.01"), Some(0.0));
+        assert_eq!(parse_db_input("abc"), None);
+        assert_eq!(parse_db_input("NaN"), None);
+    }
+
+    #[test]
+    fn recommended_auto_preamp_offsets_peak_boost() {
+        let mut bands = [0.0; BAND_COUNT];
+        bands[5] = 6.0;
+        bands[17] = -3.0;
+        assert!((recommended_auto_preamp_db(&bands, true) - (-6.0)).abs() < 1e-4);
+        assert!((recommended_auto_preamp_db(&bands, false) - (-6.0)).abs() < 1e-4);
+        assert_eq!(recommended_auto_preamp_db(&[0.0; BAND_COUNT], true), 0.0);
     }
 }
