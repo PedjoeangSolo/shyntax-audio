@@ -36,7 +36,7 @@ class PlaybackService : MediaSessionService() {
             ): AudioSink {
                 return DefaultAudioSink.Builder(context)
                     .setEnableFloatOutput(enableFloatOutput)
-                    .setAudioProcessors(arrayOf(ShyntaxResamplerProcessor(context), ShyntaxLimiterProcessor(context)))
+                    .setAudioProcessors(arrayOf(ShyntaxResamplerProcessor(context), ShyntaxLimiterProcessor(context), ShyntaxAnalyzerProcessor()))
                     .build()
             }
         }

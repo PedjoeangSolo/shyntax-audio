@@ -38,29 +38,96 @@ jobs:
             "ndk;26.1.10909125" \
             "cmake;3.22.1"
 
+      # Run #208 went red before Gradle even started: the FFmpeg clone hit a
+      # connection timeout after 300 seconds. The network should not get a
+      # veto on every run, so the finished Media3 + FFmpeg tree (sources and
+      # the built ALAC static libraries) is cached between runs, and a cache
+      # miss clones with retries instead of one attempt. Keep this key in
+      # sync with the versions in the setup step below; bump the trailing
+      # version to force a fresh clone, for example to pick up new patches
+      # on FFmpeg's release/6.0 branch.
+      - name: Restore Media3 FFmpeg cache
+        id: media3-ffmpeg-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/androidx-media
+          key: media3-1.5.1-ffmpeg-release6.0-ndk26.1.10909125-api26-alac-${{ runner.os }}-v1
+
       - name: Set up Media3 FFmpeg ALAC decoder
         shell: bash
+        env:
+          CACHE_HIT: ${{ steps.media3-ffmpeg-cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
           MEDIA3_SOURCE_DIR="$RUNNER_TEMP/androidx-media"
-          git clone --depth 1 --branch 1.5.1 https://github.com/androidx/media.git "$MEDIA3_SOURCE_DIR"
-          # The app minSdk is 26. Match the Media3 FFmpeg native target to it;
-          # API 21 can leave Android stdio symbols such as stderr unresolved.
-          cat >> "$MEDIA3_SOURCE_DIR/libraries/decoder_ffmpeg/build.gradle" <<'GRADLE'
+          NDK_PATH="$ANDROID_HOME/ndk/26.1.10909125"
+          BUILT_MARKER="$MEDIA3_SOURCE_DIR/.shyntax-ffmpeg-built"
+
+          # Clone with up to four attempts and a growing pause between them.
+          # timeout caps a connection that never opens, the low-speed limits
+          # abort a transfer that stalls, and the destination is wiped before
+          # every attempt so a half-finished clone cannot poison the next one.
+          clone_with_retry() {
+            local branch="$1" url="$2" dest="$3"
+            local attempt delay=15
+            for attempt in 1 2 3 4; do
+              rm -rf "$dest"
+              echo "Cloning $url ($branch), attempt $attempt of 4"
+              if timeout 240 git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 \
+                  clone --depth 1 --single-branch --no-tags --branch "$branch" "$url" "$dest"; then
+                return 0
+              fi
+              echo "::warning::Clone of $url failed on attempt $attempt of 4"
+              if [ "$attempt" -lt 4 ]; then
+                sleep "$delay"
+                delay=$((delay * 2))
+              fi
+            done
+            echo "::error::Clone of $url failed after 4 attempts"
+            return 1
+          }
+
+          # The marker is only written after build_ffmpeg.sh succeeds and the
+          # cache is only saved after this step succeeds, so a hit with the
+          # marker in place means the whole tree is ready. Anything else
+          # rebuilds from scratch rather than trusting a partial tree.
+          if [ "$CACHE_HIT" = "true" ] && [ -f "$BUILT_MARKER" ] \
+              && [ -f "$MEDIA3_SOURCE_DIR/libraries/decoder_ffmpeg/build.gradle" ] \
+              && [ -d "$MEDIA3_SOURCE_DIR/libraries/decoder_ffmpeg/src/main/jni/ffmpeg" ]; then
+            echo "Media3 FFmpeg cache hit; skipping both clones and the FFmpeg build"
+          else
+            clone_with_retry 1.5.1 https://github.com/androidx/media.git "$MEDIA3_SOURCE_DIR"
+            # The app minSdk is 26. Match the Media3 FFmpeg native target to it;
+            # API 21 can leave Android stdio symbols such as stderr unresolved.
+            cat >> "$MEDIA3_SOURCE_DIR/libraries/decoder_ffmpeg/build.gradle" <<'GRADLE'
           android {
               defaultConfig {
                   minSdkVersion 26
               }
           }
           GRADLE
-          FFMPEG_DIR="$MEDIA3_SOURCE_DIR/libraries/decoder_ffmpeg/src/main/jni/ffmpeg"
-          git clone --depth 1 --branch release/6.0 https://github.com/FFmpeg/FFmpeg.git "$FFMPEG_DIR"
-          FFMPEG_MODULE_PATH="$MEDIA3_SOURCE_DIR/libraries/decoder_ffmpeg/src/main"
-          NDK_PATH="$ANDROID_HOME/ndk/26.1.10909125"
+            FFMPEG_DIR="$MEDIA3_SOURCE_DIR/libraries/decoder_ffmpeg/src/main/jni/ffmpeg"
+            clone_with_retry release/6.0 https://github.com/FFmpeg/FFmpeg.git "$FFMPEG_DIR"
+            FFMPEG_MODULE_PATH="$MEDIA3_SOURCE_DIR/libraries/decoder_ffmpeg/src/main"
+            test -x "$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+            cd "$FFMPEG_MODULE_PATH/jni"
+            bash ./build_ffmpeg.sh "$FFMPEG_MODULE_PATH" "$NDK_PATH" linux-x86_64 26 alac
+            printf '%s\n' "media3=1.5.1" "ffmpeg=release/6.0" "ndk=26.1.10909125" "api=26" "codec=alac" > "$BUILT_MARKER"
+          fi
+
           test -x "$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
-          cd "$FFMPEG_MODULE_PATH/jni"
-          bash ./build_ffmpeg.sh "$FFMPEG_MODULE_PATH" "$NDK_PATH" linux-x86_64 26 alac
           echo "MEDIA3_SOURCE_DIR=$MEDIA3_SOURCE_DIR" >> "$GITHUB_ENV"
+
+      # Saved here rather than at the end of the job, so the cached tree is
+      # the clean clone-plus-FFmpeg-build state, before Gradle writes its own
+      # build outputs into it. A failed test or assemble step later in the
+      # run therefore still leaves a usable cache behind.
+      - name: Save Media3 FFmpeg cache
+        if: steps.media3-ffmpeg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/androidx-media
+          key: media3-1.5.1-ffmpeg-release6.0-ndk26.1.10909125-api26-alac-${{ runner.os }}-v1
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -95,7 +162,7 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: gradle :app:assembleDebug :app:assembleRelease --stacktrace
+        run: gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --stacktrace
 
       - name: Upload signed release APK
         uses: actions/upload-artifact@v4
