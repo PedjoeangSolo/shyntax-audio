@@ -1,6 +1,6 @@
 //! Pure-std settings and custom EQ preset persistence (zero external crates).
 
-use crate::dsp::{DspParams, BAND_COUNT};
+use crate::dsp::{DspParams, PeqBand, PeqFilterType, BAND_COUNT, PEQ_MAX_BANDS};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -14,8 +14,15 @@ pub struct AppSettings {
     pub bit_perfect: bool,
     pub output_device: String,
     pub shuffle: bool,
-    pub repeat_mode: u8, // 0=Off, 1=All, 2=One
+    pub repeat_mode: u8,       // 0=Off, 1=All, 2=One
+    pub replay_gain_mode: u8,  // 0=Off, 1=Track, 2=Album
+    pub crossfade_secs: f32,   // 0.0=Gapless, 1.0..=8.0=Crossfade
+    pub minimize_to_tray: bool,
+    pub lan_remote_enabled: bool,
+    pub lan_remote_port: u16,
     pub favorites: Vec<String>,
+    pub recent_paths: Vec<String>,
+    pub play_counts: Vec<(String, u32)>,
     pub selected_preset: String,
     pub dsp: DspParams,
     pub custom_presets: Vec<(String, [f32; BAND_COUNT])>,
@@ -40,7 +47,14 @@ impl Default for AppSettings {
             output_device: String::new(),
             shuffle: false,
             repeat_mode: 1, // All
+            replay_gain_mode: 0,
+            crossfade_secs: 0.0,
+            minimize_to_tray: true,
+            lan_remote_enabled: false,
+            lan_remote_port: 8765,
             favorites: Vec::new(),
+            recent_paths: Vec::new(),
+            play_counts: Vec::new(),
             selected_preset: "Flat".to_string(),
             dsp: DspParams::default(),
             custom_presets: Vec::new(),
@@ -129,6 +143,40 @@ fn parse_bands(s: &str) -> Option<[f32; BAND_COUNT]> {
     Some(out)
 }
 
+fn format_peq_band(b: &PeqBand) -> String {
+    format!(
+        "{},{},{:.1},{:.2},{:.2}",
+        if b.enabled { 1 } else { 0 },
+        b.filter_type.short_code(),
+        b.freq_hz.clamp(20.0, 20_000.0),
+        b.gain_db.clamp(-12.0, 12.0),
+        b.q.clamp(0.1, 18.0)
+    )
+}
+
+fn parse_peq_band(s: &str) -> Option<PeqBand> {
+    let parts: Vec<&str> = s.split(',').map(str::trim).collect();
+    if parts.len() != 5 {
+        return None;
+    }
+    let enabled = parts[0] != "0";
+    let filter_type = match parts[1] {
+        "LSC" | "LS" => PeqFilterType::LowShelf,
+        "HSC" | "HS" => PeqFilterType::HighShelf,
+        _ => PeqFilterType::Peaking,
+    };
+    let freq_hz = parts[2].parse::<f32>().ok()?.clamp(20.0, 20_000.0);
+    let gain_db = parts[3].parse::<f32>().ok()?.clamp(-12.0, 12.0);
+    let q = parts[4].parse::<f32>().ok()?.clamp(0.1, 18.0);
+    Some(PeqBand {
+        enabled,
+        filter_type,
+        freq_hz,
+        gain_db,
+        q,
+    })
+}
+
 pub fn serialize(s: &AppSettings) -> String {
     let mut out = String::new();
     let folder = s.folder.replace(['\r', '\n'], "");
@@ -146,6 +194,14 @@ pub fn serialize(s: &AppSettings) -> String {
     out.push_str(&format!("output_device={dev}\n"));
     out.push_str(&format!("shuffle={}\n", s.shuffle));
     out.push_str(&format!("repeat_mode={}\n", s.repeat_mode.min(2)));
+    out.push_str(&format!("replay_gain_mode={}\n", s.replay_gain_mode.min(2)));
+    out.push_str(&format!(
+        "crossfade_secs={:.2}\n",
+        s.crossfade_secs.clamp(0.0, 8.0)
+    ));
+    out.push_str(&format!("minimize_to_tray={}\n", s.minimize_to_tray));
+    out.push_str(&format!("lan_remote_enabled={}\n", s.lan_remote_enabled));
+    out.push_str(&format!("lan_remote_port={}\n", s.lan_remote_port));
     out.push_str(&format!("selected_preset={preset}\n"));
     out.push_str(&format!("eq_enabled={}\n", s.dsp.eq_enabled));
     out.push_str(&format!("limiter_enabled={}\n", s.dsp.limiter_enabled));
@@ -166,14 +222,37 @@ pub fn serialize(s: &AppSettings) -> String {
         s.dsp.stereo_width_pct.clamp(0.0, 200.0)
     ));
     out.push_str(&format!(
+        "crossfeed_pct={:.2}\n",
+        s.dsp.crossfeed_pct.clamp(0.0, 100.0)
+    ));
+    out.push_str(&format!("balance={:.3}\n", s.dsp.balance.clamp(-1.0, 1.0)));
+    out.push_str(&format!("mono={}\n", s.dsp.mono));
+    out.push_str(&format!(
         "loudness_pct={:.2}\n",
         s.dsp.loudness_pct.clamp(0.0, 100.0)
     ));
+    out.push_str(&format!("dither_bits={}\n", s.dsp.dither_bits));
+    out.push_str(&format!("peq_enabled={}\n", s.dsp.peq_enabled));
     out.push_str(&format!("bands_db={}\n", format_bands(&s.dsp.bands_db)));
+    for b in s.dsp.peq_bands.iter().take(PEQ_MAX_BANDS) {
+        out.push_str(&format!("peq_band={}\n", format_peq_band(b)));
+    }
     for fav in &s.favorites {
         let clean = fav.replace(['\r', '\n'], "");
         if !clean.is_empty() {
             out.push_str(&format!("favorite={clean}\n"));
+        }
+    }
+    for rec in s.recent_paths.iter().take(40) {
+        let clean = rec.replace(['\r', '\n'], "");
+        if !clean.is_empty() {
+            out.push_str(&format!("recent={clean}\n"));
+        }
+    }
+    for (path, count) in s.play_counts.iter().take(200) {
+        let clean = path.replace(['\r', '\n', '|'], "");
+        if !clean.is_empty() && *count > 0 {
+            out.push_str(&format!("play_count={count}|{clean}\n"));
         }
     }
     for (name, bands) in &s.custom_presets {
@@ -187,6 +266,7 @@ pub fn serialize(s: &AppSettings) -> String {
 
 pub fn parse(text: &str) -> AppSettings {
     let mut s = AppSettings::default();
+    let mut saw_peq_band = false;
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -254,9 +334,57 @@ pub fn parse(text: &str) -> AppSettings {
                     s.repeat_mode = v.min(2);
                 }
             }
+            "replay_gain_mode" => {
+                if let Ok(v) = val.parse::<u8>() {
+                    s.replay_gain_mode = v.min(2);
+                }
+            }
+            "crossfade_secs" => {
+                if let Ok(v) = val.parse::<f32>() {
+                    if v.is_finite() {
+                        s.crossfade_secs = v.clamp(0.0, 8.0);
+                    }
+                }
+            }
+            "minimize_to_tray" => {
+                if let Ok(v) = val.parse::<bool>() {
+                    s.minimize_to_tray = v;
+                }
+            }
+            "lan_remote_enabled" => {
+                if let Ok(v) = val.parse::<bool>() {
+                    s.lan_remote_enabled = v;
+                }
+            }
+            "lan_remote_port" => {
+                if let Ok(v) = val.parse::<u16>() {
+                    if v >= 1024 {
+                        s.lan_remote_port = v;
+                    }
+                }
+            }
             "favorite" => {
                 if !val.is_empty() && !s.favorites.iter().any(|f| f == val) {
                     s.favorites.push(val.to_string());
+                }
+            }
+            "recent" => {
+                if !val.is_empty() && !s.recent_paths.iter().any(|r| r == val) {
+                    s.recent_paths.push(val.to_string());
+                }
+            }
+            "play_count" => {
+                if let Some((cnt_s, path_s)) = val.split_once('|') {
+                    if let Ok(cnt) = cnt_s.trim().parse::<u32>() {
+                        if cnt > 0 && !path_s.is_empty() {
+                            if let Some(existing) = s.play_counts.iter_mut().find(|(p, _)| p == path_s)
+                            {
+                                existing.1 = cnt;
+                            } else {
+                                s.play_counts.push((path_s.to_string(), cnt));
+                            }
+                        }
+                    }
                 }
             }
             "selected_preset" => {
@@ -302,10 +430,50 @@ pub fn parse(text: &str) -> AppSettings {
                     }
                 }
             }
+            "crossfeed_pct" => {
+                if let Ok(v) = val.parse::<f32>() {
+                    if v.is_finite() {
+                        s.dsp.crossfeed_pct = v.clamp(0.0, 100.0);
+                    }
+                }
+            }
+            "balance" => {
+                if let Ok(v) = val.parse::<f32>() {
+                    if v.is_finite() {
+                        s.dsp.balance = v.clamp(-1.0, 1.0);
+                    }
+                }
+            }
+            "mono" => {
+                if let Ok(v) = val.parse::<bool>() {
+                    s.dsp.mono = v;
+                }
+            }
             "loudness_pct" => {
                 if let Ok(v) = val.parse::<f32>() {
                     if v.is_finite() {
                         s.dsp.loudness_pct = v.clamp(0.0, 100.0);
+                    }
+                }
+            }
+            "dither_bits" => {
+                if let Ok(v) = val.parse::<u8>() {
+                    s.dsp.dither_bits = if matches!(v, 16 | 24) { v } else { 0 };
+                }
+            }
+            "peq_enabled" => {
+                if let Ok(v) = val.parse::<bool>() {
+                    s.dsp.peq_enabled = v;
+                }
+            }
+            "peq_band" => {
+                if let Some(band) = parse_peq_band(val) {
+                    if !saw_peq_band {
+                        s.dsp.peq_bands.clear();
+                        saw_peq_band = true;
+                    }
+                    if s.dsp.peq_bands.len() < PEQ_MAX_BANDS {
+                        s.dsp.peq_bands.push(band);
                     }
                 }
             }
@@ -334,11 +502,29 @@ mod tests {
         s.speed = 1.25;
         s.pitch_semitones = -3.0;
         s.band_view_31 = false;
+        s.replay_gain_mode = 1;
+        s.crossfade_secs = 3.5;
+        s.lan_remote_enabled = true;
+        s.lan_remote_port = 9001;
+        s.recent_paths = vec!["/music/a.flac".to_string()];
+        s.play_counts = vec![("/music/a.flac".to_string(), 7)];
         s.selected_preset = "Night".to_string();
         s.dsp.eq_enabled = true;
         s.dsp.limiter_enabled = true;
         s.dsp.preamp_db = -2.5;
         s.dsp.bass_boost_pct = 45.0;
+        s.dsp.crossfeed_pct = 60.0;
+        s.dsp.balance = -0.25;
+        s.dsp.mono = true;
+        s.dsp.dither_bits = 24;
+        s.dsp.peq_enabled = true;
+        s.dsp.peq_bands = vec![PeqBand {
+            enabled: true,
+            filter_type: PeqFilterType::Peaking,
+            freq_hz: 1500.0,
+            gain_db: 2.5,
+            q: 1.4,
+        }];
         s.dsp.bands_db[0] = 4.0;
         s.dsp.bands_db[30] = -3.5;
 
@@ -352,10 +538,23 @@ mod tests {
         assert!((parsed.speed - 1.25).abs() < 1e-3);
         assert!((parsed.pitch_semitones + 3.0).abs() < 1e-2);
         assert!(!parsed.band_view_31);
+        assert_eq!(parsed.replay_gain_mode, 1);
+        assert!((parsed.crossfade_secs - 3.5).abs() < 1e-2);
+        assert!(parsed.lan_remote_enabled);
+        assert_eq!(parsed.lan_remote_port, 9001);
+        assert_eq!(parsed.recent_paths, vec!["/music/a.flac".to_string()]);
+        assert_eq!(parsed.play_counts, vec![("/music/a.flac".to_string(), 7)]);
         assert_eq!(parsed.selected_preset, "Night");
         assert!(parsed.dsp.limiter_enabled);
         assert!((parsed.dsp.preamp_db + 2.5).abs() < 1e-2);
         assert!((parsed.dsp.bass_boost_pct - 45.0).abs() < 1e-2);
+        assert!((parsed.dsp.crossfeed_pct - 60.0).abs() < 1e-2);
+        assert!((parsed.dsp.balance + 0.25).abs() < 1e-2);
+        assert!(parsed.dsp.mono);
+        assert_eq!(parsed.dsp.dither_bits, 24);
+        assert!(parsed.dsp.peq_enabled);
+        assert_eq!(parsed.dsp.peq_bands.len(), 1);
+        assert!((parsed.dsp.peq_bands[0].freq_hz - 1500.0).abs() < 1e-1);
         assert!((parsed.dsp.bands_db[0] - 4.0).abs() < 1e-2);
         assert!((parsed.dsp.bands_db[30] + 3.5).abs() < 1e-2);
         assert_eq!(parsed.custom_presets.len(), 1);
@@ -373,6 +572,10 @@ mod tests {
             pitch_semitones=-40\n\
             preamp_db=25\n\
             bass_boost_pct=-10\n\
+            crossfeed_pct=200\n\
+            balance=9.0\n\
+            crossfade_secs=99.0\n\
+            dither_bits=32\n\
             bands_db=1,2,3\n\
             preset.Bad=1,2,3\n\
             ";
@@ -382,6 +585,10 @@ mod tests {
         assert_eq!(parsed.pitch_semitones, -12.0);
         assert_eq!(parsed.dsp.preamp_db, 12.0);
         assert_eq!(parsed.dsp.bass_boost_pct, 0.0);
+        assert_eq!(parsed.dsp.crossfeed_pct, 100.0);
+        assert_eq!(parsed.dsp.balance, 1.0);
+        assert_eq!(parsed.crossfade_secs, 8.0);
+        assert_eq!(parsed.dsp.dither_bits, 0);
         assert_eq!(parsed.dsp.bands_db, [0.0; BAND_COUNT]);
         assert!(parsed.custom_presets.is_empty());
     }

@@ -72,6 +72,31 @@ pub struct TrackMeta {
     pub artist: String,
     pub album: String,
     pub artwork: Option<Arc<[u8]>>,
+    pub replaygain_track_gain_db: Option<f32>,
+    pub replaygain_album_gain_db: Option<f32>,
+    pub replaygain_track_peak: Option<f32>,
+}
+
+/// Compute linear gain multiplier and active dB for ReplayGain (0=Off, 1=Track, 2=Album)
+/// with peak headroom protection so ReplayGain never introduces digital clipping.
+pub fn effective_replay_gain(meta: &TrackMeta, mode: u8) -> (f32, Option<f32>) {
+    let gain_db = match mode {
+        1 => meta.replaygain_track_gain_db.or(meta.replaygain_album_gain_db),
+        2 => meta.replaygain_album_gain_db.or(meta.replaygain_track_gain_db),
+        _ => None,
+    };
+    let Some(db) = gain_db else {
+        return (1.0, None);
+    };
+    let clamped_db = db.clamp(-18.0, 12.0);
+    let mut lin = 10.0_f32.powf(clamped_db / 20.0);
+    if let Some(peak) = meta.replaygain_track_peak {
+        if peak.is_finite() && peak > 0.01 && lin * peak > 0.99 {
+            lin = 0.99 / peak;
+        }
+    }
+    let eff_db = 20.0 * lin.max(1e-4).log10();
+    (lin, Some(eff_db))
 }
 
 pub fn list_output_devices() -> Vec<String> {
@@ -111,6 +136,7 @@ pub struct PlaybackInfo {
     pub album: String,
     pub peak_l: f32,
     pub peak_r: f32,
+    pub replay_gain_db: Option<f32>,
 }
 
 pub const VIS_SAMPLES: usize = 256;
@@ -129,6 +155,12 @@ struct AudioState {
     volume: f32,
     speed: f32,
     pitch_semitones: f32,
+    replay_gain_mode: u8,
+    crossfade_secs: f32,
+    fade_out_tail: Vec<f32>,
+    fade_out_pos: usize,
+    fade_in_total: usize,
+    fade_in_pos: usize,
     finished: bool,
     dsp_params: DspParams,
     vis_ring: [f32; VIS_SAMPLES],
@@ -150,6 +182,12 @@ impl Default for AudioState {
             volume: 0.85,
             speed: 1.0,
             pitch_semitones: 0.0,
+            replay_gain_mode: 0,
+            crossfade_secs: 0.0,
+            fade_out_tail: Vec::new(),
+            fade_out_pos: 0,
+            fade_in_total: 0,
+            fade_in_pos: 0,
             finished: false,
             dsp_params: DspParams::default(),
             vis_ring: [0.0; VIS_SAMPLES],
@@ -412,6 +450,35 @@ impl Player {
         let _ = want_exclusive;
 
         let mut st = self.state.lock().unwrap();
+        // Capture smooth crossfade tail from outgoing track when crossfade is enabled
+        st.fade_out_tail.clear();
+        st.fade_out_pos = 0;
+        st.fade_in_total = 0;
+        st.fade_in_pos = 0;
+        if st.crossfade_secs > 0.05 && st.playing && !st.samples.is_empty() {
+            let fade_frames = ((st.crossfade_secs * st.sample_rate as f32) as usize)
+                .min(st.sample_rate as usize * 8);
+            let cur_frame = (st.frame_pos.max(0.0) as usize).min(st.samples.len() / 2);
+            let avail = (st.samples.len() / 2).saturating_sub(cur_frame);
+            let take_frames = fade_frames.min(avail);
+            if take_frames > 64 {
+                let (old_rg, _) = effective_replay_gain(&st.meta, st.replay_gain_mode);
+                let old_vol = st.volume * old_rg;
+                st.fade_out_tail.reserve(take_frames * 2);
+                for f in 0..take_frames {
+                    let idx = (cur_frame + f) * 2;
+                    let t = f as f32 / take_frames as f32;
+                    let gain = (1.0 - t).sqrt() * old_vol; // Equal-power fade-out
+                    let sl = st.samples[idx] * gain;
+                    let sr = st.samples[idx + 1] * gain;
+                    st.fade_out_tail.push(sl);
+                    st.fade_out_tail.push(sr);
+                }
+                st.fade_in_total = ((st.crossfade_secs * sample_rate as f32) as usize)
+                    .min(f32_samples.len() / 2);
+            }
+        }
+
         st.samples = f32_samples;
         st.sample_rate = sample_rate;
         st.bit_depth = bit_depth;
@@ -464,6 +531,14 @@ impl Player {
         self.state.lock().unwrap().pitch_semitones = semitones.clamp(-12.0, 12.0);
     }
 
+    pub fn set_replay_gain_mode(&self, mode: u8) {
+        self.state.lock().unwrap().replay_gain_mode = mode.min(2);
+    }
+
+    pub fn set_crossfade_secs(&self, secs: f32) {
+        self.state.lock().unwrap().crossfade_secs = secs.clamp(0.0, 8.0);
+    }
+
     pub fn set_dsp(&self, params: DspParams) {
         self.state.lock().unwrap().dsp_params = params;
     }
@@ -476,6 +551,10 @@ impl Player {
         }
         let target = (secs * st.sample_rate as f64).clamp(0.0, total_frames.saturating_sub(1) as f64);
         st.frame_pos = target;
+        st.fade_out_tail.clear();
+        st.fade_out_pos = 0;
+        st.fade_in_total = 0;
+        st.fade_in_pos = 0;
         st.finished = false;
 
         #[cfg(windows)]
@@ -492,6 +571,7 @@ impl Player {
         let mut finished = st.finished;
         let mut output_mode = "Shared mode (cpal)".to_string();
         let mut is_exclusive_active = false;
+        let (_, replay_gain_db) = effective_replay_gain(&st.meta, st.replay_gain_mode);
 
         let mut peak_l = st.peak_l;
         let mut peak_r = st.peak_r;
@@ -525,6 +605,7 @@ impl Player {
             album: st.meta.album.clone(),
             peak_l,
             peak_r,
+            replay_gain_db,
         }
     }
 
@@ -609,9 +690,13 @@ fn fill_buffer(
     let src_rate = st.sample_rate;
     let speed = st.speed;
     let pitch = st.pitch_semitones;
-    let volume = st.volume;
+    let (rg_lin, _) = effective_replay_gain(&st.meta, st.replay_gain_mode);
+    let volume = st.volume * rg_lin;
     let mut pos = st.frame_pos;
     let mut vis_write = st.vis_write;
+    let mut fade_out_pos = st.fade_out_pos;
+    let mut fade_in_pos = st.fade_in_pos;
+    let fade_in_total = st.fade_in_total;
     let mut block_peak_l = 0.0_f32;
     let mut block_peak_r = 0.0_f32;
     let mut ended = false;
@@ -624,7 +709,22 @@ fn fill_buffer(
             break;
         };
 
-        let (dl, dr) = dsp.process_frame(raw_l * volume, raw_r * volume);
+        let in_gain = if fade_in_total > 0 && fade_in_pos < fade_in_total {
+            let t = fade_in_pos as f32 / fade_in_total as f32;
+            fade_in_pos += 1;
+            t.sqrt() // Equal-power fade-in
+        } else {
+            1.0
+        };
+        let mut mix_l = raw_l * volume * in_gain;
+        let mut mix_r = raw_r * volume * in_gain;
+        if fade_out_pos + 1 < st.fade_out_tail.len() {
+            mix_l += st.fade_out_tail[fade_out_pos];
+            mix_r += st.fade_out_tail[fade_out_pos + 1];
+            fade_out_pos += 2;
+        }
+
+        let (dl, dr) = dsp.process_frame(mix_l, mix_r);
         block_peak_l = block_peak_l.max(dl.abs());
         block_peak_r = block_peak_r.max(dr.abs());
         let mono = (dl + dr) * 0.5;
@@ -644,6 +744,12 @@ fn fill_buffer(
 
     st.frame_pos = pos;
     st.vis_write = vis_write;
+    st.fade_out_pos = fade_out_pos;
+    st.fade_in_pos = fade_in_pos;
+    if fade_out_pos >= st.fade_out_tail.len() {
+        st.fade_out_tail.clear();
+        st.fade_out_pos = 0;
+    }
     st.peak_l = block_peak_l;
     st.peak_r = block_peak_r;
     if ended {
@@ -654,6 +760,18 @@ fn fill_buffer(
         st.peak_r = 0.0;
         shifter.reset();
     }
+}
+
+/// Parse ReplayGain tag values like `-6.42 dB` or `0.987123`.
+fn parse_rg_f32(raw: &str) -> Option<f32> {
+    let cleaned = raw
+        .trim()
+        .trim_end_matches("dB")
+        .trim_end_matches("db")
+        .trim_end_matches("DB")
+        .trim()
+        .replace(',', ".");
+    cleaned.parse::<f32>().ok().filter(|v| v.is_finite())
 }
 
 /// Look for common album cover image files beside an audio file.
@@ -729,7 +847,16 @@ pub fn decode_track(path: &Path) -> Result<(RawPcm, u32, usize, TrackMeta), Stri
                 Some(StandardTagKey::Album) if meta.album.is_empty() => {
                     meta.album = tag.value.to_string();
                 }
-                _ => {}
+                _ => {
+                    let key_up = tag.key.to_ascii_uppercase();
+                    if key_up.contains("REPLAYGAIN_TRACK_GAIN") && meta.replaygain_track_gain_db.is_none() {
+                        meta.replaygain_track_gain_db = parse_rg_f32(&tag.value.to_string());
+                    } else if key_up.contains("REPLAYGAIN_ALBUM_GAIN") && meta.replaygain_album_gain_db.is_none() {
+                        meta.replaygain_album_gain_db = parse_rg_f32(&tag.value.to_string());
+                    } else if key_up.contains("REPLAYGAIN_TRACK_PEAK") && meta.replaygain_track_peak.is_none() {
+                        meta.replaygain_track_peak = parse_rg_f32(&tag.value.to_string());
+                    }
+                }
             }
         }
         if meta.artwork.is_none() {
@@ -1061,5 +1188,51 @@ mod tests {
             guard.peak_r
         );
         assert!(guard.peak_l > guard.peak_r * 2.0);
+    }
+
+    #[test]
+    fn replay_gain_parses_and_guards_headroom() {
+        assert_eq!(parse_rg_f32("-6.0 dB"), Some(-6.0));
+        assert_eq!(parse_rg_f32("+3,5 DB"), Some(3.5));
+
+        let meta = TrackMeta {
+            replaygain_track_gain_db: Some(6.0),
+            replaygain_album_gain_db: Some(-6.0),
+            replaygain_track_peak: Some(0.90),
+            ..Default::default()
+        };
+        // Off returns unity
+        assert_eq!(effective_replay_gain(&meta, 0), (1.0, None));
+        // Track +6 dB (~2.0x) with peak 0.90 is guarded to 0.99 / 0.90 = 1.1x to prevent clipping
+        let (lin_track, db_track) = effective_replay_gain(&meta, 1);
+        assert!((lin_track - (0.99 / 0.90)).abs() < 1e-4);
+        assert!(db_track.unwrap() < 1.5);
+        // Album -6 dB (~0.501x)
+        let (lin_album, _) = effective_replay_gain(&meta, 2);
+        assert!((lin_album - 10.0_f32.powf(-6.0 / 20.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn crossfade_blends_fade_out_tail_with_new_track() {
+        let mut st = AudioState::default();
+        st.sample_rate = 48_000;
+        st.playing = true;
+        st.volume = 1.0;
+        st.dsp_params.eq_enabled = false;
+        st.samples = vec![0.4; 256 * 2];
+        st.fade_out_tail = vec![0.3; 128 * 2];
+        st.fade_in_total = 128;
+
+        let state = Arc::new(Mutex::new(st));
+        let mut dsp = DspEngine::new(48_000);
+        let mut shifter = TimePitchShifter::new();
+        let mut out = vec![0.0_f32; 128 * 2];
+
+        fill_buffer(&mut out, 2, 48_000, &state, &mut dsp, &mut shifter);
+        // First sample should start with outgoing tail (0.3) + 0 fade-in
+        assert!((out[0] - 0.3).abs() < 0.05, "got {}", out[0]);
+        // Midpoint blends both incoming and outgoing cleanly
+        assert!(out[128] > 0.45 && out[128] <= 0.75, "got {}", out[128]);
+        assert!(state.lock().unwrap().fade_out_tail.is_empty());
     }
 }

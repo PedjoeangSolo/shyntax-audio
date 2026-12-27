@@ -2,7 +2,9 @@
 
 mod audio;
 mod dsp;
+mod lan_remote;
 mod lyrics;
+mod os_integration;
 mod playlist;
 mod settings;
 mod stretch;
@@ -14,15 +16,18 @@ use audio::{
     VIS_SAMPLES,
 };
 use dsp::{
-    expand_10_to_31, export_graphic_eq, parse_db_input, parse_graphic_eq,
-    recommended_auto_preamp_db, DspParams, BAND_COUNT, EQ_LABELS, PRESETS, TEN_BAND_INDICES,
-    TEN_BAND_LABELS,
+    expand_10_to_31, export_graphic_eq, export_parametric_eq, export_profile_json,
+    import_profile_json, parse_db_input, parse_graphic_eq, parse_parametric_eq,
+    recommended_auto_preamp_db, DspParams, PeqBand, BAND_COUNT, EQ_LABELS, PEQ_MAX_BANDS, PRESETS,
+    TEN_BAND_INDICES, TEN_BAND_LABELS,
 };
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Layout, Pos2, Rect, RichText, ScrollArea, Sense, Slider,
     Stroke, StrokeKind, Vec2,
 };
+use lan_remote::{LanRemoteServer, RemoteCommand, RemoteSnapshot};
 use lyrics::LyricLine;
+use os_integration::{OsBridge, OsEvent};
 use settings::{sanitize_preset_name, AppSettings};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -56,6 +61,9 @@ enum LibraryFilter {
     Favorites,
     Folders,
     Queue,
+    Recent,
+    MostPlayed,
+    Playlists,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -128,10 +136,16 @@ fn glass_card_frame(highlighted: bool, margin: f32) -> egui::Frame {
 }
 
 fn main() -> eframe::Result<()> {
+    let icon = egui::IconData {
+        rgba: os_integration::build_app_icon_rgba(64),
+        width: 64,
+        height: 64,
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1200.0, 760.0])
-            .with_min_inner_size([840.0, 560.0])
+            .with_inner_size([1240.0, 780.0])
+            .with_min_inner_size([860.0, 580.0])
+            .with_icon(icon)
             .with_title("SHYNTAX AUDIO"),
         ..Default::default()
     };
@@ -140,7 +154,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| {
             apply_theme(&cc.egui_ctx);
-            Ok(Box::new(ShyntaxApp::new()))
+            Ok(Box::new(ShyntaxApp::new_with_cc(cc)))
         }),
     )
 }
@@ -178,6 +192,8 @@ struct ShyntaxApp {
     volume: f32,
     speed: f32,
     pitch_semitones: f32,
+    replay_gain_mode: u8,
+    crossfade_secs: f32,
     dsp: DspParams,
     band_view_31: bool,
     selected_preset: String,
@@ -194,6 +210,7 @@ struct ShyntaxApp {
     pre_mute_volume: f32,
     lyrics_source: Option<String>,
     lyrics_lines: Vec<LyricLine>,
+    lyrics_offset_secs: f64,
     show_lyrics: bool,
     last_active_lyric: Option<usize>,
     lyrics_status: String,
@@ -205,6 +222,10 @@ struct ShyntaxApp {
     shuffle: bool,
     repeat_mode: u8, // 0=Off, 1=All, 2=One
     favorites: Vec<String>,
+    recent_paths: Vec<String>,
+    play_counts: Vec<(String, u32)>,
+    named_playlists: Vec<String>,
+    new_playlist_name: String,
     library_filter: LibraryFilter,
     library_sort: LibrarySort,
     selected_folder: Option<String>,
@@ -219,22 +240,37 @@ struct ShyntaxApp {
     numeric_edit_buffer: String,
     numeric_edit_just_opened: bool,
     focused_eq_band: usize,
-    // Live A/B EQ comparison & AutoEQ GraphicEQ import/export
+    // Live A/B EQ comparison, Parametric EQ editor, & AutoEQ/JSON Profile I/O
     eq_slot: EqCompareSlot,
     eq_slot_a: ([f32; BAND_COUNT], f32),
     eq_slot_b: ([f32; BAND_COUNT], f32),
+    show_peq_editor: bool,
     show_graphic_eq_io: bool,
     graphic_eq_text: String,
+    // Windows OS integration & LAN Remote Control server
+    minimize_to_tray: bool,
+    allow_close: bool,
+    lan_remote_enabled: bool,
+    lan_remote_port: u16,
+    lan_remote: Option<LanRemoteServer>,
+    os_bridge: OsBridge,
 }
 
 impl ShyntaxApp {
-    fn new() -> Self {
+    fn new_with_cc(cc: &eframe::CreationContext<'_>) -> Self {
+        let os_bridge = OsBridge::new(cc);
+        Self::build(os_bridge)
+    }
+
+    fn build(os_bridge: OsBridge) -> Self {
         let loaded = settings::load();
         let output_devices = audio::list_output_devices();
         let player = Player::new();
         player.set_volume(loaded.volume);
         player.set_speed(loaded.speed);
         player.set_pitch_semitones(loaded.pitch_semitones);
+        player.set_replay_gain_mode(loaded.replay_gain_mode);
+        player.set_crossfade_secs(loaded.crossfade_secs);
         player.set_dsp(loaded.dsp.clone());
         let mut dev_err = None;
         if !loaded.output_device.is_empty() {
@@ -258,6 +294,17 @@ impl ShyntaxApp {
             Vec::new()
         };
 
+        let mut lan_remote = None;
+        let mut lan_remote_enabled = loaded.lan_remote_enabled;
+        if lan_remote_enabled {
+            match LanRemoteServer::start(loaded.lan_remote_port) {
+                Ok(srv) => lan_remote = Some(srv),
+                Err(_) => lan_remote_enabled = false,
+            }
+        }
+
+        let named_playlists = playlist::list_named_playlists_in(&playlist::playlists_dir());
+
         let status = match (bp_err.or(dev_err), &player.output_error) {
             (Some(err), _) => format!("Audio setup warning: {err}"),
             (None, Some(err)) => format!("Audio output unavailable: {err}"),
@@ -280,6 +327,8 @@ impl ShyntaxApp {
             volume: loaded.volume,
             speed: loaded.speed,
             pitch_semitones: loaded.pitch_semitones,
+            replay_gain_mode: loaded.replay_gain_mode,
+            crossfade_secs: loaded.crossfade_secs,
             dsp: loaded.dsp,
             band_view_31: loaded.band_view_31,
             selected_preset: loaded.selected_preset,
@@ -296,6 +345,7 @@ impl ShyntaxApp {
             pre_mute_volume,
             lyrics_source: None,
             lyrics_lines: Vec::new(),
+            lyrics_offset_secs: 0.0,
             show_lyrics: true,
             last_active_lyric: None,
             lyrics_status: String::new(),
@@ -307,6 +357,10 @@ impl ShyntaxApp {
             shuffle: loaded.shuffle,
             repeat_mode: loaded.repeat_mode,
             favorites: loaded.favorites,
+            recent_paths: loaded.recent_paths,
+            play_counts: loaded.play_counts,
+            named_playlists,
+            new_playlist_name: String::new(),
             library_filter: LibraryFilter::All,
             library_sort: LibrarySort::TitleAsc,
             selected_folder: None,
@@ -323,8 +377,15 @@ impl ShyntaxApp {
             eq_slot: EqCompareSlot::A,
             eq_slot_a: init_slot,
             eq_slot_b: ([0.0; BAND_COUNT], 0.0),
+            show_peq_editor: false,
             show_graphic_eq_io: false,
             graphic_eq_text,
+            minimize_to_tray: loaded.minimize_to_tray,
+            allow_close: false,
+            lan_remote_enabled,
+            lan_remote_port: loaded.lan_remote_port,
+            lan_remote,
+            os_bridge,
         }
     }
 
@@ -339,7 +400,14 @@ impl ShyntaxApp {
             output_device: self.output_device.clone(),
             shuffle: self.shuffle,
             repeat_mode: self.repeat_mode,
+            replay_gain_mode: self.replay_gain_mode,
+            crossfade_secs: self.crossfade_secs,
+            minimize_to_tray: self.minimize_to_tray,
+            lan_remote_enabled: self.lan_remote_enabled,
+            lan_remote_port: self.lan_remote_port,
             favorites: self.favorites.clone(),
+            recent_paths: self.recent_paths.clone(),
+            play_counts: self.play_counts.clone(),
             selected_preset: self.selected_preset.clone(),
             dsp: self.dsp.clone(),
             custom_presets: self.custom_presets.clone(),
@@ -363,6 +431,47 @@ impl ShyntaxApp {
         self.cover_track_path = None;
         self.status = format!("Ditemukan {} lagu audio", self.tracks.len());
         self.persist_settings();
+    }
+
+    fn open_paths_or_playlists(&mut self, paths: Vec<PathBuf>) {
+        let mut first_new: Option<usize> = None;
+        let mut added = 0usize;
+        for path in paths {
+            if path.is_dir() {
+                self.folder_input = path.to_string_lossy().into_owned();
+                self.scan();
+                return;
+            }
+            if matches!(
+                path.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .as_deref(),
+                Some("m3u" | "m3u8")
+            ) {
+                self.load_playlist_file(&path);
+                return;
+            }
+            if !is_supported_audio(&path) {
+                continue;
+            }
+            let idx = if let Some(existing) = self.tracks.iter().position(|t| t.path == path) {
+                existing
+            } else {
+                self.tracks.push(track_from_path(path));
+                added += 1;
+                self.tracks.len() - 1
+            };
+            if first_new.is_none() {
+                first_new = Some(idx);
+            }
+        }
+        if let Some(idx) = first_new {
+            self.play_index(idx);
+            if added > 1 {
+                self.status = format!("Menambahkan {added} lagu audio");
+            }
+        }
     }
 
     fn load_playlist_file(&mut self, path: &std::path::Path) {
@@ -394,6 +503,25 @@ impl ShyntaxApp {
                 self.status = err;
             }
         }
+    }
+
+    fn record_track_played(&mut self, path_key: &str) {
+        self.recent_paths.retain(|p| p != path_key);
+        self.recent_paths.insert(0, path_key.to_string());
+        self.recent_paths.truncate(40);
+        if let Some(entry) = self.play_counts.iter_mut().find(|(p, _)| p == path_key) {
+            entry.1 = entry.1.saturating_add(1);
+        } else {
+            self.play_counts.push((path_key.to_string(), 1));
+        }
+    }
+
+    fn play_count_for(&self, path_key: &str) -> u32 {
+        self.play_counts
+            .iter()
+            .find(|(p, _)| p == path_key)
+            .map(|(_, c)| *c)
+            .unwrap_or(0)
     }
 
     fn sync_cover_texture(&mut self, ctx: &egui::Context) {
@@ -428,22 +556,55 @@ impl ShyntaxApp {
 
     fn filtered_track_indices(&self) -> Vec<usize> {
         let needle = self.search.trim().to_lowercase();
+        let matches_search = |t: &Track| -> bool {
+            needle.is_empty()
+                || t.title.to_lowercase().contains(&needle)
+                || t.ext.to_lowercase().contains(&needle)
+                || t.folder.to_lowercase().contains(&needle)
+        };
+
         let mut indices: Vec<usize> = match self.library_filter {
             LibraryFilter::Queue => self
                 .queue
                 .iter()
                 .copied()
-                .filter(|&idx| idx < self.tracks.len())
-                .filter(|&idx| {
-                    if needle.is_empty() {
-                        return true;
-                    }
-                    let t = &self.tracks[idx];
-                    t.title.to_lowercase().contains(&needle)
-                        || t.ext.to_lowercase().contains(&needle)
-                        || t.folder.to_lowercase().contains(&needle)
-                })
+                .filter(|&idx| idx < self.tracks.len() && matches_search(&self.tracks[idx]))
                 .collect(),
+            LibraryFilter::Recent => self
+                .recent_paths
+                .iter()
+                .filter_map(|p| {
+                    self.tracks
+                        .iter()
+                        .position(|t| t.path.to_string_lossy() == p.as_str())
+                })
+                .filter(|&idx| matches_search(&self.tracks[idx]))
+                .collect(),
+            LibraryFilter::MostPlayed => {
+                let mut pairs: Vec<(usize, u32)> = self
+                    .tracks
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, t)| {
+                        let c = self.play_count_for(&t.path.to_string_lossy());
+                        if c > 0 && matches_search(t) {
+                            Some((i, c))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                pairs.sort_by(|a, b| {
+                    b.1.cmp(&a.1).then_with(|| {
+                        self.tracks[a.0]
+                            .title
+                            .to_lowercase()
+                            .cmp(&self.tracks[b.0].title.to_lowercase())
+                    })
+                });
+                pairs.into_iter().map(|(i, _)| i).collect()
+            }
+            LibraryFilter::Playlists => Vec::new(),
             _ => self
                 .tracks
                 .iter()
@@ -462,21 +623,17 @@ impl ShyntaxApp {
                             }
                         }
                     }
-                    if !needle.is_empty()
-                        && !track.title.to_lowercase().contains(&needle)
-                        && !track.ext.to_lowercase().contains(&needle)
-                        && !track.folder.to_lowercase().contains(&needle)
-                    {
-                        return false;
-                    }
-                    true
+                    matches_search(track)
                 })
                 .map(|(i, _)| i)
                 .collect(),
         };
 
-        // Keep queue in explicit playback order; sort other library views.
-        if self.library_filter != LibraryFilter::Queue {
+        // Preserve explicit order for Queue, Recent, and MostPlayed; sort others.
+        if matches!(
+            self.library_filter,
+            LibraryFilter::All | LibraryFilter::Favorites | LibraryFilter::Folders
+        ) {
             indices.sort_by(|&a, &b| {
                 let ta = &self.tracks[a];
                 let tb = &self.tracks[b];
@@ -532,7 +689,6 @@ impl ShyntaxApp {
         if self.eq_slot == target {
             return false;
         }
-        // Snapshot current active slot before switching
         match self.eq_slot {
             EqCompareSlot::A => self.eq_slot_a = (self.dsp.bands_db, self.dsp.preamp_db),
             EqCompareSlot::B => self.eq_slot_b = (self.dsp.bands_db, self.dsp.preamp_db),
@@ -565,9 +721,42 @@ impl ShyntaxApp {
         }
     }
 
+    /// Unified smart importer: auto-detects Shyntax JSON Profile, AutoEQ ParametricEQ, or GraphicEQ.
     fn apply_graphic_eq_import(&mut self) -> Result<(), String> {
-        let Some(bands) = parse_graphic_eq(&self.graphic_eq_text) else {
-            return Err("Format GraphicEQ tidak valid. Contoh: GraphicEQ: 32 3.0; 1k -1.5; 16k 2.0".to_string());
+        let raw = self.graphic_eq_text.trim();
+        if raw.starts_with('{') {
+            let (name, imported) = import_profile_json(raw)?;
+            self.dsp = imported;
+            self.selected_preset = name.clone();
+            self.numeric_edit_target = None;
+            self.sync_dsp();
+            self.status = format!("Profil JSON '{name}' diterapkan (Android ↔ Windows)");
+            return Ok(());
+        }
+        if let Some((preamp, peq_bands)) = parse_parametric_eq(raw) {
+            if let Some(p) = preamp {
+                self.dsp.preamp_db = p;
+            }
+            if !peq_bands.is_empty() {
+                self.dsp.peq_bands = peq_bands;
+                self.dsp.peq_enabled = true;
+                self.show_peq_editor = true;
+            }
+            self.dsp.eq_enabled = true;
+            self.selected_preset = "AutoEQ PEQ".to_string();
+            self.numeric_edit_target = None;
+            self.sync_dsp();
+            self.status = format!(
+                "Profil ParametricEQ AutoEQ diterapkan ({} filter)",
+                self.dsp.peq_bands.len()
+            );
+            return Ok(());
+        }
+        let Some(bands) = parse_graphic_eq(raw) else {
+            return Err(
+                "Format tidak dikenali. Gunakan GraphicEQ, ParametricEQ AutoEQ, atau JSON Profil Shyntax."
+                    .to_string(),
+            );
         };
         self.dsp.bands_db = bands;
         self.dsp.eq_enabled = true;
@@ -576,6 +765,120 @@ impl ShyntaxApp {
         self.sync_dsp();
         self.status = "Profil AutoEQ / GraphicEQ diterapkan ke 31 band".to_string();
         Ok(())
+    }
+
+    fn apply_preset_by_name(&mut self, name: &str) -> bool {
+        if let Some((pname, curve)) = PRESETS.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            self.dsp.bands_db = expand_10_to_31(curve);
+            self.selected_preset = (*pname).to_string();
+            self.numeric_edit_target = None;
+            self.sync_dsp();
+            self.status = format!("Preset EQ: {pname}");
+            return true;
+        }
+        if let Some((cname, bands)) = self
+            .custom_presets
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .cloned()
+        {
+            self.dsp.bands_db = bands;
+            self.selected_preset = cname.clone();
+            self.numeric_edit_target = None;
+            self.sync_dsp();
+            self.status = format!("Preset EQ: {cname}");
+            return true;
+        }
+        false
+    }
+
+    fn toggle_lan_remote(&mut self, enable: bool) {
+        if enable {
+            match LanRemoteServer::start(self.lan_remote_port) {
+                Ok(srv) => {
+                    let url = srv.local_url.clone();
+                    self.lan_remote = Some(srv);
+                    self.lan_remote_enabled = true;
+                    self.status = format!("Remote LAN aktif di {url}");
+                }
+                Err(err) => {
+                    self.lan_remote = None;
+                    self.lan_remote_enabled = false;
+                    self.status = err;
+                }
+            }
+        } else {
+            self.lan_remote = None;
+            self.lan_remote_enabled = false;
+            self.status = "Remote Control LAN dimatikan".to_string();
+        }
+        self.persist_settings();
+    }
+
+    fn apply_remote_command(&mut self, cmd: RemoteCommand) {
+        match cmd {
+            RemoteCommand::TogglePlay => self.toggle_play(),
+            RemoteCommand::Next => self.play_next(),
+            RemoteCommand::Prev => self.play_prev(),
+            RemoteCommand::SetVolume(v) => {
+                self.volume = v.clamp(0.0, 1.0);
+                self.player.set_volume(self.volume);
+            }
+            RemoteCommand::Seek(s) => {
+                if self.current_index.is_some() {
+                    self.player.seek_secs(s);
+                }
+            }
+            RemoteCommand::SelectPreset(name) => {
+                if self.apply_preset_by_name(&name) {
+                    self.persist_settings();
+                }
+            }
+            RemoteCommand::ToggleEq => {
+                self.dsp.eq_enabled = !self.dsp.eq_enabled;
+                self.sync_dsp();
+                self.persist_settings();
+            }
+        }
+    }
+
+    fn apply_os_event(&mut self, ctx: &egui::Context, ev: OsEvent) {
+        match ev {
+            OsEvent::TogglePlay => self.toggle_play(),
+            OsEvent::Play => {
+                if self.current_index.is_none() && !self.tracks.is_empty() {
+                    self.play_index(0);
+                } else {
+                    self.player.set_playing(true);
+                }
+            }
+            OsEvent::Pause => self.player.set_playing(false),
+            OsEvent::Stop => {
+                self.player.set_playing(false);
+                self.player.seek_secs(0.0);
+            }
+            OsEvent::Next => self.play_next(),
+            OsEvent::Prev => self.play_prev(),
+            OsEvent::ToggleMute => {
+                if self.volume > 0.001 {
+                    self.pre_mute_volume = self.volume;
+                    self.volume = 0.0;
+                } else {
+                    self.volume = self.pre_mute_volume.max(0.5);
+                }
+                self.player.set_volume(self.volume);
+            }
+            OsEvent::ShowWindow => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            OsEvent::Quit => {
+                self.allow_close = true;
+                self.persist_settings();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
     }
 
     fn play_index(&mut self, idx: usize) {
@@ -589,7 +892,12 @@ impl ShyntaxApp {
                 self.player.set_volume(self.volume);
                 self.player.set_speed(self.speed);
                 self.player.set_pitch_semitones(self.pitch_semitones);
+                self.player.set_replay_gain_mode(self.replay_gain_mode);
+                self.player.set_crossfade_secs(self.crossfade_secs);
                 self.player.set_dsp(self.dsp.clone());
+                let path_key = track.path.to_string_lossy().into_owned();
+                self.record_track_played(&path_key);
+                self.persist_settings();
                 match lyrics::load_sidecar(&track.path) {
                     Some((name, lines)) => {
                         self.lyrics_source = Some(name);
@@ -600,6 +908,7 @@ impl ShyntaxApp {
                         self.lyrics_lines.clear();
                     }
                 }
+                self.lyrics_offset_secs = 0.0;
                 self.last_active_lyric = None;
                 self.lyrics_status.clear();
                 self.lyrics_rx = None;
@@ -1039,15 +1348,48 @@ impl ShyntaxApp {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("↻ Pindai").size(11.0).color(ICE_BLUE).strong(),
+                                    RichText::new("↻").size(12.0).color(ICE_BLUE).strong(),
                                 )
                                 .fill(CARD_BG)
                                 .stroke(border_glass())
                                 .corner_radius(CornerRadius::same(99)),
                             )
+                            .on_hover_text("Pindai ulang folder musik")
                             .clicked()
                         {
                             self.scan();
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("📂 Buka").size(10.5).color(ICE_BLUE).strong(),
+                                )
+                                .fill(CARD_BG)
+                                .stroke(border_glass())
+                                .corner_radius(CornerRadius::same(99)),
+                            )
+                            .on_hover_text("Buka file audio atau playlist .m3u/.m3u8")
+                            .clicked()
+                        {
+                            if let Some(files) = os_integration::pick_audio_or_playlist_files() {
+                                self.open_paths_or_playlists(files);
+                            }
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("📁 Folder").size(10.5).color(ON_ICE).strong(),
+                                )
+                                .fill(ICE_BLUE)
+                                .corner_radius(CornerRadius::same(99)),
+                            )
+                            .on_hover_text("Pilih folder musik dengan dialog Windows")
+                            .clicked()
+                        {
+                            if let Some(dir) = os_integration::pick_music_folder() {
+                                self.folder_input = dir.to_string_lossy().into_owned();
+                                self.scan();
+                            }
                         }
                     });
                 });
@@ -1064,7 +1406,7 @@ impl ShyntaxApp {
 
                 ui.add_space(7.0);
 
-                // 4 Glowing Filter Pills: Semua, Favorit, Folder, Antrean
+                // 7 Glowing Filter Pills: Semua, Favorit, Folder, Antrean, Riwayat, Top, Playlist
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                     let queue_label = if self.queue.is_empty() {
@@ -1077,11 +1419,14 @@ impl ShyntaxApp {
                         (LibraryFilter::Favorites, "★ Favorit".to_string()),
                         (LibraryFilter::Folders, "Folder".to_string()),
                         (LibraryFilter::Queue, queue_label),
+                        (LibraryFilter::Recent, "Riwayat".to_string()),
+                        (LibraryFilter::MostPlayed, "Top".to_string()),
+                        (LibraryFilter::Playlists, "Playlist".to_string()),
                     ] {
                         let sel = self.library_filter == mode;
                         let btn = egui::Button::new(
                             RichText::new(label)
-                                .size(11.0)
+                                .size(10.5)
                                 .strong()
                                 .color(if sel { ON_ICE } else { Color32::WHITE }),
                         )
@@ -1090,11 +1435,182 @@ impl ShyntaxApp {
                         .corner_radius(CornerRadius::same(10));
                         if ui.add(btn).clicked() {
                             self.library_filter = mode;
+                            if mode == LibraryFilter::Playlists {
+                                self.named_playlists =
+                                    playlist::list_named_playlists_in(&playlist::playlists_dir());
+                            }
                         }
                     }
                 });
 
                 ui.add_space(6.0);
+
+                // Multi-Playlist Manager panel when Playlists tab is active
+                if self.library_filter == LibraryFilter::Playlists {
+                    glass_card_frame(false, 10.0).show(ui, |ui| {
+                        ui.label(
+                            RichText::new("MULTI-PLAYLIST MANAGER")
+                                .color(ICE_BLUE)
+                                .strong()
+                                .size(10.5),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.new_playlist_name)
+                                    .desired_width(145.0)
+                                    .hint_text("Nama playlist baru…"),
+                            );
+                            if ui
+                                .add_enabled(
+                                    !self.tracks.is_empty() && !self.new_playlist_name.trim().is_empty(),
+                                    egui::Button::new(
+                                        RichText::new("+ Buat").color(ON_ICE).strong().size(10.5),
+                                    )
+                                    .fill(ICE_BLUE)
+                                    .corner_radius(CornerRadius::same(8)),
+                                )
+                                .clicked()
+                            {
+                                let paths: Vec<PathBuf> =
+                                    self.tracks.iter().map(|t| t.path.clone()).collect();
+                                let dir = playlist::playlists_dir();
+                                match playlist::save_named_playlist_in(
+                                    &dir,
+                                    &self.new_playlist_name,
+                                    &paths,
+                                ) {
+                                    Ok(_) => {
+                                        let saved = playlist::sanitize_playlist_name(
+                                            &self.new_playlist_name,
+                                        );
+                                        self.status = format!(
+                                            "Playlist '{saved}' dibuat ({} lagu)",
+                                            paths.len()
+                                        );
+                                        self.new_playlist_name.clear();
+                                        self.named_playlists =
+                                            playlist::list_named_playlists_in(&dir);
+                                    }
+                                    Err(e) => self.status = e,
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    let mut load_pl: Option<String> = None;
+                    let mut del_pl: Option<String> = None;
+                    let mut append_cur_pl: Option<String> = None;
+                    ScrollArea::vertical()
+                        .id_salt("named_playlists_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if self.named_playlists.is_empty() {
+                                ui.label(
+                                    RichText::new(
+                                        "Belum ada playlist tersimpan. Ketik nama di atas lalu klik + Buat.",
+                                    )
+                                    .color(MUTED)
+                                    .size(11.5),
+                                );
+                                return;
+                            }
+                            for name in &self.named_playlists {
+                                glass_card_frame(false, 9.0).show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(name)
+                                                .color(Color32::WHITE)
+                                                .strong()
+                                                .size(12.5),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("×").color(DANGER).size(12.0),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .on_hover_text("Hapus playlist")
+                                                .clicked()
+                                            {
+                                                del_pl = Some(name.clone());
+                                            }
+                                            if self.current_index.is_some()
+                                                && ui
+                                                    .small_button("+Lagu")
+                                                    .on_hover_text("Tambah lagu aktif ke playlist ini")
+                                                    .clicked()
+                                            {
+                                                append_cur_pl = Some(name.clone());
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("Muat")
+                                                            .color(ICE_BLUE)
+                                                            .size(10.5)
+                                                            .strong(),
+                                                    )
+                                                    .fill(CARD_RAISED)
+                                                    .stroke(border_glass())
+                                                    .corner_radius(CornerRadius::same(7)),
+                                                )
+                                                .clicked()
+                                            {
+                                                load_pl = Some(name.clone());
+                                            }
+                                        });
+                                    });
+                                });
+                                ui.add_space(5.0);
+                            }
+                        });
+                    let dir = playlist::playlists_dir();
+                    if let Some(name) = load_pl {
+                        match playlist::load_named_playlist_in(&dir, &name) {
+                            Ok(paths) if !paths.is_empty() => {
+                                self.tracks = paths
+                                    .into_iter()
+                                    .filter(|p| is_supported_audio(p))
+                                    .map(track_from_path)
+                                    .collect();
+                                self.current_index = None;
+                                self.queue.clear();
+                                self.library_filter = LibraryFilter::All;
+                                self.status = format!(
+                                    "Memuat playlist '{name}' ({} lagu)",
+                                    self.tracks.len()
+                                );
+                            }
+                            Ok(_) => self.status = format!("Playlist '{name}' kosong"),
+                            Err(e) => self.status = e,
+                        }
+                    }
+                    if let Some(name) = append_cur_pl {
+                        if let Some(track) = self.current_index.and_then(|i| self.tracks.get(i)) {
+                            match playlist::append_to_named_playlist_in(&dir, &name, &track.path) {
+                                Ok(n) => {
+                                    self.status = format!(
+                                        "Ditambahkan '{}' ke '{name}' ({n} lagu)",
+                                        track.title
+                                    );
+                                }
+                                Err(e) => self.status = e,
+                            }
+                        }
+                    }
+                    if let Some(name) = del_pl {
+                        if let Err(e) = playlist::delete_named_playlist_in(&dir, &name) {
+                            self.status = e;
+                        } else {
+                            self.named_playlists = playlist::list_named_playlists_in(&dir);
+                            self.status = format!("Playlist '{name}' dihapus");
+                        }
+                    }
+                    return;
+                }
 
                 // Sort & Playlist / Queue Action Strip
                 ui.horizontal(|ui| {
@@ -1119,6 +1635,18 @@ impl ShyntaxApp {
                                 self.clear_queue();
                             }
                         });
+                    } else if self.library_filter == LibraryFilter::Recent {
+                        ui.label(
+                            RichText::new("Baru saja diputar")
+                                .color(MUTED)
+                                .size(10.5),
+                        );
+                    } else if self.library_filter == LibraryFilter::MostPlayed {
+                        ui.label(
+                            RichText::new("Paling sering diputar")
+                                .color(MUTED)
+                                .size(10.5),
+                        );
                     } else {
                         if ui
                             .add(
@@ -1141,39 +1669,32 @@ impl ShyntaxApp {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
                                 .add_enabled(
-                                    !self.folder_input.trim().is_empty(),
-                                    egui::Button::new(RichText::new("Muat M3U").size(10.0))
+                                    !self.tracks.is_empty(),
+                                    egui::Button::new(RichText::new("💾 Simpan M3U").size(10.0))
                                         .fill(CARD_BG)
                                         .stroke(border_glass()),
                                 )
+                                .on_hover_text("Simpan daftar lagu saat ini ke file .m3u8")
                                 .clicked()
                             {
-                                let src = PathBuf::from(self.folder_input.trim())
-                                    .join("shyntax_playlist.m3u8");
-                                self.load_playlist_file(&src);
-                            }
-                            if ui
-                                .add_enabled(
-                                    !self.tracks.is_empty() && !self.folder_input.trim().is_empty(),
-                                    egui::Button::new(RichText::new("Simpan M3U").size(10.0))
-                                        .fill(CARD_BG)
-                                        .stroke(border_glass()),
-                                )
-                                .clicked()
-                            {
-                                let dest = PathBuf::from(self.folder_input.trim())
-                                    .join("shyntax_playlist.m3u8");
-                                let paths: Vec<PathBuf> =
-                                    self.tracks.iter().map(|t| t.path.clone()).collect();
-                                match playlist::save_m3u(&dest, &paths) {
-                                    Ok(()) => {
-                                        self.status = format!(
-                                            "Menyimpan {} lagu ke {}",
-                                            paths.len(),
-                                            dest.display()
-                                        );
+                                if let Some(dest) = os_integration::pick_save_file(
+                                    "Simpan Playlist M3U8 — SHYNTAX AUDIO",
+                                    "shyntax_playlist.m3u8",
+                                    "Playlist M3U8",
+                                    "m3u8",
+                                ) {
+                                    let paths: Vec<PathBuf> =
+                                        self.tracks.iter().map(|t| t.path.clone()).collect();
+                                    match playlist::save_m3u(&dest, &paths) {
+                                        Ok(()) => {
+                                            self.status = format!(
+                                                "Menyimpan {} lagu ke {}",
+                                                paths.len(),
+                                                dest.display()
+                                            );
+                                        }
+                                        Err(err) => self.status = err,
                                     }
-                                    Err(err) => self.status = err,
                                 }
                             }
                         });
@@ -1253,7 +1774,7 @@ impl ShyntaxApp {
                                 ui.add_space(4.0);
                                 ui.label(
                                     RichText::new(
-                                        "Seret folder/file audio ke jendela ini, atau atur folder musik di tab Pengaturan.",
+                                        "Klik 📁 Folder di atas, seret folder/file audio ke jendela ini, atau atur folder musik di Pengaturan.",
                                     )
                                     .color(MUTED)
                                     .size(11.5),
@@ -1271,6 +1792,12 @@ impl ShyntaxApp {
                                     LibraryFilter::Favorites => {
                                         "Belum ada lagu favorit. Klik bintang ☆ pada lagu untuk menandai."
                                     }
+                                    LibraryFilter::Recent => {
+                                        "Belum ada riwayat putar. Putar lagu untuk mencatat riwayat otomatis."
+                                    }
+                                    LibraryFilter::MostPlayed => {
+                                        "Statistik putar masih kosong. Mulai dengarkan musikmu!"
+                                    }
                                     _ => "Tidak ada lagu yang cocok dengan filter atau pencarian.",
                                 };
                                 ui.label(RichText::new(msg).color(MUTED).size(11.5));
@@ -1281,6 +1808,7 @@ impl ShyntaxApp {
                         for (pos_in_list, i) in visible_indices.into_iter().enumerate() {
                             let track = &self.tracks[i];
                             let path_key = track.path.to_string_lossy().into_owned();
+                            let play_cnt = self.play_count_for(&path_key);
                             let is_fav = self.favorites.iter().any(|f| f == &path_key);
                             let active = self.current_index == Some(i);
                             let is_queue_view = self.library_filter == LibraryFilter::Queue;
@@ -1335,13 +1863,15 @@ impl ShyntaxApp {
                                                 clicked = Some(i);
                                             }
                                             ui.horizontal(|ui| {
+                                                let meta_sub = if self.library_filter == LibraryFilter::MostPlayed && play_cnt > 0 {
+                                                    format!("×{play_cnt} diputar • {} • {}", track.ext, track.folder)
+                                                } else {
+                                                    format!("{} • {}", track.ext, track.folder)
+                                                };
                                                 ui.label(
-                                                    RichText::new(format!(
-                                                        "{} • {}",
-                                                        track.ext, track.folder
-                                                    ))
-                                                    .color(if active { ICE_GLOW } else { MUTED })
-                                                    .size(9.5),
+                                                    RichText::new(meta_sub)
+                                                        .color(if active { ICE_GLOW } else { MUTED })
+                                                        .size(9.5),
                                                 );
                                                 if active {
                                                     ui.add_space(4.0);
@@ -1689,6 +2219,21 @@ impl ShyntaxApp {
                                             .size(9.5),
                                     );
                                 });
+                            if let Some(rg_db) = info.replay_gain_db {
+                                egui::Frame::new()
+                                    .fill(CARD_RAISED)
+                                    .stroke(border_glass())
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(egui::Margin::symmetric(8, 3))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(format!("RG {:+.1} dB", rg_db))
+                                                .color(ICE_GLOW)
+                                                .strong()
+                                                .size(9.5),
+                                        );
+                                    });
+                            }
                         }
                     });
 
@@ -1985,7 +2530,73 @@ impl ShyntaxApp {
                         .size(12.0),
                     );
                 } else {
-                    let active = lyrics::active_line_index(&self.lyrics_lines, info.position_secs);
+                    let has_synced = self.lyrics_lines.iter().any(|l| l.time_secs.is_some());
+                    if has_synced {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Sinkronisasi Lirik: {:+.1} dtk",
+                                    self.lyrics_offset_secs
+                                ))
+                                .color(if self.lyrics_offset_secs.abs() > 0.01 {
+                                    ICE_BLUE
+                                } else {
+                                    MUTED
+                                })
+                                .size(10.5),
+                            );
+                            if ui.small_button("-0.5s").clicked() {
+                                self.lyrics_offset_secs =
+                                    (self.lyrics_offset_secs - 0.5).clamp(-15.0, 15.0);
+                            }
+                            if ui.small_button("+0.5s").clicked() {
+                                self.lyrics_offset_secs =
+                                    (self.lyrics_offset_secs + 0.5).clamp(-15.0, 15.0);
+                            }
+                            if self.lyrics_offset_secs.abs() > 0.01 && ui.small_button("0s").clicked() {
+                                self.lyrics_offset_secs = 0.0;
+                            }
+                            if self.lyrics_offset_secs.abs() > 0.01
+                                && ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("💾 Simpan Offset")
+                                                .color(ICE_BLUE)
+                                                .size(10.5),
+                                        )
+                                        .fill(CARD_RAISED)
+                                        .stroke(border_glass()),
+                                    )
+                                    .clicked()
+                            {
+                                if let Some(track) =
+                                    self.current_index.and_then(|i| self.tracks.get(i))
+                                {
+                                    // Positive lyrics_offset_secs means lyrics should appear earlier -> positive LRC [offset:ms]
+                                    let delta_ms = (self.lyrics_offset_secs * 1000.0).round() as i64;
+                                    match lyrics::save_lrc_offset(&track.path, delta_ms) {
+                                        Ok(total_ms) => {
+                                            if let Some((name, lines)) =
+                                                lyrics::load_sidecar(&track.path)
+                                            {
+                                                self.lyrics_source = Some(name);
+                                                self.lyrics_lines = lines;
+                                            }
+                                            self.lyrics_offset_secs = 0.0;
+                                            self.lyrics_status = format!(
+                                                "Offset lirik disimpan ke .lrc ([offset:{total_ms}])"
+                                            );
+                                        }
+                                        Err(e) => self.lyrics_status = e,
+                                    }
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+
+                    let eff_pos = (info.position_secs + self.lyrics_offset_secs).max(0.0);
+                    let active = lyrics::active_line_index(&self.lyrics_lines, eff_pos);
                     let should_scroll = active != self.last_active_lyric;
                     self.last_active_lyric = active;
                     let mut seek_to = None;
@@ -2011,7 +2622,7 @@ impl ShyntaxApp {
                                         resp.scroll_to_me(Some(Align::Center));
                                     }
                                     if resp.clicked() {
-                                        seek_to = Some(t);
+                                        seek_to = Some((t - self.lyrics_offset_secs).max(0.0));
                                     }
                                 } else {
                                     ui.label(rich);
@@ -2179,11 +2790,38 @@ impl ShyntaxApp {
                         });
                     });
 
-                // AutoEQ / GraphicEQ Import-Export toggle
+                // Parametric EQ (PEQ) Editor toggle
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new("AutoEQ I/O")
+                            RichText::new(if self.dsp.peq_enabled { "PEQ ●" } else { "PEQ" })
+                                .size(11.0)
+                                .strong()
+                                .color(if self.show_peq_editor { ON_ICE } else { ICE_BLUE }),
+                        )
+                        .fill(if self.show_peq_editor {
+                            ICE_BLUE
+                        } else {
+                            CARD_BG
+                        })
+                        .stroke(if self.show_peq_editor {
+                            Stroke::NONE
+                        } else {
+                            border_glass()
+                        })
+                        .corner_radius(CornerRadius::same(10)),
+                    )
+                    .on_hover_text("Buka editor True Parametric EQ (frekuensi, gain, Q-factor)")
+                    .clicked()
+                {
+                    self.show_peq_editor = !self.show_peq_editor;
+                }
+
+                // AutoEQ / GraphicEQ / JSON Profile Import-Export toggle
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("AutoEQ / JSON")
                                 .size(11.0)
                                 .strong()
                                 .color(if self.show_graphic_eq_io { ON_ICE } else { ICE_BLUE }),
@@ -2200,7 +2838,7 @@ impl ShyntaxApp {
                         })
                         .corner_radius(CornerRadius::same(10)),
                     )
-                    .on_hover_text("Impor/ekspor profil Equalizer APO / AutoEQ GraphicEQ")
+                    .on_hover_text("Impor/ekspor AutoEQ (GraphicEQ / ParametricEQ) atau JSON Profil Android ↔ Windows")
                     .clicked()
                 {
                     self.show_graphic_eq_io = !self.show_graphic_eq_io;
@@ -2316,12 +2954,12 @@ impl ShyntaxApp {
 
         if self.show_graphic_eq_io {
             glass_card_frame(true, 12.0).show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new("AUTOEQ / EQUALIZER APO GRAPHICEQ")
+                        RichText::new("AUTOEQ (GRAPHIC / PARAMETRIC) & PROFIL JSON (ANDROID ↔ WINDOWS)")
                             .color(ICE_BLUE)
                             .strong()
-                            .size(11.0),
+                            .size(10.5),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
@@ -2349,12 +2987,80 @@ impl ShyntaxApp {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("📋 Salin").color(ICE_BLUE).size(11.0),
+                                    RichText::new("📂 File").color(ICE_BLUE).size(10.5),
                                 )
                                 .fill(CARD_RAISED)
                                 .stroke(border_glass())
                                 .corner_radius(CornerRadius::same(8)),
                             )
+                            .on_hover_text("Buka file AutoEQ .txt atau Profil .json")
+                            .clicked()
+                        {
+                            if let Some(p) = os_integration::pick_profile_file() {
+                                match std::fs::read_to_string(&p) {
+                                    Ok(content) => {
+                                        self.graphic_eq_text = content;
+                                        match self.apply_graphic_eq_import() {
+                                            Ok(()) => save_now = true,
+                                            Err(e) => self.status = e,
+                                        }
+                                    }
+                                    Err(e) => self.status = format!("Gagal membaca file: {e}"),
+                                }
+                            }
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("💾 JSON").color(ICE_BLUE).size(10.5),
+                                )
+                                .fill(CARD_RAISED)
+                                .stroke(border_glass())
+                                .corner_radius(CornerRadius::same(8)),
+                            )
+                            .on_hover_text("Simpan profil lengkap (.json) untuk dipindahkan ke Android/PC lain")
+                            .clicked()
+                        {
+                            let json = export_profile_json(&self.selected_preset, &self.dsp);
+                            self.graphic_eq_text = json.clone();
+                            if let Some(dest) = os_integration::pick_save_file(
+                                "Simpan Profil EQ JSON — SHYNTAX AUDIO",
+                                "shyntax_eq_profile.json",
+                                "Shyntax EQ JSON",
+                                "json",
+                            ) {
+                                match std::fs::write(&dest, json) {
+                                    Ok(()) => {
+                                        self.status =
+                                            format!("Profil JSON disimpan ke {}", dest.display());
+                                    }
+                                    Err(e) => self.status = format!("Gagal menyimpan JSON: {e}"),
+                                }
+                            }
+                        }
+                        if ui
+                            .small_button("📋 JSON")
+                            .on_hover_text("Salin JSON profil ke clipboard")
+                            .clicked()
+                        {
+                            let json = export_profile_json(&self.selected_preset, &self.dsp);
+                            self.graphic_eq_text = json.clone();
+                            ui.ctx().copy_text(json);
+                            self.status = "Profil JSON disalin ke clipboard".to_string();
+                        }
+                        if ui
+                            .small_button("📋 PEQ")
+                            .on_hover_text("Salin format AutoEQ ParametricEQ ke clipboard")
+                            .clicked()
+                        {
+                            let peq = export_parametric_eq(self.dsp.preamp_db, &self.dsp.peq_bands);
+                            self.graphic_eq_text = peq.clone();
+                            ui.ctx().copy_text(peq);
+                            self.status = "ParametricEQ disalin ke clipboard".to_string();
+                        }
+                        if ui
+                            .small_button("📋 GraphicEQ")
+                            .on_hover_text("Salin format Equalizer APO GraphicEQ ke clipboard")
                             .clicked()
                         {
                             let exported = export_graphic_eq(&self.dsp.bands_db);
@@ -2362,29 +3068,143 @@ impl ShyntaxApp {
                             ui.ctx().copy_text(exported);
                             self.status = "Profil GraphicEQ disalin ke clipboard".to_string();
                         }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("↻ Muat EQ Saat Ini").color(MUTED).size(11.0),
-                                )
-                                .fill(CARD_BG)
-                                .stroke(border_glass())
-                                .corner_radius(CornerRadius::same(8)),
-                            )
-                            .clicked()
-                        {
-                            self.graphic_eq_text = export_graphic_eq(&self.dsp.bands_db);
-                        }
                     });
                 });
                 ui.add_space(6.0);
                 ui.add(
                     egui::TextEdit::multiline(&mut self.graphic_eq_text)
-                        .desired_rows(2)
+                        .desired_rows(3)
                         .desired_width(f32::INFINITY)
                         .font(egui::FontId::monospace(10.5))
-                        .hint_text("GraphicEQ: 25 2.0; 63 1.5; 1k -1.0; 8k 2.5; 16k 1.0"),
+                        .hint_text(
+                            "Tempel GraphicEQ, ParametricEQ (AutoEQ/Squiglink), atau JSON Profil Shyntax Audio...",
+                        ),
                 );
+            });
+            ui.add_space(10.0);
+        }
+
+        if self.show_peq_editor {
+            glass_card_frame(self.dsp.peq_enabled, 12.0).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("TRUE PARAMETRIC EQ (PEQ)")
+                            .color(ICE_BLUE)
+                            .strong()
+                            .size(11.0),
+                    );
+                    if ui
+                        .checkbox(&mut self.dsp.peq_enabled, "Aktifkan PEQ")
+                        .changed()
+                    {
+                        dsp_dirty = true;
+                        save_now = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if self.dsp.peq_bands.len() < PEQ_MAX_BANDS
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("+ Filter").color(ON_ICE).strong().size(10.5),
+                                    )
+                                    .fill(ICE_BLUE)
+                                    .corner_radius(CornerRadius::same(8)),
+                                )
+                                .clicked()
+                        {
+                            self.dsp.peq_bands.push(PeqBand::default());
+                            dsp_dirty = true;
+                            save_now = true;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                let mut remove_peq: Option<usize> = None;
+                let peq_count = self.dsp.peq_bands.len();
+                for (idx, band) in self.dsp.peq_bands.iter_mut().enumerate() {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.checkbox(&mut band.enabled, format!("#{}", idx + 1)).changed() {
+                            dsp_dirty = true;
+                            save_now = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(band.filter_type.short_code())
+                                        .color(ICE_BLUE)
+                                        .monospace()
+                                        .strong()
+                                        .size(10.5),
+                                )
+                                .fill(CARD_RAISED)
+                                .stroke(border_glass())
+                                .min_size(Vec2::new(40.0, 22.0)),
+                            )
+                            .on_hover_text("Klik untuk ganti tipe filter: PK (Peaking) / LSC (LowShelf) / HSC (HighShelf)")
+                            .clicked()
+                        {
+                            band.filter_type = band.filter_type.next();
+                            dsp_dirty = true;
+                            save_now = true;
+                        }
+                        ui.label(RichText::new("Fc").color(MUTED).size(10.5));
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut band.freq_hz)
+                                    .range(20.0..=20_000.0)
+                                    .speed(5.0)
+                                    .suffix(" Hz")
+                                    .fixed_decimals(0),
+                            )
+                            .changed()
+                        {
+                            dsp_dirty = true;
+                            save_now = true;
+                        }
+                        ui.label(RichText::new("Gain").color(MUTED).size(10.5));
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut band.gain_db)
+                                    .range(-12.0..=12.0)
+                                    .speed(0.1)
+                                    .suffix(" dB")
+                                    .fixed_decimals(1),
+                            )
+                            .changed()
+                        {
+                            dsp_dirty = true;
+                            save_now = true;
+                        }
+                        ui.label(RichText::new("Q").color(MUTED).size(10.5));
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut band.q)
+                                    .range(0.1..=18.0)
+                                    .speed(0.05)
+                                    .fixed_decimals(2),
+                            )
+                            .changed()
+                        {
+                            dsp_dirty = true;
+                            save_now = true;
+                        }
+                        if peq_count > 1
+                            && ui
+                                .add(
+                                    egui::Button::new(RichText::new("×").color(DANGER).size(12.0))
+                                        .frame(false),
+                                )
+                                .clicked()
+                        {
+                            remove_peq = Some(idx);
+                        }
+                    });
+                }
+                if let Some(rm) = remove_peq {
+                    self.dsp.peq_bands.remove(rm);
+                    dsp_dirty = true;
+                    save_now = true;
+                }
             });
             ui.add_space(10.0);
         }
@@ -2871,6 +3691,103 @@ impl ShyntaxApp {
                             .changed();
                     });
                 });
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Crossfeed (BS2B)").color(ICE_BLUE).size(11.5));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        dsp_dirty |= ui
+                            .add(
+                                Slider::new(&mut self.dsp.crossfeed_pct, 0.0..=100.0)
+                                    .suffix("%")
+                                    .fixed_decimals(0)
+                                    .trailing_fill(true),
+                            )
+                            .changed();
+                    });
+                });
+                ui.horizontal_wrapped(|ui| {
+                    for (lbl, pct) in [("Mati", 0.0), ("CMoy", 35.0), ("Default", 60.0), ("Meier", 85.0)] {
+                        let sel = (self.dsp.crossfeed_pct - pct).abs() < 2.0;
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(lbl)
+                                        .size(10.0)
+                                        .color(if sel { ON_ICE } else { MUTED }),
+                                )
+                                .fill(if sel { ICE_BLUE } else { CARD_RAISED })
+                                .corner_radius(CornerRadius::same(7)),
+                            )
+                            .clicked()
+                        {
+                            self.dsp.crossfeed_pct = pct;
+                            dsp_dirty = true;
+                            save_now = true;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let bal_pct = (self.dsp.balance * 100.0).round() as i32;
+                    let bal_lbl = if bal_pct == 0 {
+                        "Balance (Tengah)".to_string()
+                    } else if bal_pct < 0 {
+                        format!("Balance (L {}%)", -bal_pct)
+                    } else {
+                        format!("Balance (R {}%)", bal_pct)
+                    };
+                    ui.label(RichText::new(bal_lbl).color(MUTED).size(11.5));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.checkbox(&mut self.dsp.mono, "Mono").changed() {
+                            dsp_dirty = true;
+                            save_now = true;
+                        }
+                        let bal_resp = ui.add(
+                            Slider::new(&mut self.dsp.balance, -1.0..=1.0)
+                                .show_value(false)
+                                .trailing_fill(false),
+                        );
+                        if bal_resp.changed() {
+                            dsp_dirty = true;
+                        }
+                        if bal_resp.double_clicked() {
+                            self.dsp.balance = 0.0;
+                            dsp_dirty = true;
+                            save_now = true;
+                        }
+                        if self.dsp.balance.abs() > 0.01 && ui.small_button("C").clicked() {
+                            self.dsp.balance = 0.0;
+                            dsp_dirty = true;
+                            save_now = true;
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("TPDF Dither").color(MUTED).size(11.5));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        for (bits, lbl) in [(24u8, "24-bit"), (16u8, "16-bit"), (0u8, "Mati")] {
+                            let sel = self.dsp.dither_bits == bits;
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(lbl)
+                                            .size(10.0)
+                                            .color(if sel { ON_ICE } else { MUTED }),
+                                    )
+                                    .fill(if sel { ICE_BLUE } else { CARD_RAISED })
+                                    .corner_radius(CornerRadius::same(7)),
+                                )
+                                .clicked()
+                            {
+                                self.dsp.dither_bits = bits;
+                                dsp_dirty = true;
+                                save_now = true;
+                            }
+                        }
+                    });
+                });
             });
 
             // Right column: Tempo & Pitch
@@ -3105,7 +4022,65 @@ impl ShyntaxApp {
 
         ui.add_space(10.0);
 
-        // Card 2: Folder Pustaka Musik
+        // Card 2: Playback, ReplayGain & Crossfade / Gapless
+        glass_card_frame(false, 16.0).show(ui, |ui| {
+            ui.label(
+                RichText::new("PEMUTARAN, REPLAYGAIN & TRANSISI TREK")
+                    .color(ICE_BLUE)
+                    .strong()
+                    .size(11.0),
+            );
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("ReplayGain:").color(MUTED).size(12.5));
+                for (mode, lbl) in [(0u8, "Mati"), (1u8, "Track Gain"), (2u8, "Album Gain")] {
+                    let sel = self.replay_gain_mode == mode;
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(lbl)
+                                    .size(11.5)
+                                    .strong()
+                                    .color(if sel { ON_ICE } else { Color32::WHITE }),
+                            )
+                            .fill(if sel { ICE_BLUE } else { CARD_RAISED })
+                            .stroke(if sel { Stroke::NONE } else { border_glass() })
+                            .corner_radius(CornerRadius::same(9)),
+                        )
+                        .clicked()
+                    {
+                        self.replay_gain_mode = mode;
+                        self.player.set_replay_gain_mode(mode);
+                        self.persist_settings();
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let cf_lbl = if self.crossfade_secs < 0.05 {
+                    "Transisi Trek: Gapless (0.0 dtk)".to_string()
+                } else {
+                    format!("Crossfade: {:.1} detik", self.crossfade_secs)
+                };
+                ui.label(RichText::new(cf_lbl).color(MUTED).size(12.5));
+                if ui
+                    .add(
+                        Slider::new(&mut self.crossfade_secs, 0.0..=8.0)
+                            .suffix(" dtk")
+                            .fixed_decimals(1)
+                            .trailing_fill(true),
+                    )
+                    .changed()
+                {
+                    self.player.set_crossfade_secs(self.crossfade_secs);
+                    self.persist_settings();
+                }
+            });
+        });
+
+        ui.add_space(10.0);
+
+        // Card 3: Folder Pustaka Musik + Native Windows Folder Picker
         glass_card_frame(false, 16.0).show(ui, |ui| {
             ui.label(
                 RichText::new("PUSTAKA MUSIK")
@@ -3118,14 +4093,30 @@ impl ShyntaxApp {
                 ui.label(RichText::new("Folder Musik:").color(MUTED).size(12.5));
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.folder_input)
-                        .desired_width(380.0)
+                        .desired_width(340.0)
                         .hint_text("C:\\Users\\Nama\\Music"),
                 );
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("📁 Pilih Folder...").color(ICE_BLUE).strong(),
+                        )
+                        .fill(CARD_RAISED)
+                        .stroke(border_glass())
+                        .corner_radius(CornerRadius::same(9)),
+                    )
+                    .clicked()
+                {
+                    if let Some(dir) = os_integration::pick_music_folder() {
+                        self.folder_input = dir.to_string_lossy().into_owned();
+                        self.scan();
+                    }
+                }
                 if (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                     || ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Pindai Folder").color(ON_ICE).strong(),
+                                RichText::new("Pindai").color(ON_ICE).strong(),
                             )
                             .fill(ICE_BLUE)
                             .corner_radius(CornerRadius::same(9)),
@@ -3176,7 +4167,85 @@ impl ShyntaxApp {
 
         ui.add_space(10.0);
 
-        // Card 3: Pintasan Keyboard
+        // Card 4: Integrasi OS Windows & Remote Control LAN (Kontrol dari HP Android)
+        glass_card_frame(false, 16.0).show(ui, |ui| {
+            ui.label(
+                RichText::new("INTEGRASI WINDOWS & REMOTE CONTROL LAN")
+                    .color(ICE_BLUE)
+                    .strong()
+                    .size(11.0),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(self.os_bridge.status_summary())
+                    .color(ICE_GLOW)
+                    .size(11.5),
+            );
+            ui.add_space(4.0);
+            if ui
+                .checkbox(
+                    &mut self.minimize_to_tray,
+                    "Minimize ke System Tray saat menutup jendela (klik kanan ikon tray untuk Keluar)",
+                )
+                .changed()
+            {
+                self.persist_settings();
+            }
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(8.0);
+
+            ui.horizontal_wrapped(|ui| {
+                let mut want_lan = self.lan_remote_enabled;
+                let lan_color = if want_lan { ICE_BLUE } else { Color32::WHITE };
+                if ui
+                    .checkbox(
+                        &mut want_lan,
+                        RichText::new("Aktifkan Remote Control LAN (Kontrol dari HP Android / Browser Wi-Fi)")
+                            .color(lan_color)
+                            .strong(),
+                    )
+                    .changed()
+                {
+                    self.toggle_lan_remote(want_lan);
+                }
+                ui.label(RichText::new("Port:").color(MUTED).size(11.5));
+                if ui
+                    .add_enabled(
+                        !self.lan_remote_enabled,
+                        egui::DragValue::new(&mut self.lan_remote_port)
+                            .range(1024..=65535)
+                            .speed(1.0),
+                    )
+                    .changed()
+                {
+                    self.persist_settings();
+                }
+            });
+
+            if let Some(srv) = &self.lan_remote {
+                let url = srv.local_url.clone();
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Buka di HP (Wi-Fi yang sama): {url}"))
+                            .monospace()
+                            .color(ICE_BLUE)
+                            .strong()
+                            .size(12.0),
+                    );
+                    if ui.small_button("📋 Salin URL").clicked() {
+                        ui.ctx().copy_text(url.clone());
+                        self.status = format!("URL Remote LAN disalin: {url}");
+                    }
+                });
+            }
+        });
+
+        ui.add_space(10.0);
+
+        // Card 5: Pintasan Keyboard
         glass_card_frame(false, 16.0).show(ui, |ui| {
             ui.label(
                 RichText::new("PINTASAN KEYBOARD")
@@ -3192,6 +4261,7 @@ impl ShyntaxApp {
                 ("N / P", "Lagu berikutnya / sebelumnya"),
                 ("1 / 2 / 3", "Pindah tab Pemutar / Equalizer / Pengaturan"),
                 ("Tab (di EQ)", "Lanjut mengetik angka dB ke bar frekuensi berikutnya"),
+                ("Media Keys", "Global Play/Pause/Next/Prev bekerja saat aplikasi di latar"),
             ] {
                 ui.horizontal(|ui| {
                     ui.label(
@@ -3215,7 +4285,7 @@ impl ShyntaxApp {
                     .size(11.5),
             );
             ui.label(
-                RichText::new("Black Ice Blue  •  Pure-Rust DSP Engine")
+                RichText::new("Black Ice Blue  •  Pure-Rust DSP + WASAPI + SMTC + LAN Remote")
                     .color(Color32::from_rgba_unmultiplied(0x62, 0xD9, 0xFF, 175))
                     .size(10.5),
             );
@@ -3225,8 +4295,62 @@ impl ShyntaxApp {
     /// Renders one complete UI frame; separated from `eframe::App::update` so headless UI tests
     /// can drive every tab and interaction directly via `egui::Context::run`.
     fn render_frame(&mut self, ctx: &egui::Context) {
+        // Intercept window close to minimize to System Tray on Windows when enabled
+        #[cfg(windows)]
+        if self.minimize_to_tray
+            && !self.allow_close
+            && ctx.input(|i| i.viewport().close_requested())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
+        // Poll Windows SMTC, System Tray, and Global Media Hotkey events
+        let os_events = self.os_bridge.poll_events();
+        for ev in os_events {
+            self.apply_os_event(ctx, ev);
+        }
+
+        // Poll incoming LAN Remote Control commands from phone/browser
+        if let Some(srv) = &self.lan_remote {
+            let cmds = srv.poll_commands();
+            for cmd in cmds {
+                self.apply_remote_command(cmd);
+            }
+        }
+
         let info = self.player.info();
         self.sync_cover_texture(ctx);
+
+        // Push Now Playing state to Windows SMTC & LAN Remote snapshot
+        let (cur_title, cur_ext) = self
+            .current_index
+            .and_then(|i| self.tracks.get(i))
+            .map(|t| (t.title.clone(), t.ext.clone()))
+            .unwrap_or_default();
+        let is_playing = self.player.is_playing();
+        self.os_bridge.sync_now_playing(
+            &cur_title,
+            &info.artist,
+            &info.album,
+            info.duration_secs,
+            is_playing,
+        );
+        if let Some(srv) = &self.lan_remote {
+            srv.update_snapshot(RemoteSnapshot {
+                title: cur_title,
+                artist: info.artist.clone(),
+                format: cur_ext,
+                playing: is_playing,
+                position_secs: info.position_secs,
+                duration_secs: info.duration_secs,
+                volume: self.volume,
+                preset: self.selected_preset.clone(),
+                eq_enabled: self.dsp.eq_enabled,
+                queue_len: self.queue.len(),
+            });
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
 
         // Smooth VU meter ballistics (fast attack, gentle decay) + 1.5s clip indicator hold
         self.vu_l = if info.peak_l > self.vu_l {
@@ -3999,6 +5123,8 @@ mod tests {
             volume: 0.85,
             speed: 1.0,
             pitch_semitones: 0.0,
+            replay_gain_mode: 0,
+            crossfade_secs: 0.0,
             dsp: dsp.clone(),
             band_view_31: false,
             selected_preset: "Flat".to_string(),
@@ -4015,6 +5141,7 @@ mod tests {
             pre_mute_volume: 0.85,
             lyrics_source: None,
             lyrics_lines: Vec::new(),
+            lyrics_offset_secs: 0.0,
             show_lyrics: true,
             last_active_lyric: None,
             lyrics_status: String::new(),
@@ -4026,6 +5153,10 @@ mod tests {
             shuffle: false,
             repeat_mode: 0,
             favorites: Vec::new(),
+            recent_paths: Vec::new(),
+            play_counts: Vec::new(),
+            named_playlists: vec!["Fokus Kerja".to_string()],
+            new_playlist_name: String::new(),
             library_filter: LibraryFilter::All,
             library_sort: LibrarySort::TitleAsc,
             selected_folder: None,
@@ -4042,13 +5173,20 @@ mod tests {
             eq_slot: EqCompareSlot::A,
             eq_slot_a: (dsp.bands_db, dsp.preamp_db),
             eq_slot_b: ([0.0; BAND_COUNT], 0.0),
+            show_peq_editor: false,
             show_graphic_eq_io: false,
             graphic_eq_text,
+            minimize_to_tray: true,
+            allow_close: false,
+            lan_remote_enabled: false,
+            lan_remote_port: 8765,
+            lan_remote: None,
+            os_bridge: OsBridge::headless(),
         }
     }
 
     #[test]
-    fn library_filter_sort_folder_and_queue_work_correctly() {
+    fn library_filter_sort_folder_history_stats_and_queue_work_correctly() {
         let mut app = make_test_app();
 
         // TitleAsc: Autumn Leaves (2), Midnight Blue (0), Neon Pulse (1)
@@ -4077,6 +5215,16 @@ mod tests {
         app.favorites.push("/music/Electronic/Neon Pulse.mp3".to_string());
         app.library_filter = LibraryFilter::Favorites;
         assert_eq!(app.filtered_track_indices(), vec![1]);
+
+        // Play history (Recent) and play counts (MostPlayed)
+        app.record_track_played("/music/Jazz/Autumn Leaves.wav");
+        app.record_track_played("/music/Electronic/Neon Pulse.mp3");
+        app.record_track_played("/music/Electronic/Neon Pulse.mp3");
+        app.library_filter = LibraryFilter::Recent;
+        assert_eq!(app.filtered_track_indices(), vec![1, 2]);
+        app.library_filter = LibraryFilter::MostPlayed;
+        assert_eq!(app.filtered_track_indices(), vec![1, 2]);
+        assert_eq!(app.play_count_for("/music/Electronic/Neon Pulse.mp3"), 2);
 
         // Queue enqueue, reorder, playback priority, remove & clear
         app.enqueue_track(2);
@@ -4129,7 +5277,7 @@ mod tests {
     }
 
     #[test]
-    fn eq_ab_compare_and_autoeq_import_work_live() {
+    fn eq_ab_compare_autoeq_peq_and_json_profile_import_work_live() {
         let mut app = make_test_app();
         app.dsp.bands_db[0] = 5.0;
         app.dsp.preamp_db = -4.0;
@@ -4148,15 +5296,47 @@ mod tests {
 
         // AutoEQ GraphicEQ import updates 31 bands cleanly
         app.graphic_eq_text = "GraphicEQ: 20 4.0; 1k 0.0; 20k 3.0".to_string();
-        app.apply_graphic_eq_import().expect("valid AutoEQ should apply");
+        app.apply_graphic_eq_import().expect("valid GraphicEQ should apply");
         assert_eq!(app.selected_preset, "AutoEQ");
         assert_eq!(app.dsp.bands_db[0], 4.0);
         assert_eq!(app.dsp.bands_db[BAND_COUNT - 1], 3.0);
 
+        // AutoEQ ParametricEQ import auto-enables PEQ
+        app.graphic_eq_text = "Preamp: -3.0 dB\nFilter 1: ON PK Fc 2000 Hz Gain 3.5 dB Q 1.2\n".to_string();
+        app.apply_graphic_eq_import().expect("valid PEQ should apply");
+        assert!(app.dsp.peq_enabled);
+        assert_eq!(app.dsp.peq_bands.len(), 1);
+        assert!((app.dsp.preamp_db - (-3.0)).abs() < 1e-4);
+
+        // Cross-platform JSON profile import restores full DSP state
+        let mut exported_dsp = DspParams::default();
+        exported_dsp.crossfeed_pct = 65.0;
+        exported_dsp.balance = -0.2;
+        exported_dsp.mono = true;
+        exported_dsp.dither_bits = 16;
+        exported_dsp.bands_db[0] = 2.5;
+        app.graphic_eq_text = export_profile_json("Android IEM", &exported_dsp);
+        app.apply_graphic_eq_import().expect("valid JSON profile should apply");
+        assert_eq!(app.selected_preset, "Android IEM");
+        assert!((app.dsp.crossfeed_pct - 65.0).abs() < 1e-3);
+        assert!(app.dsp.mono);
+        assert_eq!(app.dsp.dither_bits, 16);
+
         // Invalid text fails gracefully without overwriting bands
         app.graphic_eq_text = "invalid data".to_string();
         assert!(app.apply_graphic_eq_import().is_err());
-        assert_eq!(app.dsp.bands_db[0], 4.0);
+        assert_eq!(app.dsp.bands_db[0], 2.5);
+    }
+
+    #[test]
+    fn remote_commands_update_volume_eq_and_presets() {
+        let mut app = make_test_app();
+        app.apply_remote_command(RemoteCommand::SetVolume(0.42));
+        assert!((app.volume - 0.42).abs() < 1e-4);
+        app.apply_remote_command(RemoteCommand::ToggleEq);
+        assert!(!app.dsp.eq_enabled);
+        assert!(app.apply_preset_by_name("Electronic"));
+        assert_eq!(app.selected_preset, "Electronic");
     }
 
     #[test]
@@ -4180,6 +5360,18 @@ mod tests {
         app.ab_a = Some(10.0);
         app.ab_b = Some(45.0);
         app.enqueue_track(1);
+        app.record_track_played("/music/Jazz/Midnight Blue.flac");
+        app.lyrics_lines = vec![
+            LyricLine {
+                time_secs: Some(1.0),
+                text: "First synced line".to_string(),
+            },
+            LyricLine {
+                time_secs: Some(5.0),
+                text: "Second synced line".to_string(),
+            },
+        ];
+        app.lyrics_offset_secs = 0.5;
         app.vu_l = 0.72;
         app.vu_r = 0.65;
 
@@ -4195,16 +5387,28 @@ mod tests {
                 a.library_filter = LibraryFilter::Folders;
                 a.selected_folder = Some("Jazz".to_string());
             })),
+            ("player_recent_mostplayed", Box::new(|a| {
+                a.active_tab = DesktopTab::Player;
+                a.library_filter = LibraryFilter::MostPlayed;
+            })),
+            ("player_playlists_manager", Box::new(|a| {
+                a.active_tab = DesktopTab::Player;
+                a.library_filter = LibraryFilter::Playlists;
+            })),
             ("player_queue_mini", Box::new(|a| {
                 a.active_tab = DesktopTab::Player;
                 a.library_filter = LibraryFilter::Queue;
                 a.mini_mode = true;
             })),
-            ("equalizer_10band_numeric_edit", Box::new(|a| {
+            ("equalizer_10band_peq_and_json_io", Box::new(|a| {
                 a.mini_mode = false;
                 a.active_tab = DesktopTab::Equalizer;
                 a.band_view_31 = false;
                 a.show_graphic_eq_io = true;
+                a.show_peq_editor = true;
+                a.dsp.peq_enabled = true;
+                a.dsp.crossfeed_pct = 60.0;
+                a.dsp.dither_bits = 24;
                 a.begin_numeric_edit(NumericEditTarget::Band(TEN_BAND_INDICES[2]));
             })),
             ("equalizer_31band_preamp_edit", Box::new(|a| {
@@ -4212,8 +5416,10 @@ mod tests {
                 a.band_view_31 = true;
                 a.begin_numeric_edit(NumericEditTarget::Preamp);
             })),
-            ("settings_tab", Box::new(|a| {
+            ("settings_tab_full", Box::new(|a| {
                 a.active_tab = DesktopTab::Settings;
+                a.replay_gain_mode = 1;
+                a.crossfade_secs = 2.5;
             })),
         ];
 

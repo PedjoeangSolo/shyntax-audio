@@ -22,4 +22,9 @@ symphonia = { version = "0.5", default-features = false, features = [
 ] }
 
 [target.'cfg(windows)'.dependencies]
+global-hotkey = "0.7"
+raw-window-handle = "0.6"
+rfd = "0.15"
+souvlaki = "0.8"
+tray-icon = "0.21"
 wasapi = "0.28"

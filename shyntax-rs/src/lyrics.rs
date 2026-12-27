@@ -309,6 +309,44 @@ pub fn fetch_online_and_save(
     Ok((name, lines))
 }
 
+/// Update or insert `[offset:ms]` in the sidecar `.lrc` file beside `audio_path`.
+pub fn save_lrc_offset(audio_path: &Path, delta_offset_ms: i64) -> Result<i64, String> {
+    let lrc_path = ["lrc", "LRC"]
+        .into_iter()
+        .map(|ext| audio_path.with_extension(ext))
+        .find(|p| p.is_file())
+        .ok_or_else(|| "Tidak ada file .lrc di samping lagu untuk disimpan offset-nya".to_string())?;
+
+    let content = fs::read_to_string(&lrc_path)
+        .map_err(|e| format!("Gagal membaca file lirik: {e}"))?;
+
+    let mut existing_offset: i64 = 0;
+    let mut kept_lines: Vec<&str> = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let inner = &trimmed[1..trimmed.len() - 1];
+            if let Some(ms) = parse_offset_tag(inner) {
+                existing_offset = ms.round() as i64;
+                continue;
+            }
+        }
+        kept_lines.push(line);
+    }
+
+    let new_offset = existing_offset + delta_offset_ms;
+    let mut out = String::new();
+    if new_offset != 0 {
+        out.push_str(&format!("[offset:{new_offset}]\n"));
+    }
+    for line in kept_lines {
+        out.push_str(line);
+        out.push('\n');
+    }
+    fs::write(&lrc_path, out).map_err(|e| format!("Gagal menyimpan offset lirik: {e}"))?;
+    Ok(new_offset)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -386,5 +424,24 @@ mod tests {
             Some("[00:01.00]Hello \"world\"\n[00:02.00]Line 2")
         );
         assert_eq!(clean_query("My Song (Remastered) [FLAC]"), "My Song");
+    }
+
+    #[test]
+    fn save_lrc_offset_updates_and_accumulates_offset_tag() {
+        let tmp = std::env::temp_dir().join(format!("shyntax_lrc_off_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let audio = tmp.join("demo.mp3");
+        fs::write(&audio, b"").unwrap();
+        fs::write(tmp.join("demo.lrc"), b"[00:10.00]Hello\n").unwrap();
+
+        let total1 = save_lrc_offset(&audio, 500).unwrap();
+        assert_eq!(total1, 500);
+        let total2 = save_lrc_offset(&audio, -200).unwrap();
+        assert_eq!(total2, 300);
+
+        let (_, lines) = load_sidecar(&audio).unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+        assert!((lines[0].time_secs.unwrap() - 9.7).abs() < 1e-4);
     }
 }

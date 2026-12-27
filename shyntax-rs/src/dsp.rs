@@ -167,6 +167,356 @@ pub fn parse_graphic_eq(raw: &str) -> Option<[f32; BAND_COUNT]> {
     Some(out)
 }
 
+pub const PEQ_MAX_BANDS: usize = 10;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeqFilterType {
+    Peaking,
+    LowShelf,
+    HighShelf,
+}
+
+impl PeqFilterType {
+    pub fn short_code(self) -> &'static str {
+        match self {
+            Self::Peaking => "PK",
+            Self::LowShelf => "LSC",
+            Self::HighShelf => "HSC",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Peaking => Self::LowShelf,
+            Self::LowShelf => Self::HighShelf,
+            Self::HighShelf => Self::Peaking,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PeqBand {
+    pub enabled: bool,
+    pub filter_type: PeqFilterType,
+    pub freq_hz: f32,
+    pub gain_db: f32,
+    pub q: f32,
+}
+
+impl Default for PeqBand {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            filter_type: PeqFilterType::Peaking,
+            freq_hz: 1000.0,
+            gain_db: 0.0,
+            q: 1.0,
+        }
+    }
+}
+
+/// Parse AutoEQ / Squiglink / Equalizer APO ParametricEQ text format:
+/// `Preamp: -4.2 dB`
+/// `Filter 1: ON PK Fc 105 Hz Gain 3.4 dB Q 0.71`
+pub fn parse_parametric_eq(raw: &str) -> Option<(Option<f32>, Vec<PeqBand>)> {
+    let mut preamp: Option<f32> = None;
+    let mut bands = Vec::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("preamp:") {
+            if let Some(rest) = trimmed.split_once(':').map(|(_, v)| v) {
+                preamp = parse_db_input(rest);
+            }
+            continue;
+        }
+        if !lower.starts_with("filter") {
+            continue;
+        }
+        let Some((_, body)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let tokens: Vec<&str> = body.split_whitespace().collect();
+        if tokens.len() < 6 {
+            continue;
+        }
+        let enabled = !tokens[0].eq_ignore_ascii_case("OFF");
+        let ftype = match tokens[1].to_ascii_uppercase().as_str() {
+            "PK" | "PEQ" | "PEAKING" => PeqFilterType::Peaking,
+            "LS" | "LSC" | "LSQ" | "LOWSHELF" => PeqFilterType::LowShelf,
+            "HS" | "HSC" | "HSQ" | "HIGHSHELF" => PeqFilterType::HighShelf,
+            _ => continue,
+        };
+        let mut freq: Option<f32> = None;
+        let mut gain: Option<f32> = None;
+        let mut q: Option<f32> = None;
+        let mut i = 2;
+        while i + 1 < tokens.len() {
+            let key = tokens[i].to_ascii_lowercase();
+            let val_tok = tokens[i + 1];
+            if key == "fc" {
+                let cleaned = val_tok.trim_end_matches("Hz").trim_end_matches("hz");
+                freq = cleaned.replace(',', ".").parse::<f32>().ok();
+                i += 2;
+            } else if key == "gain" {
+                gain = parse_db_input(val_tok);
+                i += 2;
+            } else if key == "q" {
+                q = val_tok.replace(',', ".").parse::<f32>().ok();
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        if let (Some(f), Some(g)) = (freq, gain) {
+            if f.is_finite() && f >= 10.0 && f <= 24_000.0 && bands.len() < PEQ_MAX_BANDS {
+                bands.push(PeqBand {
+                    enabled,
+                    filter_type: ftype,
+                    freq_hz: f.clamp(20.0, 20_000.0),
+                    gain_db: g.clamp(-12.0, 12.0),
+                    q: q.unwrap_or(1.0).clamp(0.1, 18.0),
+                });
+            }
+        }
+    }
+
+    if bands.is_empty() && preamp.is_none() {
+        None
+    } else {
+        Some((preamp, bands))
+    }
+}
+
+/// Export Parametric EQ bands to standard AutoEQ / Equalizer APO ParametricEQ format.
+pub fn export_parametric_eq(preamp_db: f32, bands: &[PeqBand]) -> String {
+    let mut out = format!("Preamp: {:.1} dB\n", preamp_db);
+    for (idx, b) in bands.iter().enumerate() {
+        let state = if b.enabled { "ON" } else { "OFF" };
+        out.push_str(&format!(
+            "Filter {}: {} {} Fc {:.0} Hz Gain {:.1} dB Q {:.2}\n",
+            idx + 1,
+            state,
+            b.filter_type.short_code(),
+            b.freq_hz,
+            b.gain_db,
+            b.q
+        ));
+    }
+    out
+}
+
+/// Export a complete cross-platform Shyntax Audio EQ/DSP profile JSON (Android ↔ Windows).
+pub fn export_profile_json(name: &str, p: &DspParams) -> String {
+    let safe_name = name.replace('\\', "\\\\").replace('"', "\\\"");
+    let bands_str: Vec<String> = p.bands_db.iter().map(|v| format!("{v:.1}")).collect();
+    let peq_str: Vec<String> = p
+        .peq_bands
+        .iter()
+        .map(|b| {
+            format!(
+                "{{\"enabled\":{},\"type\":\"{}\",\"freq\":{:.1},\"gain\":{:.1},\"q\":{:.2}}}",
+                b.enabled,
+                b.filter_type.short_code(),
+                b.freq_hz,
+                b.gain_db,
+                b.q
+            )
+        })
+        .collect();
+    format!(
+        "{{\n  \"schema\": \"shyntax-eq-v2\",\n  \"name\": \"{safe_name}\",\n  \"eq_enabled\": {},\n  \"preamp_db\": {:.1},\n  \"bass_boost_pct\": {:.1},\n  \"treble_pct\": {:.1},\n  \"stereo_width_pct\": {:.1},\n  \"crossfeed_pct\": {:.1},\n  \"balance\": {:.2},\n  \"mono\": {},\n  \"loudness_pct\": {:.1},\n  \"limiter_enabled\": {},\n  \"dither_bits\": {},\n  \"peq_enabled\": {},\n  \"bands_db\": [{}],\n  \"peq_bands\": [{}]\n}}",
+        p.eq_enabled,
+        p.preamp_db,
+        p.bass_boost_pct,
+        p.treble_pct,
+        p.stereo_width_pct,
+        p.crossfeed_pct,
+        p.balance,
+        p.mono,
+        p.loudness_pct,
+        p.limiter_enabled,
+        p.dither_bits,
+        p.peq_enabled,
+        bands_str.join(", "),
+        peq_str.join(", ")
+    )
+}
+
+/// Import a Shyntax Audio cross-platform EQ/DSP profile JSON string.
+pub fn import_profile_json(raw: &str) -> Result<(String, DspParams), String> {
+    if !raw.contains("bands_db") && !raw.contains("preamp_db") {
+        return Err("JSON bukan profil EQ Shyntax Audio yang valid".to_string());
+    }
+    let mut p = DspParams::default();
+    let mut name = "Imported Profile".to_string();
+
+    if let Some(n) = extract_json_str(raw, "name") {
+        if !n.trim().is_empty() {
+            name = n;
+        }
+    }
+    if let Some(v) = extract_json_bool(raw, "eq_enabled") {
+        p.eq_enabled = v;
+    }
+    if let Some(v) = extract_json_f32(raw, "preamp_db") {
+        p.preamp_db = v.clamp(-12.0, 12.0);
+    }
+    if let Some(v) = extract_json_f32(raw, "bass_boost_pct") {
+        p.bass_boost_pct = v.clamp(0.0, 100.0);
+    }
+    if let Some(v) = extract_json_f32(raw, "treble_pct") {
+        p.treble_pct = v.clamp(0.0, 100.0);
+    }
+    if let Some(v) = extract_json_f32(raw, "stereo_width_pct") {
+        p.stereo_width_pct = v.clamp(0.0, 200.0);
+    }
+    if let Some(v) = extract_json_f32(raw, "crossfeed_pct") {
+        p.crossfeed_pct = v.clamp(0.0, 100.0);
+    }
+    if let Some(v) = extract_json_f32(raw, "balance") {
+        p.balance = v.clamp(-1.0, 1.0);
+    }
+    if let Some(v) = extract_json_bool(raw, "mono") {
+        p.mono = v;
+    }
+    if let Some(v) = extract_json_f32(raw, "loudness_pct") {
+        p.loudness_pct = v.clamp(0.0, 100.0);
+    }
+    if let Some(v) = extract_json_bool(raw, "limiter_enabled") {
+        p.limiter_enabled = v;
+    }
+    if let Some(v) = extract_json_f32(raw, "dither_bits") {
+        let bits = v.round() as u8;
+        p.dither_bits = if matches!(bits, 16 | 24) { bits } else { 0 };
+    }
+    if let Some(v) = extract_json_bool(raw, "peq_enabled") {
+        p.peq_enabled = v;
+    }
+
+    if let Some(arr) = extract_json_array(raw, "bands_db") {
+        let vals: Vec<f32> = arr
+            .split(',')
+            .filter_map(|s| s.trim().parse::<f32>().ok())
+            .collect();
+        if vals.len() == 10 {
+            let mut ten = [0.0_f32; 10];
+            for (dst, src) in ten.iter_mut().zip(vals.iter()) {
+                *dst = src.clamp(-12.0, 12.0);
+            }
+            p.bands_db = expand_10_to_31(&ten);
+        } else {
+            for (dst, src) in p.bands_db.iter_mut().zip(vals.iter()) {
+                *dst = src.clamp(-12.0, 12.0);
+            }
+        }
+    }
+
+    if let Some(peq_arr) = extract_json_array(raw, "peq_bands") {
+        p.peq_bands.clear();
+        for obj in peq_arr.split('}') {
+            let Some((_, body)) = obj.split_once('{') else {
+                continue;
+            };
+            let enabled = extract_json_bool(body, "enabled").unwrap_or(true);
+            let ftype = match extract_json_str(body, "type").as_deref() {
+                Some("LSC") | Some("LS") => PeqFilterType::LowShelf,
+                Some("HSC") | Some("HS") => PeqFilterType::HighShelf,
+                _ => PeqFilterType::Peaking,
+            };
+            let freq = extract_json_f32(body, "freq").unwrap_or(1000.0).clamp(20.0, 20_000.0);
+            let gain = extract_json_f32(body, "gain").unwrap_or(0.0).clamp(-12.0, 12.0);
+            let q = extract_json_f32(body, "q").unwrap_or(1.0).clamp(0.1, 18.0);
+            if p.peq_bands.len() < PEQ_MAX_BANDS {
+                p.peq_bands.push(PeqBand {
+                    enabled,
+                    filter_type: ftype,
+                    freq_hz: freq,
+                    gain_db: gain,
+                    q,
+                });
+            }
+        }
+    }
+
+    Ok((name, p))
+}
+
+fn find_json_value_start<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\"");
+    let pos = json.find(&needle)?;
+    let rest = &json[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    Some(rest[colon + 1..].trim_start())
+}
+
+fn extract_json_str(json: &str, key: &str) -> Option<String> {
+    let rest = find_json_value_start(json, key)?;
+    let mut chars = rest.chars();
+    if chars.next()? != '"' {
+        return None;
+    }
+    let mut out = String::new();
+    let mut esc = false;
+    for ch in chars {
+        if esc {
+            out.push(ch);
+            esc = false;
+        } else if ch == '\\' {
+            esc = true;
+        } else if ch == '"' {
+            return Some(out);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
+    let rest = find_json_value_start(json, key)?;
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn extract_json_f32(json: &str, key: &str) -> Option<f32> {
+    let rest = find_json_value_start(json, key)?;
+    let end = rest
+        .find(|c: char| !matches!(c, '0'..='9' | '.' | '-' | '+' | 'e' | 'E'))
+        .unwrap_or(rest.len());
+    rest[..end].parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+fn extract_json_array<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let rest = find_json_value_start(json, key)?;
+    if !rest.starts_with('[') {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (idx, ch) in rest.char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&rest[1..idx]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DspParams {
     pub eq_enabled: bool,
@@ -175,7 +525,13 @@ pub struct DspParams {
     pub bass_boost_pct: f32,
     pub treble_pct: f32,
     pub stereo_width_pct: f32,
+    pub crossfeed_pct: f32,
+    pub balance: f32,
+    pub mono: bool,
     pub loudness_pct: f32,
+    pub dither_bits: u8,
+    pub peq_enabled: bool,
+    pub peq_bands: Vec<PeqBand>,
     pub bands_db: [f32; BAND_COUNT],
 }
 
@@ -188,7 +544,35 @@ impl Default for DspParams {
             bass_boost_pct: 0.0,
             treble_pct: 0.0,
             stereo_width_pct: 100.0,
+            crossfeed_pct: 0.0,
+            balance: 0.0,
+            mono: false,
             loudness_pct: 0.0,
+            dither_bits: 0,
+            peq_enabled: false,
+            peq_bands: vec![
+                PeqBand {
+                    enabled: true,
+                    filter_type: PeqFilterType::LowShelf,
+                    freq_hz: 105.0,
+                    gain_db: 0.0,
+                    q: 0.71,
+                },
+                PeqBand {
+                    enabled: true,
+                    filter_type: PeqFilterType::Peaking,
+                    freq_hz: 1000.0,
+                    gain_db: 0.0,
+                    q: 1.0,
+                },
+                PeqBand {
+                    enabled: true,
+                    filter_type: PeqFilterType::HighShelf,
+                    freq_hz: 8000.0,
+                    gain_db: 0.0,
+                    q: 0.71,
+                },
+            ],
             bands_db: [0.0; BAND_COUNT],
         }
     }
@@ -220,18 +604,22 @@ impl Default for Biquad {
 }
 
 impl Biquad {
+    fn set_identity(&mut self) {
+        self.b0 = 1.0;
+        self.b1 = 0.0;
+        self.b2 = 0.0;
+        self.a1 = 0.0;
+        self.a2 = 0.0;
+    }
+
     fn set_peaking(&mut self, freq: f32, sample_rate: f32, q: f32, gain_db: f32) {
         if gain_db.abs() < 0.01 || freq >= sample_rate * 0.49 {
-            self.b0 = 1.0;
-            self.b1 = 0.0;
-            self.b2 = 0.0;
-            self.a1 = 0.0;
-            self.a2 = 0.0;
+            self.set_identity();
             return;
         }
         let a = 10.0_f32.powf(gain_db / 40.0);
         let w0 = 2.0 * PI * freq / sample_rate;
-        let alpha = w0.sin() / (2.0 * q);
+        let alpha = w0.sin() / (2.0 * q.max(0.1));
         let cos_w0 = w0.cos();
 
         let b0 = 1.0 + alpha * a;
@@ -248,20 +636,16 @@ impl Biquad {
         self.a2 = a2 / a0;
     }
 
-    fn set_low_shelf(&mut self, freq: f32, sample_rate: f32, gain_db: f32) {
+    fn set_low_shelf_q(&mut self, freq: f32, sample_rate: f32, q: f32, gain_db: f32) {
         if gain_db.abs() < 0.01 || freq >= sample_rate * 0.49 {
-            self.b0 = 1.0;
-            self.b1 = 0.0;
-            self.b2 = 0.0;
-            self.a1 = 0.0;
-            self.a2 = 0.0;
+            self.set_identity();
             return;
         }
         let a = 10.0_f32.powf(gain_db / 40.0);
         let w0 = 2.0 * PI * freq / sample_rate;
         let cos_w0 = w0.cos();
         let sin_w0 = w0.sin();
-        let alpha = sin_w0 / 2.0 * 2.0_f32.sqrt();
+        let alpha = sin_w0 / (2.0 * q.max(0.1));
         let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
 
         let b0 = a * ((a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha);
@@ -278,20 +662,16 @@ impl Biquad {
         self.a2 = a2 / a0;
     }
 
-    fn set_high_shelf(&mut self, freq: f32, sample_rate: f32, gain_db: f32) {
+    fn set_high_shelf_q(&mut self, freq: f32, sample_rate: f32, q: f32, gain_db: f32) {
         if gain_db.abs() < 0.01 || freq >= sample_rate * 0.49 {
-            self.b0 = 1.0;
-            self.b1 = 0.0;
-            self.b2 = 0.0;
-            self.a1 = 0.0;
-            self.a2 = 0.0;
+            self.set_identity();
             return;
         }
         let a = 10.0_f32.powf(gain_db / 40.0);
         let w0 = 2.0 * PI * freq / sample_rate;
         let cos_w0 = w0.cos();
         let sin_w0 = w0.sin();
-        let alpha = sin_w0 / 2.0 * 2.0_f32.sqrt();
+        let alpha = sin_w0 / (2.0 * q.max(0.1));
         let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
 
         let b0 = a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha);
@@ -306,6 +686,14 @@ impl Biquad {
         self.b2 = b2 / a0;
         self.a1 = a1 / a0;
         self.a2 = a2 / a0;
+    }
+
+    fn set_low_shelf(&mut self, freq: f32, sample_rate: f32, gain_db: f32) {
+        self.set_low_shelf_q(freq, sample_rate, std::f32::consts::FRAC_1_SQRT_2, gain_db);
+    }
+
+    fn set_high_shelf(&mut self, freq: f32, sample_rate: f32, gain_db: f32) {
+        self.set_high_shelf_q(freq, sample_rate, std::f32::consts::FRAC_1_SQRT_2, gain_db);
     }
 
     #[inline]
@@ -325,33 +713,58 @@ impl Biquad {
 pub struct DspEngine {
     sample_rate: f32,
     bands: [Biquad; BAND_COUNT],
+    peq_filters: [Biquad; PEQ_MAX_BANDS],
+    peq_active_count: usize,
+    peq_enabled: bool,
     bass_shelf: Biquad,
     treble_shelf: Biquad,
     preamp_lin: f32,
     stereo_width: f32,
+    crossfeed_amount: f32,
+    crossfeed_lp_alpha: f32,
+    crossfeed_lp_l: f32,
+    crossfeed_lp_r: f32,
+    balance_l: f32,
+    balance_r: f32,
+    mono: bool,
     loudness_lin: f32,
     eq_enabled: bool,
     limiter_enabled: bool,
     limiter_gain: f32,
     release_coeff: f32,
+    dither_bits: u8,
+    rng_state: u64,
     last_params: DspParams,
 }
 
 impl DspEngine {
     pub fn new(sample_rate: u32) -> Self {
         let sr = sample_rate.max(8000) as f32;
+        let cf_alpha = 1.0 - (-2.0 * PI * 700.0 / sr).exp();
         Self {
             sample_rate: sr,
             bands: [Biquad::default(); BAND_COUNT],
+            peq_filters: [Biquad::default(); PEQ_MAX_BANDS],
+            peq_active_count: 0,
+            peq_enabled: false,
             bass_shelf: Biquad::default(),
             treble_shelf: Biquad::default(),
             preamp_lin: 1.0,
             stereo_width: 1.0,
+            crossfeed_amount: 0.0,
+            crossfeed_lp_alpha: cf_alpha,
+            crossfeed_lp_l: 0.0,
+            crossfeed_lp_r: 0.0,
+            balance_l: 1.0,
+            balance_r: 1.0,
+            mono: false,
             loudness_lin: 1.0,
             eq_enabled: true,
             limiter_enabled: false,
             limiter_gain: 1.0,
             release_coeff: (-1.0 / (sr * 0.050)).exp(),
+            dither_bits: 0,
+            rng_state: 0x9E37_79B9_7F4A_7C15,
             last_params: DspParams::default(),
         }
     }
@@ -363,6 +776,7 @@ impl DspEngine {
         }
         self.sample_rate = sr;
         self.release_coeff = (-1.0 / (sr * 0.050)).exp();
+        self.crossfeed_lp_alpha = 1.0 - (-2.0 * PI * 700.0 / sr).exp();
         self.recompute(&self.last_params.clone());
     }
 
@@ -386,14 +800,56 @@ impl DspEngine {
                 params.bands_db[i].clamp(-12.0, 12.0),
             );
         }
+
+        // Parametric EQ chain
+        self.peq_enabled = params.peq_enabled;
+        self.peq_active_count = params.peq_bands.len().min(PEQ_MAX_BANDS);
+        for (i, slot) in self.peq_filters.iter_mut().enumerate() {
+            if let Some(band) = params.peq_bands.get(i) {
+                if band.enabled && band.gain_db.abs() >= 0.01 {
+                    match band.filter_type {
+                        PeqFilterType::Peaking => slot.set_peaking(
+                            band.freq_hz.clamp(20.0, 20_000.0),
+                            self.sample_rate,
+                            band.q.clamp(0.1, 18.0),
+                            band.gain_db.clamp(-12.0, 12.0),
+                        ),
+                        PeqFilterType::LowShelf => slot.set_low_shelf_q(
+                            band.freq_hz.clamp(20.0, 20_000.0),
+                            self.sample_rate,
+                            band.q.clamp(0.1, 18.0),
+                            band.gain_db.clamp(-12.0, 12.0),
+                        ),
+                        PeqFilterType::HighShelf => slot.set_high_shelf_q(
+                            band.freq_hz.clamp(20.0, 20_000.0),
+                            self.sample_rate,
+                            band.q.clamp(0.1, 18.0),
+                            band.gain_db.clamp(-12.0, 12.0),
+                        ),
+                    }
+                } else {
+                    slot.set_identity();
+                }
+            } else {
+                slot.set_identity();
+            }
+        }
+
         let bass_db = (params.bass_boost_pct.clamp(0.0, 100.0) / 100.0) * 12.0;
         self.bass_shelf.set_low_shelf(80.0, self.sample_rate, bass_db);
         let treble_db = (params.treble_pct.clamp(0.0, 100.0) / 100.0) * 10.0;
         self.treble_shelf
             .set_high_shelf(4000.0, self.sample_rate, treble_db);
         self.stereo_width = (params.stereo_width_pct.clamp(0.0, 200.0)) / 100.0;
+        // BS2B crossfeed intensity scaled to 0.0..=0.45 cross-bleed ratio
+        self.crossfeed_amount = (params.crossfeed_pct.clamp(0.0, 100.0) / 100.0) * 0.45;
+        let bal = params.balance.clamp(-1.0, 1.0);
+        self.balance_l = if bal > 0.0 { 1.0 - bal } else { 1.0 };
+        self.balance_r = if bal < 0.0 { 1.0 + bal } else { 1.0 };
+        self.mono = params.mono;
         let loudness_db = (params.loudness_pct.clamp(0.0, 100.0) / 100.0) * 6.0;
         self.loudness_lin = 10.0_f32.powf(loudness_db / 20.0);
+        self.dither_bits = params.dither_bits;
         self.last_params = params.clone();
     }
 
@@ -401,9 +857,24 @@ impl DspEngine {
         for b in &mut self.bands {
             b.reset();
         }
+        for b in &mut self.peq_filters {
+            b.reset();
+        }
         self.bass_shelf.reset();
         self.treble_shelf.reset();
+        self.crossfeed_lp_l = 0.0;
+        self.crossfeed_lp_r = 0.0;
         self.limiter_gain = 1.0;
+    }
+
+    #[inline]
+    fn next_uniform(&mut self) -> f32 {
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng_state = x;
+        ((x >> 40) as f32) * (1.0 / 16_777_216.0)
     }
 
     #[inline]
@@ -418,10 +889,28 @@ impl DspEngine {
                 l = b.process(l, 0);
                 r = b.process(r, 1);
             }
+            if self.peq_enabled {
+                for b in &mut self.peq_filters[..self.peq_active_count] {
+                    l = b.process(l, 0);
+                    r = b.process(r, 1);
+                }
+            }
             l = self.bass_shelf.process(l, 0);
             r = self.bass_shelf.process(r, 1);
             l = self.treble_shelf.process(l, 0);
             r = self.treble_shelf.process(r, 1);
+        }
+
+        // BS2B headphone crossfeed: low-pass cross-bleed with energy-preserving normalization
+        if self.crossfeed_amount > 1e-4 {
+            self.crossfeed_lp_l += self.crossfeed_lp_alpha * (l - self.crossfeed_lp_l);
+            self.crossfeed_lp_r += self.crossfeed_lp_alpha * (r - self.crossfeed_lp_r);
+            let k = self.crossfeed_amount;
+            let norm = 1.0 / (1.0 + k);
+            let new_l = (l + k * self.crossfeed_lp_r) * norm;
+            let new_r = (r + k * self.crossfeed_lp_l) * norm;
+            l = new_l;
+            r = new_r;
         }
 
         if (self.stereo_width - 1.0).abs() > 1e-4 {
@@ -430,6 +919,15 @@ impl DspEngine {
             l = mid + side;
             r = mid - side;
         }
+
+        if self.mono {
+            let m = (l + r) * 0.5;
+            l = m;
+            r = m;
+        }
+
+        l *= self.balance_l;
+        r *= self.balance_r;
 
         if (self.loudness_lin - 1.0).abs() > 1e-4 {
             l *= self.loudness_lin;
@@ -454,6 +952,19 @@ impl DspEngine {
             r *= self.limiter_gain;
         } else {
             self.limiter_gain = 1.0;
+        }
+
+        // TPDF Dithering for shared-mode 16-bit or 24-bit output cleanliness
+        if self.dither_bits == 16 || self.dither_bits == 24 {
+            let lsb = if self.dither_bits == 16 {
+                1.0_f32 / 32_768.0
+            } else {
+                1.0_f32 / 8_388_608.0
+            };
+            let dl = (self.next_uniform() - self.next_uniform()) * lsb;
+            let dr = (self.next_uniform() - self.next_uniform()) * lsb;
+            l += dl;
+            r += dr;
         }
 
         (l.clamp(-1.0, 1.0), r.clamp(-1.0, 1.0))
@@ -622,5 +1133,132 @@ mod tests {
         assert!(curve[17].abs() < 0.5, "1 kHz band should be near 0 dB, got {}", curve[17]);
         assert_eq!(curve[30], -6.0);
         assert!(parse_graphic_eq("not valid eq text").is_none());
+    }
+
+    #[test]
+    fn bs2b_crossfeed_bleeds_low_frequencies_into_opposite_channel() {
+        let sr = 48_000;
+        let bass = sine_wave(150.0, sr, 2400, 0.6);
+        let mut dsp = DspEngine::new(sr);
+        dsp.update(&DspParams {
+            eq_enabled: false,
+            crossfeed_pct: 100.0,
+            ..Default::default()
+        });
+        let right_out: Vec<f32> = bass.iter().map(|&l| dsp.process_frame(l, 0.0).1).collect();
+        assert!(
+            rms(&right_out[600..]) > 0.05,
+            "expected low-freq crossfeed bleed into right channel"
+        );
+    }
+
+    #[test]
+    fn balance_and_mono_shape_stereo_channels() {
+        let mut dsp = DspEngine::new(48_000);
+        dsp.update(&DspParams {
+            eq_enabled: false,
+            balance: -0.5, // Attenuate right by 50%
+            ..Default::default()
+        });
+        let (l, r) = dsp.process_frame(0.8, 0.8);
+        assert!((l - 0.8).abs() < 1e-5);
+        assert!((r - 0.4).abs() < 1e-5);
+
+        dsp.update(&DspParams {
+            eq_enabled: false,
+            mono: true,
+            balance: 0.0,
+            ..Default::default()
+        });
+        let (ml, mr) = dsp.process_frame(0.8, 0.2);
+        assert!((ml - 0.5).abs() < 1e-5 && (mr - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn parametric_eq_boosts_target_and_parses_autoeq_format() {
+        let text = "\
+Preamp: -3.6 dB
+Filter 1: ON LSC Fc 105 Hz Gain 4.5 dB Q 0.71
+Filter 2: ON PK Fc 1000 Hz Gain 6.0 dB Q 1.41
+Filter 3: OFF HSC Fc 8000 Hz Gain -2.0 dB Q 0.70
+";
+        let (preamp, bands) = parse_parametric_eq(text).expect("AutoEQ PEQ should parse");
+        assert_eq!(preamp, Some(-3.6));
+        assert_eq!(bands.len(), 3);
+        assert_eq!(bands[0].filter_type, PeqFilterType::LowShelf);
+        assert_eq!(bands[1].filter_type, PeqFilterType::Peaking);
+        assert!(!bands[2].enabled);
+
+        let exported = export_parametric_eq(-3.6, &bands);
+        let (preamp2, bands2) = parse_parametric_eq(&exported).expect("exported PEQ should reparse");
+        assert_eq!(preamp2, Some(-3.6));
+        assert_eq!(bands2.len(), 3);
+
+        let sr = 48_000;
+        let tone = sine_wave(1000.0, sr, 4800, 0.2);
+        let mut dsp = DspEngine::new(sr);
+        dsp.update(&DspParams {
+            eq_enabled: true,
+            peq_enabled: true,
+            peq_bands: vec![PeqBand {
+                enabled: true,
+                filter_type: PeqFilterType::Peaking,
+                freq_hz: 1000.0,
+                gain_db: 6.0,
+                q: 1.41,
+            }],
+            ..Default::default()
+        });
+        let out: Vec<f32> = tone.iter().map(|&s| dsp.process_frame(s, s).0).collect();
+        assert!(rms(&out[1000..]) > rms(&tone[1000..]) * 1.7);
+    }
+
+    #[test]
+    fn tpdf_dither_adds_sub_lsb_noise_only_when_enabled() {
+        let mut dsp = DspEngine::new(48_000);
+        dsp.update(&DspParams {
+            eq_enabled: false,
+            dither_bits: 16,
+            ..Default::default()
+        });
+        let mut max_abs = 0.0_f32;
+        for _ in 0..1024 {
+            let (l, r) = dsp.process_frame(0.0, 0.0);
+            max_abs = max_abs.max(l.abs()).max(r.abs());
+        }
+        assert!(max_abs > 0.0 && max_abs <= 1.0 / 32_768.0 + 1e-7);
+    }
+
+    #[test]
+    fn profile_json_roundtrip_preserves_all_dsp_fields() {
+        let mut p = DspParams::default();
+        p.preamp_db = -2.5;
+        p.crossfeed_pct = 55.0;
+        p.balance = 0.25;
+        p.mono = true;
+        p.dither_bits = 24;
+        p.peq_enabled = true;
+        p.bands_db[0] = 4.0;
+        p.bands_db[17] = -1.5;
+        p.peq_bands = vec![PeqBand {
+            enabled: true,
+            filter_type: PeqFilterType::Peaking,
+            freq_hz: 2500.0,
+            gain_db: 3.2,
+            q: 1.8,
+        }];
+
+        let json = export_profile_json("IEM Harman", &p);
+        let (name, loaded) = import_profile_json(&json).expect("profile JSON should roundtrip");
+        assert_eq!(name, "IEM Harman");
+        assert!((loaded.preamp_db - (-2.5)).abs() < 1e-4);
+        assert!((loaded.crossfeed_pct - 55.0).abs() < 1e-4);
+        assert!((loaded.balance - 0.25).abs() < 1e-4);
+        assert!(loaded.mono);
+        assert_eq!(loaded.dither_bits, 24);
+        assert!(loaded.peq_enabled);
+        assert_eq!(loaded.bands_db[0], 4.0);
+        assert_eq!(loaded.peq_bands.len(), 1);
+        assert!((loaded.peq_bands[0].freq_hz - 2500.0).abs() < 1e-3);
     }
 }
