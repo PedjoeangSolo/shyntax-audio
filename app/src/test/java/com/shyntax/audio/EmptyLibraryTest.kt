@@ -22,6 +22,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Ignore
 import org.junit.Rule
 import org.junit.Test
@@ -33,6 +34,7 @@ import androidx.compose.ui.test.printToString
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowApplication
 
 /**
@@ -166,6 +168,7 @@ internal object LibraryTestSeed {
 }
 
 @RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [34], qualifiers = "w800dp-h2000dp")
 class EmptyLibraryTest {
 
@@ -174,6 +177,15 @@ class EmptyLibraryTest {
 
     private var controller: ActivityScenario<MainActivity>? = null
     private var launched: MainActivity? = null
+
+    @Before
+    fun setUp() {
+        android.provider.Settings.Global.putFloat(
+            ApplicationProvider.getApplicationContext<Context>().contentResolver,
+            android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
+            0f
+        )
+    }
 
     @After
     fun tearDown() {
@@ -193,9 +205,9 @@ class EmptyLibraryTest {
         composeRule.mainClock.autoAdvance = false
         controller = LibraryTestSeed.launch(listOf(LibraryTestSeed.SEEDED_TRACK_URI))
         controller!!.onActivity { launched = it }
-        // D2 v2: a filled cold start opens on Now Playing, so go to the
-        // library first. restoreLibrary() is async (Dispatchers.IO), so the
-        // category list can still appear after the tap.
+        // D2 v2: a filled cold start opens on Now Playing, so wait for async
+        // restoreLibrary() to populate the seeded track before switching to
+        // Library (same proven harness as SoundEngineNavigationTest).
         PendingFrame.await(composeRule, launched!!) {
             composeRule.onAllNodesWithText("Pustaka").fetchSemanticsNodes().isNotEmpty() ||
                 composeRule.onAllNodesWithText("Semua Lagu").fetchSemanticsNodes().isNotEmpty()
@@ -203,7 +215,12 @@ class EmptyLibraryTest {
         if (composeRule.onAllNodesWithTag(ShyntaxTestTags.NOW_PLAYING_SCREEN)
                 .fetchSemanticsNodes().isNotEmpty()
         ) {
+            PendingFrame.await(composeRule, launched!!) {
+                composeRule.onAllNodesWithText("Belum ada lagu").fetchSemanticsNodes().isEmpty()
+            }
+            PendingFrame.settle(composeRule, launched!!)
             composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_LIBRARY).performClick()
+            PendingFrame.settle(composeRule, launched!!)
         }
         PendingFrame.await(composeRule, launched!!) {
             composeRule.onAllNodesWithText("Semua Lagu").fetchSemanticsNodes().isNotEmpty()
@@ -375,11 +392,16 @@ class EmptyLibraryTest {
             composeRule.onAllNodesWithTag(ShyntaxTestTags.NOW_PLAYING_SCREEN)
                 .fetchSemanticsNodes().isNotEmpty()
         }
+        PendingFrame.await(composeRule, launched!!) {
+            composeRule.onAllNodesWithText("Belum ada lagu").fetchSemanticsNodes().isEmpty()
+        }
+        PendingFrame.settle(composeRule, launched!!)
         composeRule.onNodeWithTag(ShyntaxTestTags.NOW_PLAYING_SCREEN).assertIsDisplayed()
         composeRule.onNodeWithText("NOW PLAYING").assertIsDisplayed()
         composeRule.onNodeWithText("MUSIC LIBRARY").assertDoesNotExist()
 
         composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_LIBRARY).performClick()
+        PendingFrame.settle(composeRule, launched!!)
         PendingFrame.await(composeRule, launched!!) {
             composeRule.onAllNodesWithText("Semua Lagu").fetchSemanticsNodes().isNotEmpty()
         }

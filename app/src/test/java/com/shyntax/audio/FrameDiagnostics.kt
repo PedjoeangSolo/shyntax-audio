@@ -8,6 +8,11 @@ import android.view.ViewGroup
 import androidx.compose.runtime.Recomposer
 import androidx.compose.runtime.snapshots.ObserverHandle
 import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.test.SemanticsNodeInteraction
+import androidx.compose.ui.test.junit4.ComposeTestRule
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.printToString
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
@@ -374,54 +379,100 @@ object PendingFrame {
      * (run 52022834956). Timeout sama 10 detik, asersi tidak diubah.
      */
     fun await(
-        rule: androidx.compose.ui.test.junit4.ComposeTestRule,
+        rule: ComposeTestRule,
         activity: Activity,
         timeoutMillis: Long = 10_000,
         condition: () -> Boolean
     ) {
         val deadline = System.currentTimeMillis() + timeoutMillis
+        var lastError: Throwable? = null
         while (true) {
-            runCatching { rule.mainClock.advanceTimeByFrame() }
-            runCatching { org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle() }
-            runCatching { drawDecor(activity) }
-            if (runCatching { condition() }.getOrDefault(false)) return
+            stepAndDraw(rule, activity)
+            val result = runCatching { condition() }
+            if (result.getOrDefault(false)) return
+            lastError = result.exceptionOrNull()
             check(System.currentTimeMillis() < deadline) {
-                "Condition still not satisfied after $timeoutMillis ms"
+                val tree = runCatching {
+                    rule.onRoot().printToString().take(1500)
+                }.getOrElse { "unreadable: $it" }
+                "Condition still not satisfied after $timeoutMillis ms" +
+                    (lastError?.let { " (lastError=$it)" } ?: "") +
+                    "\n$tree"
             }
             Thread.sleep(50)
         }
     }
 
-    fun settle(rule: androidx.compose.ui.test.junit4.ComposeTestRule, activity: Activity) {
-        repeat(10) {
-            // Majukan jam tes dulu supaya rekomposisi dan layout hasil klik
-            // benar-benar jalan; menggambar sebelum itu cuma menggambar
-            // frame lama, lalu asersinya mengotori layer lagi.
-            runCatching { rule.mainClock.advanceTimeByFrame() }
-            runCatching { org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle() }
-            // Robolectric vector draw-cache can NPE on Bitmap.createBitmap
-            // inside decor.draw (run 52020562857); a failed draw must not
-            // fail the test, the semantics assertions still decide.
-            runCatching { drawDecor(activity) }
-            if (dirtyLayerCount(activity) == 0) return
+    fun settle(rule: ComposeTestRule, activity: Activity) {
+        repeat(10) { step ->
+            stepAndDraw(rule, activity)
+            // Always run at least 4 frames so popup/sheet attachment and
+            // zero-duration scroll/transition animations complete before any
+            // subsequent fetchSemanticsNode calls waitForIdle on a paused clock.
+            if (step >= 3 && dirtyLayerCount(activity) == 0) return
         }
     }
 
-    private fun drawDecor(activity: Activity) {
-        val decor = activity.window?.decorView ?: return
-        if (decor.width <= 0 || decor.height <= 0) return
-        val bitmap = android.graphics.Bitmap.createBitmap(
-            decor.width, decor.height, android.graphics.Bitmap.Config.ARGB_8888
-        )
-        try {
-            decor.draw(android.graphics.Canvas(bitmap))
-        } finally {
-            bitmap.recycle()
+    fun scrollTo(
+        rule: ComposeTestRule,
+        activity: Activity,
+        node: SemanticsNodeInteraction
+    ): SemanticsNodeInteraction {
+        node.performScrollTo()
+        // BringIntoView launches a scroll coroutine awaiting Compose clock frames;
+        // advance clock time + drain/draw so waitForIdle cannot spin to OOM on a
+        // paused clock (run 52024007122).
+        runCatching { rule.mainClock.advanceTimeBy(1_000) }
+        settle(rule, activity)
+        return node
+    }
+
+    private fun stepAndDraw(rule: ComposeTestRule, activity: Activity) {
+        // Drain completed IO->Main continuations first, flush global snapshot
+        // writes into Recomposer invalidations, advance one Compose frame, then
+        // drain newly posted popup/layout work and draw all windows.
+        runCatching { org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle() }
+        runCatching { Snapshot.sendApplyNotifications() }
+        runCatching { rule.mainClock.advanceTimeByFrame() }
+        runCatching { org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle() }
+        drawAllWindows(activity)
+    }
+
+    private fun windowRoots(activity: Activity): List<View> {
+        val views = runCatching {
+            val wmgClass = Class.forName("android.view.WindowManagerGlobal")
+            val instance = wmgClass.getMethod("getInstance").invoke(null)
+            val viewsField = wmgClass.getDeclaredField("mViews").apply { isAccessible = true }
+            (viewsField.get(instance) as? List<*>)?.filterIsInstance<View>().orEmpty()
+        }.getOrDefault(emptyList())
+        val decor = activity.window?.decorView
+        return when {
+            views.isNotEmpty() -> views
+            decor != null -> listOf(decor)
+            else -> emptyList()
+        }
+    }
+
+    private fun drawAllWindows(activity: Activity) {
+        windowRoots(activity).forEach { root ->
+            // Robolectric vector draw-cache can NPE on Bitmap.createBitmap
+            // inside view.draw (run 52020562857); a failed draw must not
+            // fail the test, the semantics assertions still decide.
+            runCatching {
+                if (root.width <= 0 || root.height <= 0) return@runCatching
+                val bitmap = android.graphics.Bitmap.createBitmap(
+                    root.width, root.height, android.graphics.Bitmap.Config.ARGB_8888
+                )
+                try {
+                    root.draw(android.graphics.Canvas(bitmap))
+                } finally {
+                    bitmap.recycle()
+                }
+            }
         }
     }
 
     private fun dirtyLayerCount(activity: Activity): Int {
-        val root = activity.window?.decorView ?: return 0
         var total = 0
         fun walk(view: View) {
             if (view.javaClass.name.contains("AndroidComposeView")) {
@@ -433,7 +484,7 @@ object PendingFrame {
             }
             if (view is ViewGroup) for (i in 0 until view.childCount) walk(view.getChildAt(i))
         }
-        walk(root)
+        windowRoots(activity).forEach { walk(it) }
         return total
     }
 }

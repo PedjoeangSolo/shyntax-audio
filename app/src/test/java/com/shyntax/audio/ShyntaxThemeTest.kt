@@ -8,8 +8,8 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
-import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ActivityScenario
@@ -245,7 +245,10 @@ class ShyntaxThemeTest {
         val library = drawnMeanLuminance(activity)
         assertTrue("Library should be light, mean luminance $library", library > 0.55)
 
-        composeRule.onNodeWithText("Mesin Suara").performScrollTo().performClick()
+        PendingFrame.scrollTo(
+            composeRule, activity,
+            composeRule.onNodeWithText("Mesin Suara")
+        ).performClick()
         PendingFrame.settle(composeRule, activity)
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_SCREEN).assertIsDisplayed()
         val soundEngine = drawnMeanLuminance(activity)
@@ -276,6 +279,11 @@ class ShyntaxThemeTest {
         composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_LIBRARY).performClick()
         PendingFrame.settle(composeRule, activity)
         composeRule.onNodeWithTag(ShyntaxTestTags.SETTINGS_BUTTON).performClick()
+        PendingFrame.await(composeRule, activity) {
+            composeRule.onAllNodesWithText("Tampilan dan Nuansa").fetchSemanticsNodes().isNotEmpty()
+        }
+        // Beta.5 Settings sheet nests theme chips under "Tampilan dan Nuansa".
+        composeRule.onNodeWithText("Tampilan dan Nuansa").performClick()
         PendingFrame.settle(composeRule, activity)
         composeRule.onNodeWithTag(ShyntaxTestTags.THEME_OPTION_LIGHT).assertIsDisplayed()
 
@@ -287,7 +295,7 @@ class ShyntaxThemeTest {
             .getString(ShyntaxThemeSettings.KEY_THEME_MODE, null)
         assertEquals("light", stored)
 
-        composeRule.onNodeWithText("Tutup").performClick()
+        composeRule.onNodeWithContentDescription("Tutup pengaturan").performClick()
         PendingFrame.settle(composeRule, activity)
         composeRule.onNodeWithTag(ShyntaxTestTags.LIBRARY_SCREEN).assertIsDisplayed()
         val luminance = drawnMeanLuminance(activity)

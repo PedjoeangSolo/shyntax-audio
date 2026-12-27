@@ -12,12 +12,14 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import org.junit.After
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import androidx.test.core.app.ActivityScenario
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 /**
  * Batch 1 tiered Back behaviour, plan option 1: driven through the whole
@@ -35,6 +37,7 @@ import org.robolectric.annotation.Config
  * behaviour that is reachable through the UI.
  */
 @RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [34], qualifiers = "w800dp-h2000dp")
 class LibraryBackNavigationTest {
 
@@ -43,6 +46,16 @@ class LibraryBackNavigationTest {
 
     private var controller: ActivityScenario<MainActivity>? = null
     private var launched: MainActivity? = null
+
+    @Before
+    fun setUp() {
+        android.provider.Settings.Global.putFloat(
+            androidx.test.core.app.ApplicationProvider
+                .getApplicationContext<android.content.Context>().contentResolver,
+            android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
+            0f
+        )
+    }
 
     @After
     fun tearDown() {
@@ -54,9 +67,9 @@ class LibraryBackNavigationTest {
         composeRule.mainClock.autoAdvance = false
         controller = LibraryTestSeed.launch(listOf(LibraryTestSeed.SEEDED_TRACK_URI))
         controller!!.onActivity { launched = it }
-        // D2 v2: a filled cold start opens on Now Playing, so go to the
-        // library first. restoreLibrary() is async (Dispatchers.IO), so the
-        // category list can still appear after the tap.
+        // D2 v2: a filled cold start opens on Now Playing, so wait for async
+        // restoreLibrary() to populate the seeded track before switching to
+        // Library (same proven harness as SoundEngineNavigationTest).
         PendingFrame.await(composeRule, launched!!) {
             composeRule.onAllNodesWithText("Pustaka").fetchSemanticsNodes().isNotEmpty() ||
                 composeRule.onAllNodesWithText("Semua Lagu").fetchSemanticsNodes().isNotEmpty()
@@ -64,7 +77,12 @@ class LibraryBackNavigationTest {
         if (composeRule.onAllNodesWithTag(ShyntaxTestTags.NOW_PLAYING_SCREEN)
                 .fetchSemanticsNodes().isNotEmpty()
         ) {
+            PendingFrame.await(composeRule, launched!!) {
+                composeRule.onAllNodesWithText("Belum ada lagu").fetchSemanticsNodes().isEmpty()
+            }
+            PendingFrame.settle(composeRule, launched!!)
             composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_LIBRARY).performClick()
+            PendingFrame.settle(composeRule, launched!!)
         }
         PendingFrame.await(composeRule, launched!!) {
             composeRule.onAllNodesWithText("Semua Lagu").fetchSemanticsNodes().isNotEmpty()
