@@ -2633,7 +2633,7 @@ private fun AudioHome(
                 onMiniClick = { onShowEqualizer(false); showSettings = false; showSoundEngine = false; showLibraryChoice = false },
                 onPlayPause = onPlayPause,
                 onSeek = onSeek,
-                onLibrary = { onShowEqualizer(false); showSettings = false; showSoundEngine = false; searchMode = false; tab = "Beranda"; showLibraryChoice = true },
+                onLibrary = { onShowEqualizer(false); showSettings = false; showSoundEngine = false; if (searchMode) { searchMode = false; tab = "Beranda"; groupFilter = null }; showLibraryChoice = true },
                 onEqualizer = { showSettings = false; eqInitialTab = 0; onShowEqualizer(true) },
                 onSearch = { onShowEqualizer(false); showSettings = false; showSoundEngine = false; searchMode = true; tab = "Lagu"; showLibraryChoice = true },
                 onMoreSettings = { onShowEqualizer(false); showSettings = true }
@@ -2681,7 +2681,7 @@ private fun AudioHome(
                 onMiniClick = { onShowEqualizer(false); showSettings = false; showSoundEngine = false; showLibraryChoice = false },
                 onPlayPause = onPlayPause,
                 onSeek = onSeek,
-                onLibrary = { onShowEqualizer(false); showSettings = false; showSoundEngine = false; searchMode = false; tab = "Beranda"; showLibraryChoice = true },
+                onLibrary = { onShowEqualizer(false); showSettings = false; showSoundEngine = false; if (searchMode) { searchMode = false; tab = "Beranda"; groupFilter = null }; showLibraryChoice = true },
                 onEqualizer = { showSettings = false; eqInitialTab = 0; onShowEqualizer(true) },
                 onSearch = { onShowEqualizer(false); showSettings = false; showSoundEngine = false; searchMode = true; tab = "Lagu"; showLibraryChoice = true },
                 onMoreSettings = { onShowEqualizer(false); showSettings = true }
@@ -2763,7 +2763,7 @@ private fun AudioHome(
             onMiniClick = { showSoundEngine = false; showLibraryChoice = false },
             onPlayPause = onPlayPause,
             onSeek = onSeek,
-            onLibrary = { showSoundEngine = false; searchMode = false; tab = "Beranda"; showLibraryChoice = true },
+            onLibrary = { showSoundEngine = false; if (searchMode) { searchMode = false; tab = "Beranda"; groupFilter = null }; showLibraryChoice = true },
             onEqualizer = { eqInitialTab = 0; onShowEqualizer(true) },
             onSearch = { showSoundEngine = false; searchMode = true; tab = "Lagu"; showLibraryChoice = true },
             onMoreSettings = { showSettings = true }
@@ -3301,7 +3301,7 @@ MainBottomBar(
             onMiniClick = { showSoundEngine = false; showLibraryChoice = false },
             onPlayPause = onPlayPause,
             onSeek = onSeek,
-            onLibrary = { showSoundEngine = false; searchMode = false; tab = "Beranda"; showLibraryChoice = true },
+            onLibrary = { showSoundEngine = false; searchMode = false; tab = "Beranda"; groupFilter = null; favoritesOnly = false; hierarchyPath = null; openPlaylist = null; pickingForPlaylist = false; showLibraryChoice = true },
             onEqualizer = { eqInitialTab = 0; onShowEqualizer(true) },
             onSearch = { showSoundEngine = false; searchMode = true; tab = "Lagu"; showLibraryChoice = true },
             onMoreSettings = { showSettings = true }
@@ -3764,7 +3764,7 @@ MainBottomBar(
             onMiniClick = { showSoundEngine = false; showLibraryChoice = false },
             onPlayPause = onPlayPause,
             onSeek = onSeek,
-            onLibrary = { showSoundEngine = false; searchMode = false; tab = "Beranda"; showLibraryChoice = true },
+            onLibrary = { showSoundEngine = false; if (searchMode) { searchMode = false; tab = "Beranda"; groupFilter = null }; showLibraryChoice = true },
             onEqualizer = { eqInitialTab = 0; onShowEqualizer(true) },
             onSearch = { showSoundEngine = false; searchMode = true; tab = "Lagu"; showLibraryChoice = true },
             onMoreSettings = { showSettings = true }

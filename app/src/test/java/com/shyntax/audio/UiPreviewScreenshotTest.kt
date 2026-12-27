@@ -4,6 +4,7 @@ import android.app.Activity
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.view.View
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -13,6 +14,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
 import androidx.test.core.app.ActivityScenario
@@ -187,8 +189,14 @@ class UiPreviewScreenshotTest {
         composeRule.onNodeWithTag(ShyntaxTestTags.NOW_PLAYING_SCREEN).assertIsDisplayed()
         captureActivityView(activity, "compact_360dp_now_playing.png")
 
-        // 2. Sound Engine — Mesin tab on compact 360x640dp screen
-        composeRule.onNodeWithContentDescription("Menu").performClick()
+        // 2. Sound Engine — Mesin tab on compact 360x640dp screen.
+        // On a short 360x640dp verticalScroll viewport, raw touch injection
+        // triggers a focus-scroll between ACTION_DOWN and ACTION_UP that moves
+        // the Menu button out from under ACTION_UP (run 52035321136); assert
+        // visibility and invoke its OnClick semantics action directly.
+        composeRule.onNodeWithContentDescription("Menu")
+            .assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.OnClick)
         PendingFrame.await(composeRule, activity) {
             composeRule.onAllNodesWithText("Mesin Suara").fetchSemanticsNodes().isNotEmpty()
         }
