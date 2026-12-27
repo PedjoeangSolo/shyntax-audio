@@ -56,6 +56,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -2783,84 +2784,134 @@ private fun AudioHome(
             Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp)
+                .padding(start = 14.dp, end = 14.dp, top = 8.dp)
         ) {
-        // Row 1: Brand title (never wraps) + single Settings icon button
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            Icon(Icons.Default.GraphicEq, contentDescription = null, tint = Ice, modifier = Modifier.size(22.dp))
-            Spacer(Modifier.width(8.dp))
-            Text(
-                text = buildAnnotatedString {
-                    withStyle(SpanStyle(color = ShyntaxText)) { append("SHYNTAX") }
-                    withStyle(SpanStyle(color = Ice)) { append(" AUDIO") }
-                },
-                fontSize = 21.sp,
-                fontWeight = FontWeight.Black,
-                letterSpacing = 1.2.sp,
-                maxLines = 1,
-                softWrap = false,
-                modifier = Modifier.weight(1f)
-            )
-            IconButton(
-                onClick = { showSettings = true },
-                modifier = Modifier.size(48.dp).testTag(ShyntaxTestTags.SETTINGS_BUTTON)
-            ) {
-                Icon(Icons.Default.Settings, "Pengaturan", tint = Ice)
-            }
-        }
-        // Row 2: Subtitle + version badge cleanly separated from brand row
+        // Compact brand + library header: brand badge, title, version pill, Scan & Settings
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)
         ) {
-            Text(
-                text = "MUSIC LIBRARY",
-                color = MutedText,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 1.6.sp,
-                maxLines = 1,
-                softWrap = false,
-                modifier = Modifier.weight(1f)
-            )
-            Surface(color = PanelRaised, shape = RoundedCornerShape(50)) {
-                Text(
-                    text = "v${BuildConfig.VERSION_NAME}",
-                    color = Ice,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    softWrap = false
-                )
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .background(ShyntaxSelectedFill, RoundedCornerShape(10.dp))
+                    .border(1.dp, Ice.copy(alpha = 0.28f), RoundedCornerShape(10.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Default.GraphicEq, contentDescription = null, tint = Ice, modifier = Modifier.size(20.dp))
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = buildAnnotatedString {
+                            withStyle(SpanStyle(color = ShyntaxText)) { append("SHYNTAX") }
+                            withStyle(SpanStyle(color = Ice)) { append(" AUDIO") }
+                        },
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Black,
+                        letterSpacing = 1.sp,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                    Spacer(Modifier.width(7.dp))
+                    Surface(
+                        color = PanelRaised,
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(1.dp, ShyntaxBorder)
+                    ) {
+                        Text(
+                            text = "v${BuildConfig.VERSION_NAME}",
+                            color = Ice,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "MUSIC LIBRARY",
+                        color = MutedText,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.5.sp,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                    if (tracks.isNotEmpty()) {
+                        Text(
+                            text = "• ${tracks.size} lagu",
+                            color = Ice.copy(alpha = 0.85f),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.width(6.dp))
+            Surface(
+                onClick = onScan,
+                color = PanelRaised,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, ShyntaxBorder)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Default.Refresh, null, tint = Ice, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Pindai", color = ShyntaxText, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                }
+            }
+            Spacer(Modifier.width(4.dp))
+            IconButton(
+                onClick = { showSettings = true },
+                modifier = Modifier.size(44.dp).testTag(ShyntaxTestTags.SETTINGS_BUTTON)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .background(PanelRaised, RoundedCornerShape(10.dp))
+                        .border(1.dp, ShyntaxBorder, RoundedCornerShape(10.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Default.Settings, "Pengaturan", tint = Ice, modifier = Modifier.size(18.dp))
+                }
             }
         }
-        Spacer(Modifier.height(6.dp))
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        if (scanStatus.isNotBlank()) {
             Text(
                 text = scanStatus,
                 color = MutedText,
-                fontSize = 12.sp,
-                modifier = Modifier.weight(1f),
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
             )
-            TextButton(onClick = onScan) {
-                Icon(Icons.Default.Refresh, null, tint = Ice, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("Pindai", fontSize = 12.sp)
-            }
         }
-        Spacer(Modifier.height(6.dp))
         OutlinedTextField(
             value = query, onValueChange = { query = it; groupFilter = null },
             modifier = Modifier.fillMaxWidth(), singleLine = true,
             placeholder = { Text("Cari lagu, album, atau artis…", color = MutedText, fontSize = 13.sp) },
-            leadingIcon = { Icon(Icons.Default.Search, null, tint = Ice) },
+            leadingIcon = { Icon(Icons.Default.Search, null, tint = Ice, modifier = Modifier.size(20.dp)) },
             trailingIcon = { if (query.isNotEmpty()) IconButton(onClick = { query = "" }) { Icon(Icons.Default.Close, "Hapus") } },
-            shape = RoundedCornerShape(14.dp), colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = Ice, unfocusedBorderColor = ShyntaxBorder,
-                focusedTextColor = ShyntaxText, unfocusedTextColor = ShyntaxText
+            shape = RoundedCornerShape(16.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedContainerColor = PanelRaised,
+                unfocusedContainerColor = Panel,
+                focusedBorderColor = Ice,
+                unfocusedBorderColor = ShyntaxBorder,
+                focusedTextColor = ShyntaxText,
+                unfocusedTextColor = ShyntaxText
             )
         )
         Spacer(Modifier.height(8.dp))
@@ -2969,34 +3020,51 @@ private fun AudioHome(
                 onClick = { onShowVisualizerSettings(true) }
             )
         }
-        Text(
-            when {
-                favoritesOnly -> "LAGU FAVORIT"
-                tab == "Folder" && groupFilter != null -> selectedFolderName.uppercase()
-                groupFilter != null -> groupFilter!!.uppercase()
-                tab == "Riwayat" -> "TERAKHIR DIPUTAR"
-                else -> when (tab) { "Album" -> "ALBUM"; "Artis" -> "ARTIS"; "Artis Album" -> "ARTIS ALBUM"; "Aliran" -> "ALIRAN"; "Tahun" -> "TAHUN"; "Komposer" -> "KOMPOSER"; "Folder" -> "FOLDER"; "Hirarki" -> "HIRARKI FOLDER"; "Daftar Putar" -> "DAFTAR PUTAR"; "Beranda" -> "PUSTAKA"; else -> "SEMUA LAGU" }
-            },
-            color = Ice, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp,
-            modifier = Modifier.padding(top = 10.dp, bottom = 8.dp)
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                when {
+                    favoritesOnly -> "LAGU FAVORIT"
+                    tab == "Folder" && groupFilter != null -> selectedFolderName.uppercase()
+                    groupFilter != null -> groupFilter!!.uppercase()
+                    tab == "Riwayat" -> "TERAKHIR DIPUTAR"
+                    else -> when (tab) { "Album" -> "ALBUM"; "Artis" -> "ARTIS"; "Artis Album" -> "ARTIS ALBUM"; "Aliran" -> "ALIRAN"; "Tahun" -> "TAHUN"; "Komposer" -> "KOMPOSER"; "Folder" -> "FOLDER"; "Hirarki" -> "HIRARKI FOLDER"; "Daftar Putar" -> "DAFTAR PUTAR"; "Beranda" -> "PUSTAKA"; else -> "SEMUA LAGU" }
+                },
+                color = Ice, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.6.sp,
+                modifier = Modifier.weight(1f)
+            )
+            if (tab == "Beranda" && query.isBlank() && !favoritesOnly && tracks.isNotEmpty()) {
+                Text(
+                    "${tracks.map { it.album }.distinct().size} album • ${tracks.map { it.artist }.distinct().size} artis",
+                    color = MutedText, fontSize = 11.sp, maxLines = 1
+                )
+            }
+        }
         if (tab == "Beranda" && query.isBlank() && !favoritesOnly) {
             data class Category(val label: String, val icon: androidx.compose.ui.graphics.vector.ImageVector, val color: Color, val count: String, val action: () -> Unit)
-            val categories = listOf(
+            val featured = listOf(
                 Category("Semua Lagu", Icons.Default.MusicNote, Color(0xFF5B8DEF), "${tracks.size} lagu") { tab = "Lagu"; groupFilter = null },
-                Category("Folder", Icons.Default.Folder, Color(0xFF4C7DD9), "${tracks.map { it.folderPath }.distinct().size} folder") { tab = "Folder"; groupFilter = null },
-                Category("Hirarki Folder", Icons.Default.AccountTree, Color(0xFF5B6EE1), "") { tab = "Hirarki"; hierarchyPath = null },
-                Category("Album", Icons.Default.Album, Color(0xFF7A5FD0), "${tracks.map { it.album }.distinct().size} album") { tab = "Album"; groupFilter = null },
-                Category("Artis", Icons.Default.Mic, Color(0xFF8E6BC8), "${tracks.map { it.artist }.distinct().size} artis") { tab = "Artis"; groupFilter = null },
-                Category("Artis Album", Icons.Default.Person, Color(0xFF9A6BC0), "${tracks.map { it.albumArtist.ifBlank { "Tidak diketahui" } }.distinct().size} artis") { tab = "Artis Album"; groupFilter = null },
-                Category("Aliran", Icons.Default.MusicNote, Color(0xFFB05A8A), "${tracks.map { it.genre.ifBlank { "Tidak diketahui" } }.distinct().size} aliran") { tab = "Aliran"; groupFilter = null },
-                Category("Tahun", Icons.Default.DateRange, Color(0xFF3FA7A3), "${tracks.map { it.year.ifBlank { "Tidak diketahui" } }.distinct().size} tahun") { tab = "Tahun"; groupFilter = null },
-                Category("Komposer", Icons.Default.LibraryMusic, Color(0xFF4CAF7D), "${tracks.map { it.composer.ifBlank { "Tidak diketahui" } }.distinct().size} komposer") { tab = "Komposer"; groupFilter = null },
-                Category("Daftar Putar", Icons.Default.QueueMusic, Color(0xFFB08968), "${playlists.size} daftar") { tab = "Daftar Putar"; openPlaylist = null },
-                Category("Favorit", Icons.Default.Favorite, Color(0xFFD95F6E), "${tracks.count { it.isFavorite }} lagu") { tab = "Lagu"; favoritesOnly = true; groupFilter = null },
-                Category("Riwayat", Icons.Default.History, Color(0xFF607D8B), "") { tab = "Riwayat"; groupFilter = null }
+                Category("Album", Icons.Default.Album, Color(0xFF8A6CE0), "${tracks.map { it.album }.distinct().size} album") { tab = "Album"; groupFilter = null },
+                Category("Artis", Icons.Default.Mic, Color(0xFFA074D8), "${tracks.map { it.artist }.distinct().size} artis") { tab = "Artis"; groupFilter = null },
+                Category("Daftar Putar", Icons.Default.QueueMusic, Color(0xFFD09768), "${playlists.size} daftar") { tab = "Daftar Putar"; openPlaylist = null }
             )
-            LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            val secondary = listOf(
+                Category("Folder", Icons.Default.Folder, Color(0xFF4C88E0), "${tracks.map { it.folderPath }.distinct().size} folder") { tab = "Folder"; groupFilter = null },
+                Category("Hirarki Folder", Icons.Default.AccountTree, Color(0xFF6677E8), "") { tab = "Hirarki"; hierarchyPath = null },
+                Category("Artis Album", Icons.Default.Person, Color(0xFFA678CC), "${tracks.map { it.albumArtist.ifBlank { "Tidak diketahui" } }.distinct().size} artis") { tab = "Artis Album"; groupFilter = null },
+                Category("Aliran", Icons.Default.MusicNote, Color(0xFFC26498), "${tracks.map { it.genre.ifBlank { "Tidak diketahui" } }.distinct().size} aliran") { tab = "Aliran"; groupFilter = null },
+                Category("Tahun", Icons.Default.DateRange, Color(0xFF3FB2AE), "${tracks.map { it.year.ifBlank { "Tidak diketahui" } }.distinct().size} tahun") { tab = "Tahun"; groupFilter = null },
+                Category("Komposer", Icons.Default.LibraryMusic, Color(0xFF4FBC88), "${tracks.map { it.composer.ifBlank { "Tidak diketahui" } }.distinct().size} komposer") { tab = "Komposer"; groupFilter = null },
+                Category("Favorit", Icons.Default.Favorite, Color(0xFFE06474), "${tracks.count { it.isFavorite }} lagu") { tab = "Lagu"; favoritesOnly = true; groupFilter = null },
+                Category("Riwayat", Icons.Default.History, Color(0xFF6E90A0), "") { tab = "Riwayat"; groupFilter = null }
+            )
+            LazyColumn(
+                Modifier.weight(1f),
+                contentPadding = PaddingValues(bottom = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 when (libraryDisplayState) {
                     LibraryDisplayState.LOADING -> item { LoadingLibrary() }
                     LibraryDisplayState.EMPTY -> item {
@@ -3004,17 +3072,137 @@ private fun AudioHome(
                     }
                     // With no songs yet the category list is all zeroes and dead ends,
                     // so the empty or loading state above stands alone until tracks land.
-                    LibraryDisplayState.FILLED -> items(categories) { category ->
-                        Row(
-                            Modifier.fillMaxWidth().clickable { category.action() }.padding(vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Box(Modifier.size(46.dp).background(category.color, androidx.compose.foundation.shape.CircleShape), contentAlignment = Alignment.Center) {
-                                Icon(category.icon, null, tint = Color.White, modifier = Modifier.size(24.dp))
+                    LibraryDisplayState.FILLED -> {
+                        items(featured.chunked(2)) { pair ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                pair.forEach { category ->
+                                    Surface(
+                                        onClick = category.action,
+                                        color = Panel,
+                                        shape = RoundedCornerShape(16.dp),
+                                        border = BorderStroke(1.dp, ShyntaxBorder),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Column(Modifier.padding(14.dp)) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(38.dp)
+                                                        .background(category.color.copy(alpha = 0.18f), RoundedCornerShape(11.dp)),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Icon(category.icon, null, tint = category.color, modifier = Modifier.size(20.dp))
+                                                }
+                                                Spacer(Modifier.weight(1f))
+                                                Icon(
+                                                    Icons.Default.ChevronRight,
+                                                    null,
+                                                    tint = MutedText.copy(alpha = 0.65f),
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                            Spacer(Modifier.height(10.dp))
+                                            Text(
+                                                category.label,
+                                                color = ShyntaxText,
+                                                fontSize = 15.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Spacer(Modifier.height(2.dp))
+                                            Text(
+                                                category.count,
+                                                color = MutedText,
+                                                fontSize = 12.sp,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                }
                             }
-                            Spacer(Modifier.width(16.dp))
-                            Text(category.label, color = ShyntaxText, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                            if (category.count.isNotBlank()) Text(category.count, color = MutedText, fontSize = 11.sp)
+                        }
+                        item {
+                            Text(
+                                "TELUSURI LAINNYA",
+                                color = MutedText,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 1.4.sp,
+                                modifier = Modifier.padding(top = 2.dp, start = 2.dp)
+                            )
+                        }
+                        item {
+                            Surface(
+                                color = Panel,
+                                shape = RoundedCornerShape(16.dp),
+                                border = BorderStroke(1.dp, ShyntaxBorder),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column {
+                                    secondary.forEachIndexed { idx, category ->
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable { category.action() }
+                                                .padding(horizontal = 14.dp, vertical = 11.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(36.dp)
+                                                    .background(category.color.copy(alpha = 0.16f), RoundedCornerShape(10.dp)),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(category.icon, null, tint = category.color, modifier = Modifier.size(19.dp))
+                                            }
+                                            Spacer(Modifier.width(14.dp))
+                                            Text(
+                                                category.label,
+                                                color = ShyntaxText,
+                                                fontSize = 15.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                modifier = Modifier.weight(1f),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            if (category.count.isNotBlank()) {
+                                                Surface(
+                                                    color = PanelRaised,
+                                                    shape = RoundedCornerShape(999.dp)
+                                                ) {
+                                                    Text(
+                                                        category.count,
+                                                        color = MutedText,
+                                                        fontSize = 11.sp,
+                                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                                                    )
+                                                }
+                                                Spacer(Modifier.width(6.dp))
+                                            }
+                                            Icon(
+                                                Icons.Default.ChevronRight,
+                                                null,
+                                                tint = MutedText.copy(alpha = 0.6f),
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                        if (idx < secondary.lastIndex) {
+                                            HorizontalDivider(
+                                                color = ShyntaxBorder.copy(alpha = 0.45f),
+                                                thickness = 0.5.dp,
+                                                modifier = Modifier.padding(start = 64.dp, end = 14.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -3289,7 +3477,8 @@ private fun AudioHome(
                 }
             }
         }
-MainBottomBar(
+        }
+        MainBottomBar(
             selected = "Pustaka",
             showMiniPlayer = true,
             artwork = artwork,
@@ -3306,7 +3495,6 @@ MainBottomBar(
             onSearch = { showSoundEngine = false; searchMode = true; tab = "Lagu"; showLibraryChoice = true },
             onMoreSettings = { showSettings = true }
         )
-    }
     }
     } else {
         val activeIndex = playingTrackIndex.takeIf { it in tracks.indices } ?: -1
@@ -4620,6 +4808,7 @@ internal fun trackMatchesQuery(title: String, artist: String, album: String, que
  * atas navigasi 4 ikon (pustaka, equalizer, cari, pengaturan lainnya).
  * Tampil di semua layar selain Putar utama; di Putar hanya navigasinya.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MainBottomBar(
     selected: String,
@@ -4642,8 +4831,9 @@ private fun MainBottomBar(
     var miniSeekPosition by remember { mutableFloatStateOf(0f) }
     Surface(
         color = ShyntaxBottomBar,
-        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-        tonalElevation = 8.dp,
+        shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
+        border = BorderStroke(1.dp, ShyntaxBorder.copy(alpha = 0.65f)),
+        tonalElevation = 6.dp,
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
@@ -4655,22 +4845,29 @@ private fun MainBottomBar(
                     if (artwork != null) {
                         Image(
                             artwork.asImageBitmap(), "Sampul lagu",
-                            Modifier.size(48.dp).background(PanelRaised, RoundedCornerShape(10.dp)),
+                            Modifier
+                                .size(46.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .border(1.dp, ShyntaxBorder, RoundedCornerShape(10.dp)),
                             contentScale = ContentScale.Crop
                         )
                     } else {
                         Box(
-                            Modifier.size(48.dp).background(PanelRaised, RoundedCornerShape(10.dp)),
+                            Modifier
+                                .size(46.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(PanelRaised)
+                                .border(1.dp, ShyntaxBorder, RoundedCornerShape(10.dp)),
                             contentAlignment = Alignment.Center
                         ) {
-                            Icon(Icons.Default.MusicNote, null, tint = Ice)
+                            Icon(Icons.Default.MusicNote, null, tint = Ice, modifier = Modifier.size(22.dp))
                         }
                     }
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
                         Text(
                             title.ifBlank { "Belum ada lagu" },
-                            color = ShyntaxText, fontSize = 15.sp,
+                            color = ShyntaxText, fontSize = 14.5.sp,
                             fontWeight = FontWeight.SemiBold, maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -4680,13 +4877,23 @@ private fun MainBottomBar(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    IconButton(onClick = onPlayPause, modifier = Modifier.size(48.dp)) {
-                        Icon(
-                            if (playing) Icons.Default.Pause else Icons.Default.PlayArrow,
-                            "Putar/Jeda", tint = ShyntaxText, modifier = Modifier.size(32.dp)
-                        )
+                    Spacer(Modifier.width(6.dp))
+                    IconButton(onClick = onPlayPause, modifier = Modifier.size(44.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .background(ShyntaxSelectedFill, CircleShape)
+                                .border(1.dp, Ice.copy(alpha = 0.3f), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                if (playing) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                "Putar/Jeda", tint = Ice, modifier = Modifier.size(22.dp)
+                            )
+                        }
                     }
                 }
+                Spacer(Modifier.height(4.dp))
                 val miniMax = duration.coerceAtLeast(1L).toFloat()
                 val miniValue = if (duration > 0L) {
                     (if (miniSeeking) miniSeekPosition else position.toFloat())
@@ -4702,12 +4909,37 @@ private fun MainBottomBar(
                         miniSeeking = false
                     },
                     valueRange = 0f..miniMax,
-                    colors = SliderDefaults.colors(
-                        thumbColor = Ice,
-                        activeTrackColor = Ice,
-                        inactiveTrackColor = ShyntaxInactiveTrack
-                    ),
-                    modifier = Modifier.fillMaxWidth().height(24.dp)
+                    thumb = {
+                        Box(
+                            Modifier
+                                .size(10.dp)
+                                .background(Ice, CircleShape)
+                        )
+                    },
+                    track = { sliderState ->
+                        val fraction = if (miniMax > 0f) (sliderState.value / miniMax).coerceIn(0f, 1f) else 0f
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .height(3.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(ShyntaxInactiveTrack)
+                        ) {
+                            Box(
+                                Modifier
+                                    .fillMaxWidth(fraction)
+                                    .fillMaxHeight()
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(Ice)
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().height(18.dp)
+                )
+                HorizontalDivider(
+                    color = ShyntaxBorder.copy(alpha = 0.45f),
+                    thickness = 0.5.dp,
+                    modifier = Modifier.padding(top = 4.dp, bottom = 4.dp)
                 )
             }
             Row(
@@ -4737,18 +4969,28 @@ private fun MainNavItem(
         modifier = Modifier
             .testTag(testTag)
             .clickable { onClick() }
-            .padding(horizontal = 14.dp, vertical = 6.dp)
+            .padding(horizontal = 10.dp, vertical = 4.dp)
     ) {
-        Icon(
-            icon,
-            contentDescription = label,
-            tint = if (selected) Ice else MutedText,
-            modifier = Modifier.size(28.dp)
-        )
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .background(if (selected) ShyntaxSelectedFill else Color.Transparent)
+                .padding(horizontal = 14.dp, vertical = 4.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                icon,
+                contentDescription = label,
+                tint = if (selected) Ice else MutedText,
+                modifier = Modifier.size(22.dp)
+            )
+        }
+        Spacer(Modifier.height(2.dp))
         Text(
             label,
             color = if (selected) Ice else MutedText,
             fontSize = 10.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
             maxLines = 1
         )
     }
