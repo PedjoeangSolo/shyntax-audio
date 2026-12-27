@@ -2309,6 +2309,7 @@ private fun LoadingLibrary() {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AudioHome(
     tracks: List<Track>, libraryRestoreFinished: Boolean, recentTrackUris: List<String>, title: String, playing: Boolean, position: Long, duration: Long,
@@ -2776,12 +2777,11 @@ private fun AudioHome(
             }
         )
     } else if (showLibrary) {
+    val isDarkTheme = ShyntaxThemeState.palette.isDark
     Column(
         Modifier
             .fillMaxSize()
-            .background(
-                androidx.compose.ui.graphics.Brush.verticalGradient(listOf(ShyntaxBackgroundTop, Background, Background))
-            )
+            .background(shyntaxScreenBackdropBrush())
             .testTag(ShyntaxTestTags.LIBRARY_SCREEN)
     ) {
         Column(
@@ -2790,20 +2790,12 @@ private fun AudioHome(
                 .fillMaxWidth()
                 .padding(start = 14.dp, end = 14.dp, top = 8.dp)
         ) {
-        // Compact brand + library header: brand badge, title, Scan & Settings
+        // Black Ice Blue top brand bar: SHYNTAX S emblem + stacked brand + circular Pindai & Settings
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .background(ShyntaxSelectedFill, RoundedCornerShape(10.dp))
-                    .border(1.dp, Ice.copy(alpha = 0.28f), RoundedCornerShape(10.dp)),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(Icons.Default.GraphicEq, contentDescription = null, tint = Ice, modifier = Modifier.size(20.dp))
-            }
+            ShyntaxBrandMark(size = 36.dp)
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
                 Text(
@@ -2811,48 +2803,32 @@ private fun AudioHome(
                         withStyle(SpanStyle(color = ShyntaxText)) { append("SHYNTAX") }
                         withStyle(SpanStyle(color = Ice)) { append(" AUDIO") }
                     },
-                    fontSize = 18.sp,
+                    fontSize = 17.sp,
                     fontWeight = FontWeight.Black,
-                    letterSpacing = 1.sp,
+                    letterSpacing = 1.4.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = "MUSIC LIBRARY",
-                        color = MutedText,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.5.sp,
-                        maxLines = 1,
-                        softWrap = false
-                    )
-                    if (tracks.isNotEmpty()) {
-                        Text(
-                            text = "• ${tracks.size} lagu",
-                            color = Ice.copy(alpha = 0.85f),
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
-                }
+                Text(
+                    text = "MUSIC LIBRARY",
+                    color = MutedText,
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.8.sp,
+                    maxLines = 1,
+                    softWrap = false
+                )
             }
             Spacer(Modifier.width(8.dp))
-            Surface(
-                onClick = onScan,
-                color = PanelRaised,
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, ShyntaxBorder)
+            Box(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(shyntaxGlassCardBrush())
+                    .border(1.dp, shyntaxGlassBorderBrush(), CircleShape)
+                    .clickable(onClick = onScan)
+                    .padding(horizontal = 11.dp, vertical = 8.dp)
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Default.Refresh, null, tint = Ice, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("Pindai", color = ShyntaxText, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
@@ -2862,9 +2838,9 @@ private fun AudioHome(
             Box(
                 modifier = Modifier
                     .size(36.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(PanelRaised)
-                    .border(1.dp, ShyntaxBorder, RoundedCornerShape(10.dp))
+                    .clip(CircleShape)
+                    .background(shyntaxGlassCardBrush())
+                    .border(1.dp, shyntaxGlassBorderBrush(), CircleShape)
                     .clickable { showSettings = true }
                     .testTag(ShyntaxTestTags.SETTINGS_BUTTON),
                 contentAlignment = Alignment.Center
@@ -2872,32 +2848,44 @@ private fun AudioHome(
                 Icon(Icons.Default.Settings, "Pengaturan", tint = Ice, modifier = Modifier.size(18.dp))
             }
         }
+        // Hero title row: Pustaka Musik + count/status + version pill
         Row(
             modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
+            verticalAlignment = Alignment.Bottom
         ) {
-            if (scanStatus.isNotBlank()) {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = scanStatus,
-                    color = MutedText,
-                    fontSize = 11.sp,
+                    text = "Pustaka Musik",
+                    color = ShyntaxText,
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
+                    overflow = TextOverflow.Ellipsis
                 )
-            } else {
-                Spacer(Modifier.weight(1f))
+                val subtitleLine = when {
+                    tracks.isNotEmpty() -> "${tracks.size} lagu • Tersimpan di perangkat"
+                    scanStatus.isNotBlank() -> scanStatus
+                    else -> "Tersimpan di perangkat"
+                }
+                Text(
+                    text = subtitleLine,
+                    color = MutedText,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
             Spacer(Modifier.width(8.dp))
-            Surface(
-                color = PanelRaised,
-                shape = RoundedCornerShape(999.dp),
-                border = BorderStroke(1.dp, ShyntaxBorder)
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(shyntaxGlassCardBrush())
+                    .border(1.dp, shyntaxGlassBorderBrush(), RoundedCornerShape(999.dp))
+                    .padding(horizontal = 8.dp, vertical = 3.dp)
             ) {
                 Text(
                     text = "v${BuildConfig.VERSION_NAME}",
                     color = Ice,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
@@ -2910,13 +2898,19 @@ private fun AudioHome(
             modifier = Modifier.fillMaxWidth(), singleLine = true,
             placeholder = { Text("Cari lagu, album, atau artis…", color = MutedText, fontSize = 13.sp) },
             leadingIcon = { Icon(Icons.Default.Search, null, tint = Ice, modifier = Modifier.size(20.dp)) },
-            trailingIcon = { if (query.isNotEmpty()) IconButton(onClick = { query = "" }) { Icon(Icons.Default.Close, "Hapus") } },
+            trailingIcon = {
+                if (query.isNotEmpty()) {
+                    IconButton(onClick = { query = "" }) { Icon(Icons.Default.Close, "Hapus", tint = MutedText) }
+                } else {
+                    IconButton(onClick = { sortMenu = true }) { Icon(Icons.Default.Tune, "Urutkan", tint = Ice.copy(alpha = 0.85f), modifier = Modifier.size(19.dp)) }
+                }
+            },
             shape = RoundedCornerShape(16.dp),
             colors = OutlinedTextFieldDefaults.colors(
-                focusedContainerColor = PanelRaised,
-                unfocusedContainerColor = Panel,
+                focusedContainerColor = if (isDarkTheme) Color(0xFF0E1D31) else PanelRaised,
+                unfocusedContainerColor = if (isDarkTheme) Color(0xFF091322) else Panel,
                 focusedBorderColor = Ice,
-                unfocusedBorderColor = ShyntaxBorder,
+                unfocusedBorderColor = if (isDarkTheme) Ice.copy(alpha = 0.24f) else ShyntaxBorder,
                 focusedTextColor = ShyntaxText,
                 unfocusedTextColor = ShyntaxText
             )
@@ -2967,23 +2961,41 @@ private fun AudioHome(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(7.dp)
         ) {
-            listOf("Lagu", "Album", "Artis", "Folder", "Riwayat").forEach {
-                FilterChip(
-                    selected = tab == it,
-                    onClick = { tab = it; groupFilter = null; favoritesOnly = false; hierarchyPath = null; openPlaylist = null; pickingForPlaylist = false },
-                    label = { Text(it, fontSize = 12.sp) }
-                )
+            listOf("Lagu" to "Semua", "Album" to "Album", "Artis" to "Artis", "Folder" to "Folder", "Riwayat" to "Riwayat").forEach { (tabKey, label) ->
+                val isSel = tab == tabKey && !favoritesOnly
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (isSel) shyntaxIceGlowBrush() else shyntaxGlassCardBrush())
+                        .border(1.dp, shyntaxGlassBorderBrush(highlighted = isSel), RoundedCornerShape(12.dp))
+                        .clickable { tab = tabKey; groupFilter = null; favoritesOnly = false; hierarchyPath = null; openPlaylist = null; pickingForPlaylist = false }
+                        .padding(horizontal = 13.dp, vertical = 7.dp)
+                ) {
+                    Text(
+                        label,
+                        color = if (isSel) ShyntaxOnIce else ShyntaxText,
+                        fontSize = 12.sp,
+                        fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium
+                    )
+                }
             }
-            FilterChip(
-                selected = favoritesOnly,
-                onClick = { favoritesOnly = !favoritesOnly; groupFilter = null },
-                leadingIcon = { Icon(Icons.Default.Favorite, null, modifier = Modifier.size(16.dp)) },
-                label = { Text("Favorit", fontSize = 12.sp) }
-            )
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(if (favoritesOnly) shyntaxIceGlowBrush() else shyntaxGlassCardBrush())
+                    .border(1.dp, shyntaxGlassBorderBrush(highlighted = favoritesOnly), RoundedCornerShape(12.dp))
+                    .clickable { favoritesOnly = !favoritesOnly; groupFilter = null }
+                    .padding(horizontal = 12.dp, vertical = 7.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Icon(Icons.Default.Favorite, null, tint = if (favoritesOnly) ShyntaxOnIce else Ice, modifier = Modifier.size(14.dp))
+                    Text("Favorit", color = if (favoritesOnly) ShyntaxOnIce else ShyntaxText, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
         }
-        Spacer(Modifier.height(4.dp))
+        Spacer(Modifier.height(6.dp))
         }
-        // Horizontally scrollable labeled action chips (replaces unlabeled icon row)
+        // Horizontally scrollable labeled action chips
         Row(
             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             verticalAlignment = Alignment.CenterVertically,
@@ -3028,7 +3040,7 @@ private fun AudioHome(
             )
         }
         Row(
-            modifier = Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 8.dp),
+            modifier = Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
@@ -3052,21 +3064,28 @@ private fun AudioHome(
         if (tab == "Beranda" && query.isBlank() && !favoritesOnly) {
             data class Category(val label: String, val icon: androidx.compose.ui.graphics.vector.ImageVector, val color: Color, val count: String, val action: () -> Unit)
             val featured = listOf(
-                Category("Semua Lagu", Icons.Default.MusicNote, Color(0xFF5B8DEF), "${tracks.size} lagu") { tab = "Lagu"; groupFilter = null },
-                Category("Album", Icons.Default.Album, Color(0xFF8A6CE0), "${tracks.map { it.album }.distinct().size} album") { tab = "Album"; groupFilter = null },
-                Category("Artis", Icons.Default.Mic, Color(0xFFA074D8), "${tracks.map { it.artist }.distinct().size} artis") { tab = "Artis"; groupFilter = null },
-                Category("Daftar Putar", Icons.Default.QueueMusic, Color(0xFFD09768), "${playlists.size} daftar") { tab = "Daftar Putar"; openPlaylist = null }
+                Category("Semua Lagu", Icons.Default.MusicNote, Ice, "${tracks.size} lagu") { tab = "Lagu"; groupFilter = null },
+                Category("Album", Icons.Default.Album, Color(0xFF72C4FF), "${tracks.map { it.album }.distinct().size} album") { tab = "Album"; groupFilter = null },
+                Category("Artis", Icons.Default.Person, Color(0xFF6BB7F5), "${tracks.map { it.artist }.distinct().size} artis") { tab = "Artis"; groupFilter = null },
+                Category("Daftar Putar", Icons.Default.QueueMusic, Color(0xFF7CCDF8), "${playlists.size} daftar") { tab = "Daftar Putar"; openPlaylist = null }
             )
             val secondary = listOf(
-                Category("Folder", Icons.Default.Folder, Color(0xFF4C88E0), "${tracks.map { it.folderPath }.distinct().size} folder") { tab = "Folder"; groupFilter = null },
-                Category("Hirarki Folder", Icons.Default.AccountTree, Color(0xFF6677E8), "") { tab = "Hirarki"; hierarchyPath = null },
-                Category("Artis Album", Icons.Default.Person, Color(0xFFA678CC), "${tracks.map { it.albumArtist.ifBlank { "Tidak diketahui" } }.distinct().size} artis") { tab = "Artis Album"; groupFilter = null },
-                Category("Aliran", Icons.Default.MusicNote, Color(0xFFC26498), "${tracks.map { it.genre.ifBlank { "Tidak diketahui" } }.distinct().size} aliran") { tab = "Aliran"; groupFilter = null },
-                Category("Tahun", Icons.Default.DateRange, Color(0xFF3FB2AE), "${tracks.map { it.year.ifBlank { "Tidak diketahui" } }.distinct().size} tahun") { tab = "Tahun"; groupFilter = null },
-                Category("Komposer", Icons.Default.LibraryMusic, Color(0xFF4FBC88), "${tracks.map { it.composer.ifBlank { "Tidak diketahui" } }.distinct().size} komposer") { tab = "Komposer"; groupFilter = null },
-                Category("Favorit", Icons.Default.Favorite, Color(0xFFE06474), "${tracks.count { it.isFavorite }} lagu") { tab = "Lagu"; favoritesOnly = true; groupFilter = null },
-                Category("Riwayat", Icons.Default.History, Color(0xFF6E90A0), "") { tab = "Riwayat"; groupFilter = null }
+                Category("Folder", Icons.Default.Folder, Color(0xFF5FA8F0), "${tracks.map { it.folderPath }.distinct().size} folder") { tab = "Folder"; groupFilter = null },
+                Category("Hirarki Folder", Icons.Default.AccountTree, Color(0xFF6B96EE), "") { tab = "Hirarki"; hierarchyPath = null },
+                Category("Artis Album", Icons.Default.Person, Color(0xFF8AA8E6), "${tracks.map { it.albumArtist.ifBlank { "Tidak diketahui" } }.distinct().size} artis") { tab = "Artis Album"; groupFilter = null },
+                Category("Aliran", Icons.Default.MusicNote, Color(0xFF7BC8E8), "${tracks.map { it.genre.ifBlank { "Tidak diketahui" } }.distinct().size} aliran") { tab = "Aliran"; groupFilter = null },
+                Category("Tahun", Icons.Default.DateRange, Color(0xFF56C9CC), "${tracks.map { it.year.ifBlank { "Tidak diketahui" } }.distinct().size} tahun") { tab = "Tahun"; groupFilter = null },
+                Category("Komposer", Icons.Default.LibraryMusic, Color(0xFF5ECBA6), "${tracks.map { it.composer.ifBlank { "Tidak diketahui" } }.distinct().size} komposer") { tab = "Komposer"; groupFilter = null },
+                Category("Favorit", Icons.Default.Favorite, Color(0xFFE0768A), "${tracks.count { it.isFavorite }} lagu") { tab = "Lagu"; favoritesOnly = true; groupFilter = null },
+                Category("Riwayat", Icons.Default.History, Color(0xFF77A2BC), "") { tab = "Riwayat"; groupFilter = null }
             )
+            val previewTracks = remember(tracks, recentTrackUris, playingTrackIndex) {
+                val recentOrder = recentTrackUris.mapNotNull { uriStr ->
+                    tracks.withIndex().firstOrNull { it.value.uri.toString() == uriStr }
+                }
+                val combined = (recentOrder + tracks.withIndex().toList()).distinctBy { it.value.uri.toString() }
+                combined.take(4)
+            }
             LazyColumn(
                 Modifier.weight(1f),
                 contentPadding = PaddingValues(bottom = 12.dp),
@@ -3077,64 +3096,147 @@ private fun AudioHome(
                     LibraryDisplayState.EMPTY -> item {
                         EmptyLibrary(onChooseMusicFolder = onChooseMusicFolder, onImport = onImport)
                     }
-                    // With no songs yet the category list is all zeroes and dead ends,
-                    // so the empty or loading state above stands alone until tracks land.
                     LibraryDisplayState.FILLED -> {
+                        // 2x2 compact horizontal Black Ice Blue frosted Bento cards (matching mockup #1)
                         items(featured.chunked(2)) { pair ->
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                pair.forEach { category ->
-                                    Surface(
-                                        onClick = category.action,
-                                        color = Panel,
-                                        shape = RoundedCornerShape(16.dp),
-                                        border = BorderStroke(1.dp, ShyntaxBorder),
-                                        modifier = Modifier.weight(1f)
+                                pair.forEachIndexed { idxInRow, category ->
+                                    val isPrimary = category.label == "Semua Lagu"
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(16.dp))
+                                            .background(shyntaxGlassCardBrush(highlighted = isPrimary && isDarkTheme))
+                                            .border(1.dp, shyntaxGlassBorderBrush(highlighted = isPrimary), RoundedCornerShape(16.dp))
+                                            .clickable(onClick = category.action)
+                                            .padding(horizontal = 12.dp, vertical = 12.dp)
                                     ) {
-                                        Column(Modifier.padding(14.dp)) {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                verticalAlignment = Alignment.CenterVertically
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(38.dp)
+                                                    .clip(RoundedCornerShape(11.dp))
+                                                    .background(category.color.copy(alpha = if (isDarkTheme) 0.16f else 0.14f))
+                                                    .border(1.dp, category.color.copy(alpha = 0.32f), RoundedCornerShape(11.dp)),
+                                                contentAlignment = Alignment.Center
                                             ) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(38.dp)
-                                                        .background(category.color.copy(alpha = 0.18f), RoundedCornerShape(11.dp)),
-                                                    contentAlignment = Alignment.Center
-                                                ) {
-                                                    Icon(category.icon, null, tint = category.color, modifier = Modifier.size(20.dp))
-                                                }
-                                                Spacer(Modifier.weight(1f))
-                                                Icon(
-                                                    Icons.Default.ChevronRight,
-                                                    null,
-                                                    tint = MutedText.copy(alpha = 0.65f),
-                                                    modifier = Modifier.size(18.dp)
+                                                Icon(category.icon, null, tint = category.color, modifier = Modifier.size(19.dp))
+                                            }
+                                            Spacer(Modifier.width(10.dp))
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    category.label,
+                                                    color = ShyntaxText,
+                                                    fontSize = 13.5.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    category.count,
+                                                    color = MutedText,
+                                                    fontSize = 11.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
                                                 )
                                             }
-                                            Spacer(Modifier.height(10.dp))
-                                            Text(
-                                                category.label,
-                                                color = ShyntaxText,
-                                                fontSize = 15.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                            Spacer(Modifier.height(2.dp))
-                                            Text(
-                                                category.count,
-                                                color = MutedText,
-                                                fontSize = 12.sp,
-                                                maxLines = 1
+                                            Icon(
+                                                Icons.Default.ChevronRight,
+                                                null,
+                                                tint = Ice.copy(alpha = 0.65f),
+                                                modifier = Modifier.size(17.dp)
                                             )
                                         }
                                     }
                                 }
                             }
                         }
+
+                        // Terakhir Diputar quick playback list (matching mockup #1)
+                        if (previewTracks.isNotEmpty()) {
+                            item {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Terakhir Diputar",
+                                        color = ShyntaxText,
+                                        fontSize = 16.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable { tab = "Lagu"; groupFilter = null }
+                                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                                    ) {
+                                        Text("Lihat Semua", color = Ice, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                        Icon(Icons.Default.ChevronRight, null, tint = Ice, modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                            }
+                            items(previewTracks, key = { "recent_${it.value.uri}" }) { indexed ->
+                                val tr = indexed.value
+                                val isActive = indexed.index == playingTrackIndex
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(15.dp))
+                                        .background(shyntaxGlassCardBrush(highlighted = isActive))
+                                        .border(1.dp, shyntaxGlassBorderBrush(highlighted = isActive), RoundedCornerShape(15.dp))
+                                        .clickable { onSelect(indexed.index) }
+                                        .padding(horizontal = 10.dp, vertical = 9.dp)
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        TrackArtwork(tr.uri, Modifier.size(46.dp).clip(RoundedCornerShape(10.dp)), releaseMbid = tr.onlineReleaseMbid)
+                                        Spacer(Modifier.width(12.dp))
+                                        Column(Modifier.weight(1f)) {
+                                            Text(
+                                                tr.title,
+                                                color = if (isActive) Ice else ShyntaxText,
+                                                fontSize = 14.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                tr.artist,
+                                                color = MutedText,
+                                                fontSize = 12.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        if (isActive) {
+                                            ShyntaxMiniEqBars()
+                                            Spacer(Modifier.width(10.dp))
+                                        }
+                                        Text(
+                                            formatDurationMs(tr.durationMs),
+                                            color = MutedText,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                        IconButton(
+                                            onClick = { onOpenTrackMetadata(tr) },
+                                            modifier = Modifier.size(32.dp)
+                                        ) {
+                                            Icon(Icons.Default.MoreVert, "Detail & Edit Metadata", tint = MutedText, modifier = Modifier.size(17.dp))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         item {
                             Text(
                                 "TELUSURI LAINNYA",
@@ -3142,15 +3244,16 @@ private fun AudioHome(
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
                                 letterSpacing = 1.4.sp,
-                                modifier = Modifier.padding(top = 2.dp, start = 2.dp)
+                                modifier = Modifier.padding(top = 4.dp, start = 2.dp)
                             )
                         }
                         item {
-                            Surface(
-                                color = Panel,
-                                shape = RoundedCornerShape(16.dp),
-                                border = BorderStroke(1.dp, ShyntaxBorder),
-                                modifier = Modifier.fillMaxWidth()
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(shyntaxGlassCardBrush())
+                                    .border(1.dp, shyntaxGlassBorderBrush(), RoundedCornerShape(16.dp))
                             ) {
                                 Column {
                                     secondary.forEachIndexed { idx, category ->
@@ -3164,31 +3267,34 @@ private fun AudioHome(
                                             Box(
                                                 modifier = Modifier
                                                     .size(36.dp)
-                                                    .background(category.color.copy(alpha = 0.16f), RoundedCornerShape(10.dp)),
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .background(category.color.copy(alpha = 0.16f))
+                                                    .border(1.dp, category.color.copy(alpha = 0.28f), RoundedCornerShape(10.dp)),
                                                 contentAlignment = Alignment.Center
                                             ) {
-                                                Icon(category.icon, null, tint = category.color, modifier = Modifier.size(19.dp))
+                                                Icon(category.icon, null, tint = category.color, modifier = Modifier.size(18.dp))
                                             }
                                             Spacer(Modifier.width(14.dp))
                                             Text(
                                                 category.label,
                                                 color = ShyntaxText,
-                                                fontSize = 15.sp,
+                                                fontSize = 14.5.sp,
                                                 fontWeight = FontWeight.Medium,
                                                 modifier = Modifier.weight(1f),
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
                                             )
                                             if (category.count.isNotBlank()) {
-                                                Surface(
-                                                    color = PanelRaised,
-                                                    shape = RoundedCornerShape(999.dp)
+                                                Box(
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(999.dp))
+                                                        .background(PanelRaised)
+                                                        .padding(horizontal = 9.dp, vertical = 3.dp)
                                                 ) {
                                                     Text(
                                                         category.count,
                                                         color = MutedText,
-                                                        fontSize = 11.sp,
-                                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                                                        fontSize = 11.sp
                                                     )
                                                 }
                                                 Spacer(Modifier.width(6.dp))
@@ -3196,13 +3302,13 @@ private fun AudioHome(
                                             Icon(
                                                 Icons.Default.ChevronRight,
                                                 null,
-                                                tint = MutedText.copy(alpha = 0.6f),
+                                                tint = MutedText.copy(alpha = 0.65f),
                                                 modifier = Modifier.size(18.dp)
                                             )
                                         }
                                         if (idx < secondary.lastIndex) {
                                             HorizontalDivider(
-                                                color = ShyntaxBorder.copy(alpha = 0.45f),
+                                                color = ShyntaxBorder.copy(alpha = 0.4f),
                                                 thickness = 0.5.dp,
                                                 modifier = Modifier.padding(start = 64.dp, end = 14.dp)
                                             )
@@ -3439,16 +3545,19 @@ private fun AudioHome(
                 items(visibleTracks, key = { it.value.uri.toString() }) { indexed ->
                     val track = indexed.value
                     val isActiveTrack = indexed.index == playingTrackIndex
-                    Surface(
-                        color = if (isActiveTrack) PanelRaised else Panel,
-                        shape = RoundedCornerShape(12.dp),
-                        border = if (isActiveTrack) BorderStroke(1.dp, Ice.copy(alpha = 0.55f)) else null,
-                        modifier = Modifier.fillMaxWidth()
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(15.dp))
+                            .background(shyntaxGlassCardBrush(highlighted = isActiveTrack))
+                            .border(1.dp, shyntaxGlassBorderBrush(highlighted = isActiveTrack), RoundedCornerShape(15.dp))
+                            .clickable { playIndexed(indexed) }
+                            .padding(start = 10.dp, end = 8.dp, top = 8.dp, bottom = 8.dp)
                     ) {
-                        Row(Modifier.padding(start = 8.dp, end = 2.dp, top = 7.dp, bottom = 7.dp), verticalAlignment = Alignment.CenterVertically) {
-                            TrackArtwork(track.uri, Modifier.size(48.dp), releaseMbid = track.onlineReleaseMbid)
-                            Spacer(Modifier.width(11.dp))
-                            Column(Modifier.weight(1f).clickable { playIndexed(indexed) }.padding(vertical = 5.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TrackArtwork(track.uri, Modifier.size(48.dp).clip(RoundedCornerShape(10.dp)), releaseMbid = track.onlineReleaseMbid)
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
                                 Text(
                                     track.title,
                                     color = if (isActiveTrack) Ice else ShyntaxText,
@@ -3460,22 +3569,52 @@ private fun AudioHome(
                                 Text(
                                     "${track.artist}  •  ${formatDurationMs(track.durationMs)}",
                                     color = MutedText,
-                                    fontSize = 12.sp,
+                                    fontSize = 11.5.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
                             if (isActiveTrack) {
-                                Icon(Icons.Default.GraphicEq, "Sedang diputar", tint = Ice, modifier = Modifier.size(19.dp))
-                                Spacer(Modifier.width(2.dp))
+                                ShyntaxMiniEqBars()
+                                Spacer(Modifier.width(6.dp))
                             }
-                            IconButton(onClick = { onOpenTrackMetadata(track) }) {
-                                Icon(Icons.Default.Edit, "Detail & Edit Metadata", tint = MutedText, modifier = Modifier.size(19.dp))
+                            IconButton(
+                                onClick = { onFavorite(indexed.index) },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(
+                                    if (track.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                                    "Favorit",
+                                    tint = if (track.isFavorite) Ice else MutedText,
+                                    modifier = Modifier.size(18.dp)
+                                )
                             }
-                            IconButton(onClick = { onFavorite(indexed.index) }) {
-                                Icon(if (track.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder, "Favorit", tint = if (track.isFavorite) Ice else MutedText)
+                            IconButton(
+                                onClick = { onOpenTrackMetadata(track) },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(Icons.Default.Edit, "Detail & Edit Metadata", tint = MutedText, modifier = Modifier.size(16.dp))
                             }
-                            IconButton(onClick = { playIndexed(indexed) }) { Icon(Icons.Default.PlayArrow, "Putar", tint = Ice) }
+                            Spacer(Modifier.width(2.dp))
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (isActiveTrack) shyntaxIceCircleBrush()
+                                        else shyntaxGlassCardBrush()
+                                    )
+                                    .border(1.dp, shyntaxGlassBorderBrush(highlighted = isActiveTrack), CircleShape)
+                                    .clickable { if (isActiveTrack) onPlayPause() else playIndexed(indexed) },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    if (isActiveTrack && playing) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                    "Putar",
+                                    tint = if (isActiveTrack) ShyntaxOnIce else Ice,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -3577,10 +3716,11 @@ private fun AudioHome(
         }
         val fullscreenHiddenState = rememberUpdatedState(fullscreenHidden)
         val visualizerTouchState = rememberUpdatedState(onVisualizerTouch)
+        val isDarkNowPlaying = ShyntaxThemeState.palette.isDark
         Box(
             Modifier
                 .fillMaxSize()
-                .background(Background)
+                .background(shyntaxScreenBackdropBrush())
                 .testTag(ShyntaxTestTags.NOW_PLAYING_SCREEN)
         ) {
             if (visualizerDisplayState.visualizerActive) {
@@ -3595,8 +3735,6 @@ private fun AudioHome(
                     onMilkdropUnavailable = onMilkdropUnavailable,
                     modifier = Modifier.fillMaxSize()
                 )
-                // Gelapkan latar seperlunya supaya kontrol tetap terbaca;
-                // scrim hilang bersama UI saat fullscreen.
                 Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = visualizerScrimAlpha)))
             } else if (dynamicBackground && artwork != null) {
                 Image(
@@ -3613,25 +3751,114 @@ private fun AudioHome(
                 Box(Modifier.fillMaxSize().background(ShyntaxArtworkScrim))
             }
             Column(Modifier.fillMaxSize().graphicsLayer { alpha = visualizerUiAlpha }) {
+                // Top brand header: down chevron (Library), centered SHYNTAX AUDIO emblem, right Menu
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(
+                        onClick = { showSoundEngine = false; showLibraryChoice = true },
+                        modifier = Modifier.size(40.dp)
+                    ) {
+                        Icon(Icons.Default.KeyboardArrowDown, "Buka pustaka", tint = ShyntaxText, modifier = Modifier.size(26.dp))
+                    }
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        ShyntaxBrandMark(size = 26.dp)
+                        Spacer(Modifier.width(7.dp))
+                        Column {
+                            Text(
+                                text = "SHYNTAX",
+                                color = ShyntaxText,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Black,
+                                letterSpacing = 1.6.sp,
+                                maxLines = 1
+                            )
+                            Text(
+                                text = "A U D I O",
+                                color = Ice,
+                                fontSize = 8.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 2.6.sp,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                    Box {
+                        var menuExpanded by remember { mutableStateOf(false) }
+                        IconButton(
+                            onClick = { menuExpanded = true },
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Icon(Icons.Default.MoreVert, "Menu", tint = ShyntaxText)
+                        }
+                        DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                            if (activeTrack != null) {
+                                DropdownMenuItem(
+                                    text = { Text("Detail & Edit Metadata") },
+                                    onClick = { menuExpanded = false; onOpenTrackMetadata(activeTrack) }
+                                )
+                            }
+                            DropdownMenuItem(text = { Text("Lirik") }, onClick = { menuExpanded = false; onShowLyricsControls(true) })
+                            DropdownMenuItem(text = { Text("Mesin Suara") }, onClick = { menuExpanded = false; openSoundEngine(0) })
+                            DropdownMenuItem(text = { Text("Diagnostik Audio") }, onClick = { menuExpanded = false; openSoundEngine(1) })
+                            DropdownMenuItem(text = { Text("Equalizer & DSP") }, onClick = { menuExpanded = false; eqInitialTab = 0; onShowEqualizer(true) })
+                            DropdownMenuItem(text = { Text("Pengaturan Visualizer & Preset") }, onClick = { menuExpanded = false; onShowVisualizerSettings(true) })
+                            DropdownMenuItem(text = { Text("Pengaturan Output Audio") }, onClick = { menuExpanded = false; onShowAudioOutputSettings(true) })
+                            DropdownMenuItem(
+                                text = { Text(if (dynamicBackground) "Matikan Latar Dinamis" else "Nyalakan Latar Dinamis") },
+                                onClick = { menuExpanded = false; dynamicBackground = !dynamicBackground }
+                            )
+                            DropdownMenuItem(text = { Text("Pengaturan") }, onClick = { menuExpanded = false; showSettings = true })
+                        }
+                    }
+                }
+
                 Column(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
                         .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                        .padding(horizontal = 18.dp, vertical = 2.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Text("NOW PLAYING", color = MutedText, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.6.sp, modifier = Modifier.align(Alignment.Start))
-                    Spacer(Modifier.height(6.dp))
-                    // Tata letak utama mengikuti referensi King (beta.5):
-                    // sampul besar selebar layar, judul+artis, baris ikon
-                    // kecil, waveform di belakang transport bundar, label
-                    // output, bilah bawah 4 ikon. Identitas Shyntax sendiri.
+                    // Frosted "NOW PLAYING" pill badge (preserves exact test string)
                     Box(
-                        Modifier
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(shyntaxGlassCardBrush())
+                            .border(1.dp, shyntaxGlassBorderBrush(), RoundedCornerShape(999.dp))
+                            .padding(horizontal = 12.dp, vertical = 4.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            ShyntaxMiniEqBars(modifier = Modifier.size(width = 14.dp, height = 11.dp))
+                            Text(
+                                text = "NOW PLAYING",
+                                color = Ice,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 1.4.sp
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+
+                    // Luminous framed square album art
+                    Box(
+                        modifier = Modifier
+                            .widthIn(max = maxArtworkSize)
                             .fillMaxWidth()
                             .aspectRatio(1f)
-                            .background(PanelRaised, RoundedCornerShape(18.dp))
+                            .clip(RoundedCornerShape(22.dp))
+                            .background(shyntaxGlassCardBrush(highlighted = isDarkNowPlaying))
+                            .border(1.2.dp, shyntaxGlassBorderBrush(highlighted = true), RoundedCornerShape(22.dp))
                     ) {
                         if (artwork != null) {
                             Image(
@@ -3641,125 +3868,289 @@ private fun AudioHome(
                         } else {
                             Box(
                                 Modifier.fillMaxSize().background(
-                                    androidx.compose.ui.graphics.Brush.linearGradient(
-                                        listOf(Color(0xFF14425C), Color(0xFF0E1A24), Color(0xFF123240))
+                                    androidx.compose.ui.graphics.Brush.radialGradient(
+                                        listOf(
+                                            if (isDarkNowPlaying) Color(0xFF174469) else ShyntaxSelectedFill,
+                                            if (isDarkNowPlaying) Color(0xFF0A1B2E) else ShyntaxPanel,
+                                            if (isDarkNowPlaying) Color(0xFF050D18) else ShyntaxPanelRaised
+                                        )
                                     )
                                 ),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Icon(Icons.Default.MusicNote, null, tint = ArtworkIce, modifier = Modifier.size(96.dp))
-                            }
-                        }
-                        Row(
-                            Modifier.align(Alignment.BottomStart).padding(10.dp),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            IconButton(
-                                onClick = { if (activeIndex in tracks.indices) onFavorite(activeIndex) },
-                                modifier = Modifier.size(44.dp)
-                                    .background(Color.Black.copy(alpha = 0.45f), CircleShape)
-                            ) {
-                                Icon(
-                                    if (activeTrack?.isFavorite == true) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                                    contentDescription = if (activeTrack?.isFavorite == true) "Hapus dari favorit" else "Tambah ke favorit",
-                                    tint = if (activeTrack?.isFavorite == true) Ice else Color.White
-                                )
-                            }
-                            IconButton(
-                                onClick = { onShowLyricsControls(true) },
-                                modifier = Modifier.size(44.dp)
-                                    .background(Color.Black.copy(alpha = 0.45f), CircleShape)
-                            ) {
-                                Icon(Icons.Default.Lyrics, "Lirik", tint = Color.White)
-                            }
-                        }
-                        Box(Modifier.align(Alignment.BottomEnd).padding(10.dp)) {
-                            var menuExpanded by remember { mutableStateOf(false) }
-                            IconButton(
-                                onClick = { menuExpanded = true },
-                                modifier = Modifier.size(44.dp)
-                                    .background(Color.Black.copy(alpha = 0.45f), CircleShape)
-                            ) {
-                                Icon(Icons.Default.MoreVert, "Menu", tint = Color.White)
-                            }
-                            DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
-                                if (activeTrack != null) {
-                                    DropdownMenuItem(
-                                        text = { Text("Detail & Edit Metadata") },
-                                        onClick = { menuExpanded = false; onOpenTrackMetadata(activeTrack) }
-                                    )
-                                }
-                                DropdownMenuItem(text = { Text("Lirik") }, onClick = { menuExpanded = false; onShowLyricsControls(true) })
-                                DropdownMenuItem(text = { Text("Mesin Suara") }, onClick = { menuExpanded = false; openSoundEngine(0) })
-                                DropdownMenuItem(text = { Text("Diagnostik Audio") }, onClick = { menuExpanded = false; openSoundEngine(1) })
-                                DropdownMenuItem(text = { Text("Equalizer & DSP") }, onClick = { menuExpanded = false; eqInitialTab = 0; onShowEqualizer(true) })
-                                DropdownMenuItem(text = { Text("Pengaturan Visualizer & Preset") }, onClick = { menuExpanded = false; onShowVisualizerSettings(true) })
-                                DropdownMenuItem(text = { Text("Pengaturan Output Audio") }, onClick = { menuExpanded = false; onShowAudioOutputSettings(true) })
-                                DropdownMenuItem(
-                                    text = { Text(if (dynamicBackground) "Matikan Latar Dinamis" else "Nyalakan Latar Dinamis") },
-                                    onClick = { menuExpanded = false; dynamicBackground = !dynamicBackground }
-                                )
-                                DropdownMenuItem(text = { Text("Pengaturan") }, onClick = { menuExpanded = false; showSettings = true })
+                                Icon(Icons.Default.MusicNote, null, tint = Ice, modifier = Modifier.size(86.dp))
                             }
                         }
                     }
 
-                    Spacer(Modifier.height(12.dp))
+                    Spacer(Modifier.height(14.dp))
 
-                    // Judul + artis di bawah sampul, rata kiri seperti referensi.
-                    Column(Modifier.fillMaxWidth()) {
-                        Text(
-                            text = activeTrack?.title ?: "Belum ada lagu",
-                            color = ShyntaxText,
-                            fontSize = 22.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                    // Title + artist on left, Favorite & Metadata actions on right
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
                             modifier = Modifier
-                                .background(Panel.copy(alpha = 0.72f), RoundedCornerShape(999.dp))
-                                .padding(horizontal = 14.dp, vertical = 5.dp)
+                                .weight(1f)
                                 .let { mod ->
                                     if (activeTrack != null) mod.clickable { onOpenTrackMetadata(activeTrack) } else mod
                                 }
-                        )
-                        Spacer(Modifier.height(6.dp))
+                        ) {
+                            Text(
+                                text = activeTrack?.title ?: "Belum ada lagu",
+                                color = ShyntaxText,
+                                fontSize = 21.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = listOfNotNull(
+                                    activeTrack?.artist?.takeIf { it.isNotBlank() },
+                                    activeTrack?.album?.takeIf {
+                                        it.isNotBlank() && !it.equals("Album tidak diketahui", ignoreCase = true)
+                                    }
+                                ).joinToString(" • ").ifBlank { "Pilih lagu dari pustaka" },
+                                color = if (isDarkNowPlaying) Ice.copy(alpha = 0.80f) else MutedText,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        IconButton(
+                            onClick = { if (activeIndex in tracks.indices) onFavorite(activeIndex) },
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Icon(
+                                if (activeTrack?.isFavorite == true) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                                contentDescription = if (activeTrack?.isFavorite == true) "Hapus dari favorit" else "Tambah ke favorit",
+                                tint = if (activeTrack?.isFavorite == true) Ice else MutedText
+                            )
+                        }
+                        IconButton(
+                            onClick = { if (activeTrack != null) onOpenTrackMetadata(activeTrack) else onShowAudioOutputSettings(true) },
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Icon(Icons.Default.Info, "Detail & Edit Metadata", tint = MutedText, modifier = Modifier.size(20.dp))
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+
+                    // Lossless / Audio Quality + Diagnostic Output Row (tapping opens Sound Engine Diagnostics)
+                    val isLosslessSource = diagnostics.source.codecLabel.contains("FLAC", ignoreCase = true) ||
+                        diagnostics.source.codecLabel.contains("ALAC", ignoreCase = true) ||
+                        diagnostics.source.codecLabel.contains("WAV", ignoreCase = true) ||
+                        diagnostics.source.codecLabel.contains("AIFF", ignoreCase = true) ||
+                        diagnostics.source.codecLabel.contains("PCM", ignoreCase = true)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { openSoundEngine(1) }
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(shyntaxGlassCardBrush(highlighted = isLosslessSource))
+                                .border(1.dp, shyntaxGlassBorderBrush(highlighted = isLosslessSource), RoundedCornerShape(6.dp))
+                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = if (isLosslessSource) "LOSSLESS" else "AUDIO",
+                                color = Ice,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.8.sp
+                            )
+                        }
                         Text(
-                            text = listOfNotNull(
-                                activeTrack?.artist?.takeIf { it.isNotBlank() },
-                                activeTrack?.album?.takeIf {
-                                    it.isNotBlank() && !it.equals("Album tidak diketahui", ignoreCase = true)
-                                }
-                            ).joinToString(" • ").ifBlank { "Pilih lagu dari pustaka" },
+                            text = "${diagnostics.output.route.playerBarLabel} • ${compactSourceSummary(diagnostics.source)}",
                             color = MutedText,
-                            fontSize = 14.sp,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier
-                                .background(Panel.copy(alpha = 0.55f), RoundedCornerShape(999.dp))
-                                .padding(horizontal = 14.dp, vertical = 5.dp)
+                            modifier = Modifier.weight(1f)
                         )
                     }
 
-                    Spacer(Modifier.height(12.dp))
+                    Spacer(Modifier.height(10.dp))
 
-                    // Baris ikon kecil: visualizer (1 tombol 3 mode),
-                    // timer tidur, repeat, shuffle.
+                    // Luminous ice-blue waveform visualizer strip (static deterministic heights -> 0 infinite animation writes)
+                    val barHeights = remember(title) {
+                        waveformBarHeights(FloatArray(64) { i -> ((title.hashCode() shr (i % 24)) and 15) / 15f }, 52)
+                    }
+                    val progressFraction = if (duration > 0L) {
+                        (displayedPositionMs.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
+                    } else {
+                        0f
+                    }
+                    Canvas(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(52.dp)
+                    ) {
+                        val count = barHeights.size
+                        if (count > 0) {
+                            val slot = size.width / count
+                            val barWidth = (slot * 0.52f).coerceAtLeast(2.dp.toPx())
+                            barHeights.forEachIndexed { index, heightFraction ->
+                                val barHeight = (heightFraction * size.height * 0.92f).coerceAtLeast(4.dp.toPx())
+                                val played = (index + 0.5f) / count <= progressFraction
+                                val bx = index * slot + (slot - barWidth) / 2f
+                                val by = (size.height - barHeight) / 2f
+                                drawRoundRect(
+                                    color = if (played) Ice else ShyntaxText.copy(alpha = if (isDarkNowPlaying) 0.22f else 0.25f),
+                                    topLeft = androidx.compose.ui.geometry.Offset(bx, by),
+                                    size = androidx.compose.ui.geometry.Size(barWidth, barHeight),
+                                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(barWidth / 2f, barWidth / 2f)
+                                )
+                            }
+                            if (progressFraction > 0.01f) {
+                                val px = size.width * progressFraction
+                                val py = size.height / 2f
+                                if (isDarkNowPlaying) {
+                                    drawCircle(Ice.copy(alpha = 0.30f), radius = 9.dp.toPx(), center = androidx.compose.ui.geometry.Offset(px, py))
+                                }
+                                drawCircle(Color.White, radius = 4.dp.toPx(), center = androidx.compose.ui.geometry.Offset(px, py))
+                            }
+                        }
+                    }
+
+                    // Sleek glowing scrubber slider
+                    Slider(
+                        value = sliderNow,
+                        onValueChange = { isSeeking = true; seekPreview = it },
+                        onValueChangeFinished = {
+                            val target = seekPreview.toLong().coerceIn(0L, duration.coerceAtLeast(0L))
+                            isSeeking = false
+                            onSeek(target)
+                        },
+                        valueRange = 0f..maxDuration,
+                        thumb = {
+                            Box(contentAlignment = Alignment.Center) {
+                                if (isDarkNowPlaying) {
+                                    Box(Modifier.size(20.dp).background(Ice.copy(alpha = 0.28f), CircleShape))
+                                }
+                                Box(Modifier.size(12.dp).background(if (isDarkNowPlaying) Color(0xFFE6FAFF) else ShyntaxText, CircleShape).border(2.dp, Ice, CircleShape))
+                            }
+                        },
+                        track = { sliderState ->
+                            val frac = if (maxDuration > 0f) (sliderState.value / maxDuration).coerceIn(0f, 1f) else 0f
+                            Box(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .height(3.5.dp)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(ShyntaxInactiveTrack)
+                            ) {
+                                Box(
+                                    Modifier
+                                        .fillMaxWidth(frac)
+                                        .fillMaxHeight()
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(shyntaxIceGlowBrush())
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth().height(24.dp)
+                    )
+
                     Row(
-                        Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        VisualizerModeButton(
-                            displayMode = visualizerDisplayState.mode,
-                            onCycleMode = onCycleVisualizerDisplayMode,
-                            onOpenSettings = { onShowVisualizerSettings(true) }
+                        Text(
+                            text = timeLabel(displayedPositionMs),
+                            color = ShyntaxText,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium
                         )
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            val aActive = abRepeatStart != null
+                            val bActive = abRepeatEnd != null
+                            val canSetB = abRepeatStart != null && position > (abRepeatStart ?: Long.MAX_VALUE)
+                            TextButton(onClick = onSetAbStart, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) {
+                                Text(
+                                    if (abRepeatStart == null) "Set A" else "A ${timeLabel(abRepeatStart!!)}",
+                                    color = if (aActive) Ice else MutedText, fontSize = 10.5.sp, maxLines = 1
+                                )
+                            }
+                            TextButton(onClick = onSetAbEnd, enabled = canSetB, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) {
+                                Text(
+                                    if (abRepeatEnd == null) "Set B" else "B ${timeLabel(abRepeatEnd!!)}",
+                                    color = if (bActive) Ice else MutedText, fontSize = 10.5.sp, maxLines = 1
+                                )
+                            }
+                            if (aActive || bActive) {
+                                TextButton(onClick = onClearAbRepeat, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) {
+                                    Text("Reset A–B", color = ShyntaxDanger, fontSize = 10.5.sp, maxLines = 1)
+                                }
+                            }
+                        }
+                        Text(
+                            text = timeLabel(duration),
+                            color = MutedText,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+
+                    Spacer(Modifier.height(6.dp))
+
+                    // Iconic Black Ice Blue transport row: Shuffle, Prev, glowing Play/Pause orb, Next, Repeat
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         TransportToggleIconButton(
-                            icon = Icons.Default.Timer,
-                            contentDescription = if (sleepTimerEndMs > 0L) "Timer tidur aktif" else "Timer tidur",
-                            active = sleepTimerEndMs > 0L,
-                            onClick = { showSleepTimer = true }
+                            icon = Icons.Default.Shuffle,
+                            contentDescription = if (shuffleEnabled) "Acak aktif" else "Acak nonaktif",
+                            active = shuffleEnabled,
+                            onClick = onToggleShuffle
                         )
+                        IconButton(onClick = onPrevious, modifier = Modifier.size(48.dp)) {
+                            Icon(Icons.Default.SkipPrevious, "Sebelumnya", tint = ShyntaxText, modifier = Modifier.size(32.dp))
+                        }
+                        // Glowing Ice Blue Play/Pause orb matching mockup #2
+                        Box(
+                            modifier = Modifier
+                                .size(78.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (isDarkNowPlaying) Ice.copy(alpha = 0.16f) else ShyntaxSelectedFill
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(66.dp)
+                                    .clip(CircleShape)
+                                    .background(shyntaxIceCircleBrush())
+                                    .border(1.5.dp, Color.White.copy(alpha = if (isDarkNowPlaying) 0.45f else 0.25f), CircleShape)
+                                    .clickable(onClick = onPlayPause),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    if (playing) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                    contentDescription = "Putar/Jeda",
+                                    tint = ShyntaxOnIce,
+                                    modifier = Modifier.size(36.dp)
+                                )
+                            }
+                        }
+                        IconButton(onClick = onNext, modifier = Modifier.size(48.dp)) {
+                            Icon(Icons.Default.SkipNext, "Berikutnya", tint = ShyntaxText, modifier = Modifier.size(32.dp))
+                        }
                         TransportToggleIconButton(
                             icon = if (repeatMode == Player.REPEAT_MODE_ONE) Icons.Default.RepeatOne else Icons.Default.Repeat,
                             contentDescription = when (repeatMode) {
@@ -3770,180 +4161,81 @@ private fun AudioHome(
                             active = repeatMode != Player.REPEAT_MODE_OFF,
                             onClick = onCycleRepeat
                         )
-                        TransportToggleIconButton(
-                            icon = Icons.Default.Shuffle,
-                            contentDescription = if (shuffleEnabled) "Acak aktif" else "Acak nonaktif",
-                            active = shuffleEnabled,
-                            onClick = onToggleShuffle
-                        )
-                    }
-
-                    Spacer(Modifier.height(8.dp))
-
-                    // Waveform besar di belakang transport bundar hitam.
-                    Box(
-                        Modifier.fillMaxWidth().height(150.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        val barHeights = remember(title) { waveformBarHeights(FloatArray(64) { i -> ((title.hashCode() shr (i % 24)) and 15) / 15f }, 48) }
-                        val progressFraction = if (duration > 0L) {
-                            (displayedPositionMs.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
-                        } else {
-                            0f
-                        }
-                        Canvas(Modifier.fillMaxSize()) {
-                            val count = barHeights.size
-                            if (count > 0) {
-                                val slot = size.width / count
-                                val barWidth = (slot * 0.55f).coerceAtLeast(2f)
-                                barHeights.forEachIndexed { index, heightFraction ->
-                                    val barHeight = (heightFraction * size.height).coerceAtLeast(4f)
-                                    val played = (index + 0.5f) / count <= progressFraction
-                                    drawRoundRect(
-                                        color = if (played) Ice else ShyntaxText.copy(alpha = 0.35f),
-                                        topLeft = androidx.compose.ui.geometry.Offset(
-                                            index * slot + (slot - barWidth) / 2f,
-                                            (size.height - barHeight) / 2f
-                                        ),
-                                        size = androidx.compose.ui.geometry.Size(barWidth, barHeight),
-                                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(barWidth / 2f, barWidth / 2f)
-                                    )
-                                }
-                            }
-                        }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(18.dp)
-                        ) {
-                            FilledIconButton(
-                                onClick = onPrevious,
-                                modifier = Modifier.size(62.dp),
-                                colors = IconButtonDefaults.filledIconButtonColors(
-                                    containerColor = Color.Black.copy(alpha = 0.88f),
-                                    contentColor = Color.White
-                                )
-                            ) {
-                                Icon(Icons.Default.SkipPrevious, "Sebelumnya", modifier = Modifier.size(34.dp))
-                            }
-                            FilledIconButton(
-                                onClick = onPlayPause,
-                                modifier = Modifier.size(84.dp),
-                                colors = IconButtonDefaults.filledIconButtonColors(
-                                    containerColor = Color.Black.copy(alpha = 0.92f),
-                                    contentColor = Color.White
-                                )
-                            ) {
-                                Icon(
-                                    if (playing) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                    "Putar/Jeda",
-                                    modifier = Modifier.size(46.dp)
-                                )
-                            }
-                            FilledIconButton(
-                                onClick = onNext,
-                                modifier = Modifier.size(62.dp),
-                                colors = IconButtonDefaults.filledIconButtonColors(
-                                    containerColor = Color.Black.copy(alpha = 0.88f),
-                                    contentColor = Color.White
-                                )
-                            ) {
-                                Icon(Icons.Default.SkipNext, "Berikutnya", modifier = Modifier.size(34.dp))
-                            }
-                        }
-                    }
-
-                    // Seek tetap berfungsi di bawah waveform, waktu kiri-kanan.
-                    Slider(
-                        value = sliderNow,
-                        onValueChange = { isSeeking = true; seekPreview = it },
-                        onValueChangeFinished = {
-                            val target = seekPreview.toLong().coerceIn(0L, duration.coerceAtLeast(0L))
-                            isSeeking = false
-                            onSeek(target)
-                        },
-                        valueRange = 0f..maxDuration,
-                        colors = SliderDefaults.colors(
-                            thumbColor = ShyntaxText,
-                            activeTrackColor = Ice,
-                            inactiveTrackColor = ShyntaxInactiveTrack
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = timeLabel(displayedPositionMs),
-                            color = ShyntaxText,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier
-                                .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(999.dp))
-                                .padding(horizontal = 8.dp, vertical = 2.dp)
-                        )
-                        // A-B repeat ringkas di tengah, tetap terjangkau.
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            val aActive = abRepeatStart != null
-                            val bActive = abRepeatEnd != null
-                            val canSetB = abRepeatStart != null && position > (abRepeatStart ?: Long.MAX_VALUE)
-                            TextButton(onClick = onSetAbStart, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)) {
-                                Text(
-                                    if (abRepeatStart == null) "Set A" else "A ${timeLabel(abRepeatStart!!)}",
-                                    color = if (aActive) Ice else MutedText, fontSize = 11.sp, maxLines = 1
-                                )
-                            }
-                            TextButton(onClick = onSetAbEnd, enabled = canSetB, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)) {
-                                Text(
-                                    if (abRepeatEnd == null) "Set B" else "B ${timeLabel(abRepeatEnd!!)}",
-                                    color = if (bActive) Ice else MutedText, fontSize = 11.sp, maxLines = 1
-                                )
-                            }
-                            if (aActive || bActive) {
-                                TextButton(onClick = onClearAbRepeat, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)) {
-                                    Text("Reset A–B", color = ShyntaxDanger, fontSize = 11.sp, maxLines = 1)
-                                }
-                            }
-                        }
-                        Text(
-                            text = timeLabel(duration),
-                            color = MutedText,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier
-                                .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(999.dp))
-                                .padding(horizontal = 8.dp, vertical = 2.dp)
-                        )
                     }
 
                     Spacer(Modifier.height(10.dp))
 
-                    // Label output audio kecil, jujur dari diagnostik,
-                    // ketuk membuka diagnostik.
-                    Surface(
-                        color = Color.Black.copy(alpha = 0.55f),
-                        shape = RoundedCornerShape(999.dp),
-                        modifier = Modifier.clickable { openSoundEngine(1) }
+                    // 4-icon quick utility strip (matching mockup #2: Lirik, Visualizer, Timer, Perangkat)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceAround,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
-                            Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { onShowLyricsControls(true) }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
                         ) {
-                            Icon(Icons.Default.VolumeUp, null, tint = Ice, modifier = Modifier.size(16.dp))
+                            Icon(Icons.Default.Lyrics, "Lirik", tint = MutedText, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.height(3.dp))
+                            Text("Lirik", color = MutedText, fontSize = 10.5.sp)
+                        }
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { onCycleVisualizerDisplayMode() }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Waves,
+                                "Visualizer",
+                                tint = if (visualizerDisplayState.visualizerActive) Ice else MutedText,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(Modifier.height(3.dp))
                             Text(
-                                text = "${diagnostics.output.route.playerBarLabel} • ${compactSourceSummary(diagnostics.source)}",
-                                color = ShyntaxText,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = 0.6.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                "Visualizer",
+                                color = if (visualizerDisplayState.visualizerActive) Ice else MutedText,
+                                fontSize = 10.5.sp
                             )
                         }
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { showSleepTimer = true }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Timer,
+                                if (sleepTimerEndMs > 0L) "Timer tidur aktif" else "Timer tidur",
+                                tint = if (sleepTimerEndMs > 0L) Ice else MutedText,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                "Timer",
+                                color = if (sleepTimerEndMs > 0L) Ice else MutedText,
+                                fontSize = 10.5.sp
+                            )
+                        }
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { onShowAudioOutputSettings(true) }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Icon(Icons.Default.Headphones, "Perangkat", tint = MutedText, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.height(3.dp))
+                            Text("Perangkat", color = MutedText, fontSize = 10.5.sp)
+                        }
                     }
-                    Spacer(Modifier.height(8.dp))
+
+                    Spacer(Modifier.height(6.dp))
                 }
                 // Bilah bawah 4 ikon referensi King: daftar pustaka,
                 // equalizer, cari lagu, pengaturan lainnya.
@@ -4236,15 +4528,30 @@ private fun ShyntaxSettingsDialog(
         expanded = if (expanded == name) null else name
     }
 
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = Panel) {
-        Column(Modifier.padding(horizontal = 16.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+    val isDarkSettings = ShyntaxThemeState.palette.isDark
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = if (isDarkSettings) Color(0xFF06101E) else Panel
+    ) {
+        Column(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(horizontal = 16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 8.dp)) {
+                ShyntaxBrandMark(size = 34.dp)
+                Spacer(Modifier.width(10.dp))
                 Column(Modifier.weight(1f)) {
-                    Text("SHYNTAX", color = Ice, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
-                    Text("Pengaturan", color = ShyntaxText, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    Text("Pengaturan", color = ShyntaxText, fontSize = 21.sp, fontWeight = FontWeight.Bold)
+                    Text("Sesuaikan pengalaman mendengarmu", color = MutedText, fontSize = 11.5.sp)
                 }
-                IconButton(onClick = onDismiss) {
-                    Icon(Icons.Default.Close, "Tutup pengaturan", tint = MutedText)
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(shyntaxGlassCardBrush())
+                        .border(1.dp, shyntaxGlassBorderBrush(), CircleShape)
+                        .clickable(onClick = onDismiss),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Default.Close, "Tutup pengaturan", tint = MutedText, modifier = Modifier.size(18.dp))
                 }
             }
             if (notice.isNotBlank()) {
@@ -4252,7 +4559,7 @@ private fun ShyntaxSettingsDialog(
             }
             Column(
                 Modifier.fillMaxWidth().heightIn(max = 520.dp).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 SettingsMenuRow(
                     Icons.Default.Palette, "Tampilan dan Nuansa",
@@ -4631,6 +4938,25 @@ private fun ShyntaxSettingsDialog(
                         modifier = Modifier.padding(start = 42.dp, bottom = 8.dp)
                     ) { Text("Kirim log kerusakan lewat email…", color = Ice) }
                 }
+                Spacer(Modifier.height(6.dp))
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        "SHYNTAX AUDIO  •  v$versionName",
+                        color = MutedText,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 1.sp
+                    )
+                    Text(
+                        "Black Ice Blue",
+                        color = Ice.copy(alpha = 0.72f),
+                        fontSize = 10.sp
+                    )
+                }
+            }
             }
             bottomBar()
         }
@@ -4646,32 +4972,53 @@ private fun SettingsMenuRow(
     soon: Boolean = false,
     onClick: () -> Unit
 ) {
-    Row(
-        Modifier.fillMaxWidth().clickable { onClick() }.padding(vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(shyntaxGlassCardBrush(highlighted = expanded))
+            .border(1.dp, shyntaxGlassBorderBrush(highlighted = expanded), RoundedCornerShape(16.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 12.dp, vertical = 11.dp)
     ) {
-        Icon(icon, null, tint = Ice, modifier = Modifier.size(26.dp))
-        Spacer(Modifier.width(16.dp))
-        Column(Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(title, color = ShyntaxText, fontSize = 16.sp, fontWeight = FontWeight.Medium)
-                if (soon) {
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        "Segera hadir", color = Ice, fontSize = 10.sp, fontWeight = FontWeight.Bold,
-                        modifier = Modifier
-                            .background(ShyntaxSelectedFill, RoundedCornerShape(999.dp))
-                            .padding(horizontal = 7.dp, vertical = 2.dp)
-                    )
-                }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Ice.copy(alpha = if (ShyntaxThemeState.palette.isDark) 0.14f else 0.12f))
+                    .border(1.dp, Ice.copy(alpha = 0.28f), RoundedCornerShape(12.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(icon, null, tint = Ice, modifier = Modifier.size(21.dp))
             }
-            Text(subtitle, color = MutedText, fontSize = 12.sp)
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(title, color = ShyntaxText, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    if (soon) {
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "Segera hadir", color = Ice, fontSize = 10.sp, fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .background(ShyntaxSelectedFill, RoundedCornerShape(999.dp))
+                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+                Text(subtitle, color = MutedText, fontSize = 11.5.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            Spacer(Modifier.width(6.dp))
+            Icon(
+                if (expanded) Icons.Default.ExpandLess else Icons.Default.ChevronRight,
+                contentDescription = if (expanded) "Tutup $title" else "Buka $title",
+                tint = if (expanded) Ice else MutedText,
+                modifier = Modifier.size(20.dp)
+            )
         }
-        Icon(
-            if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-            contentDescription = if (expanded) "Tutup $title" else "Buka $title",
-            tint = MutedText
-        )
     }
 }
 
@@ -4834,73 +5181,27 @@ private fun MainBottomBar(
     onSearch: () -> Unit,
     onMoreSettings: () -> Unit
 ) {
+    val isDarkBar = ShyntaxThemeState.palette.isDark
     var miniSeeking by remember { mutableStateOf(false) }
     var miniSeekPosition by remember { mutableFloatStateOf(0f) }
-    Surface(
-        color = ShyntaxBottomBar,
-        shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
-        border = BorderStroke(1.dp, ShyntaxBorder.copy(alpha = 0.65f)),
-        tonalElevation = 6.dp,
-        modifier = Modifier.fillMaxWidth()
+    val dockShape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp)
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(dockShape)
+            .background(
+                if (isDarkBar) {
+                    androidx.compose.ui.graphics.Brush.verticalGradient(
+                        listOf(Color(0xFF0C1A2D), Color(0xFF060E1B), Color(0xFF030812))
+                    )
+                } else {
+                    androidx.compose.ui.graphics.Brush.verticalGradient(listOf(ShyntaxBottomBar, ShyntaxBottomBar))
+                }
+            )
+            .border(1.dp, shyntaxGlassBorderBrush(highlighted = showMiniPlayer), dockShape)
     ) {
         Column(Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
             if (showMiniPlayer) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth().testTag(ShyntaxTestTags.BOTTOM_NAV_PLAYER).clickable { onMiniClick() }
-                ) {
-                    if (artwork != null) {
-                        Image(
-                            artwork.asImageBitmap(), "Sampul lagu",
-                            Modifier
-                                .size(46.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .border(1.dp, ShyntaxBorder, RoundedCornerShape(10.dp)),
-                            contentScale = ContentScale.Crop
-                        )
-                    } else {
-                        Box(
-                            Modifier
-                                .size(46.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(PanelRaised)
-                                .border(1.dp, ShyntaxBorder, RoundedCornerShape(10.dp)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(Icons.Default.MusicNote, null, tint = Ice, modifier = Modifier.size(22.dp))
-                        }
-                    }
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            title.ifBlank { "Belum ada lagu" },
-                            color = ShyntaxText, fontSize = 14.5.sp,
-                            fontWeight = FontWeight.SemiBold, maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            artist.ifBlank { "Shyntax Audio" },
-                            color = MutedText, fontSize = 12.sp, maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    Spacer(Modifier.width(6.dp))
-                    IconButton(onClick = onPlayPause, modifier = Modifier.size(44.dp)) {
-                        Box(
-                            modifier = Modifier
-                                .size(38.dp)
-                                .background(ShyntaxSelectedFill, CircleShape)
-                                .border(1.dp, Ice.copy(alpha = 0.3f), CircleShape),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                if (playing) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                "Putar/Jeda", tint = Ice, modifier = Modifier.size(22.dp)
-                            )
-                        }
-                    }
-                }
-                Spacer(Modifier.height(4.dp))
                 val miniMax = duration.coerceAtLeast(1L).toFloat()
                 val miniValue = if (duration > 0L) {
                     (if (miniSeeking) miniSeekPosition else position.toFloat())
@@ -4908,6 +5209,7 @@ private fun MainBottomBar(
                 } else {
                     0f
                 }
+                // Sleek top glowing progress bar (like mockups #1 & #5)
                 Slider(
                     value = miniValue,
                     onValueChange = { miniSeeking = true; miniSeekPosition = it },
@@ -4917,11 +5219,12 @@ private fun MainBottomBar(
                     },
                     valueRange = 0f..miniMax,
                     thumb = {
-                        Box(
-                            Modifier
-                                .size(10.dp)
-                                .background(Ice, CircleShape)
-                        )
+                        Box(contentAlignment = Alignment.Center) {
+                            if (isDarkBar) {
+                                Box(Modifier.size(16.dp).background(Ice.copy(alpha = 0.28f), CircleShape))
+                            }
+                            Box(Modifier.size(10.dp).background(if (isDarkBar) Color(0xFFE6FAFF) else Ice, CircleShape).border(1.5.dp, Ice, CircleShape))
+                        }
                     },
                     track = { sliderState ->
                         val fraction = if (miniMax > 0f) (sliderState.value / miniMax).coerceIn(0f, 1f) else 0f
@@ -4937,16 +5240,73 @@ private fun MainBottomBar(
                                     .fillMaxWidth(fraction)
                                     .fillMaxHeight()
                                     .clip(RoundedCornerShape(999.dp))
-                                    .background(Ice)
+                                    .background(shyntaxIceGlowBrush())
                             )
                         }
                     },
-                    modifier = Modifier.fillMaxWidth().height(18.dp)
+                    modifier = Modifier.fillMaxWidth().height(16.dp)
                 )
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth().testTag(ShyntaxTestTags.BOTTOM_NAV_PLAYER).clickable { onMiniClick() }
+                ) {
+                    if (artwork != null) {
+                        Image(
+                            artwork.asImageBitmap(), "Sampul lagu",
+                            Modifier
+                                .size(44.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .border(1.dp, shyntaxGlassBorderBrush(highlighted = true), RoundedCornerShape(10.dp)),
+                            contentScale = ContentScale.Crop
+                        )
+                    } else {
+                        Box(
+                            Modifier
+                                .size(44.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(shyntaxGlassCardBrush())
+                                .border(1.dp, shyntaxGlassBorderBrush(), RoundedCornerShape(10.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Default.MusicNote, null, tint = Ice, modifier = Modifier.size(21.dp))
+                        }
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            title.ifBlank { "Belum ada lagu" },
+                            color = ShyntaxText, fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            artist.ifBlank { "Shyntax Audio" },
+                            color = MutedText, fontSize = 11.5.sp, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    // Glowing Ice Blue circular Play/Pause button matching mockups #1-#5
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(shyntaxIceCircleBrush())
+                            .border(1.dp, Color.White.copy(alpha = if (isDarkBar) 0.4f else 0.2f), CircleShape)
+                            .clickable(onClick = onPlayPause),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            if (playing) Icons.Default.Pause else Icons.Default.PlayArrow,
+                            "Putar/Jeda", tint = ShyntaxOnIce, modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
                 HorizontalDivider(
-                    color = ShyntaxBorder.copy(alpha = 0.45f),
-                    thickness = 0.5.dp,
-                    modifier = Modifier.padding(top = 4.dp, bottom = 4.dp)
+                    color = Ice.copy(alpha = if (isDarkBar) 0.14f else 0.18f),
+                    thickness = 0.6.dp,
+                    modifier = Modifier.padding(top = 8.dp, bottom = 4.dp)
                 )
             }
             Row(
@@ -4954,10 +5314,10 @@ private fun MainBottomBar(
                 horizontalArrangement = Arrangement.SpaceAround,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                MainNavItem(Icons.Default.GridView, "Pustaka", selected == "Pustaka", onLibrary, ShyntaxTestTags.BOTTOM_NAV_LIBRARY)
-                MainNavItem(Icons.Default.GraphicEq, "Equalizer", selected == "Equalizer", onEqualizer, ShyntaxTestTags.BOTTOM_NAV_AUDIO)
+                MainNavItem(Icons.Default.LibraryMusic, "Pustaka", selected == "Pustaka", onLibrary, ShyntaxTestTags.BOTTOM_NAV_LIBRARY)
+                MainNavItem(Icons.Default.Tune, "Equalizer", selected == "Equalizer", onEqualizer, ShyntaxTestTags.BOTTOM_NAV_AUDIO)
                 MainNavItem(Icons.Default.Search, "Cari", selected == "Cari", onSearch, "bottom_nav_search")
-                MainNavItem(Icons.Default.Menu, "Lainnya", selected == "Lainnya", onMoreSettings, "bottom_nav_more")
+                MainNavItem(Icons.Default.MoreHoriz, "Lainnya", selected == "Lainnya", onMoreSettings, "bottom_nav_more")
             }
         }
     }
@@ -4981,23 +5341,30 @@ private fun MainNavItem(
         Box(
             modifier = Modifier
                 .clip(RoundedCornerShape(999.dp))
-                .background(if (selected) ShyntaxSelectedFill else Color.Transparent)
-                .padding(horizontal = 14.dp, vertical = 4.dp),
+                .background(
+                    if (selected) shyntaxGlassCardBrush(highlighted = true)
+                    else androidx.compose.ui.graphics.Brush.linearGradient(listOf(Color.Transparent, Color.Transparent))
+                )
+                .then(
+                    if (selected) Modifier.border(1.dp, shyntaxGlassBorderBrush(highlighted = true), RoundedCornerShape(999.dp))
+                    else Modifier
+                )
+                .padding(horizontal = 15.dp, vertical = 4.dp),
             contentAlignment = Alignment.Center
         ) {
             Icon(
                 icon,
                 contentDescription = label,
                 tint = if (selected) Ice else MutedText,
-                modifier = Modifier.size(22.dp)
+                modifier = Modifier.size(21.dp)
             )
         }
-        Spacer(Modifier.height(2.dp))
+        Spacer(Modifier.height(3.dp))
         Text(
             label,
             color = if (selected) Ice else MutedText,
             fontSize = 10.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
             maxLines = 1
         )
     }

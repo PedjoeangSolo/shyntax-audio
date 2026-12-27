@@ -13,6 +13,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -21,6 +23,7 @@ import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Remove
@@ -43,6 +46,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -64,11 +69,24 @@ private val eqFreqLabels31 = listOf(
 private val eqFreqLabels10 = listOf("31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k")
 
 private val builtInPresets = listOf(
-    "Flat", "Bass", "Treble", "Vocal", "Rock", "Jazz", "Pop", "Classical", "Electronic", "Acoustic"
+    "Flat", "Bass", "Rock", "Jazz", "Vocal", "Classical", "Pop", "Treble", "Electronic", "Acoustic"
 )
 
 private const val PARAM_FREQ_MIN = 40f
 private const val PARAM_FREQ_MAX = 16000f
+
+private data class NumericEditRequest(
+    val title: String,
+    val subtitle: String,
+    val unit: String,
+    val initialValue: Float,
+    val minValue: Float,
+    val maxValue: Float,
+    val quickDeltas: List<Float>,
+    val resetValue: Float,
+    val formatPattern: String = "%.1f",
+    val onApply: (Float) -> Unit
+)
 
 private fun freqToLogFraction(freqHz: Float): Float {
     val clamped = freqHz.coerceIn(PARAM_FREQ_MIN, PARAM_FREQ_MAX)
@@ -108,14 +126,9 @@ private fun snapHalfDb(value: Float): Float {
 }
 
 private fun formatDbCompact(value: Float): String {
-    val snapped = snapHalfDb(value)
-    if (snapped == 0f) return "0"
-    val isWhole = abs(snapped - snapped.roundToInt()) < 0.01f
-    return if (isWhole) {
-        String.format(Locale.US, "%+d", snapped.roundToInt())
-    } else {
-        String.format(Locale.US, "%+.1f", snapped)
-    }
+    val rounded = (value * 10f).roundToInt() / 10f
+    if (abs(rounded) < 0.05f) return "0.0"
+    return String.format(Locale.US, "%+.1f", rounded)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -157,6 +170,7 @@ fun EqualizerScreen(
     bottomBar: @Composable () -> Unit = {}
 ) {
     val context = LocalContext.current
+    val isDark = ShyntaxThemeState.palette.isDark
     val prefs = remember { context.getSharedPreferences("shyntax_eq_custom_presets", Context.MODE_PRIVATE) }
     var custom by remember {
         mutableStateOf(
@@ -167,14 +181,16 @@ fun EqualizerScreen(
         )
     }
     var customName by remember { mutableStateOf("") }
+    var showSavePresetDialog by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     var tab by remember(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 3)) }
-    var selected by remember { mutableStateOf("Custom") }
+    var selected by remember { mutableStateOf("Flat") }
     var freq by remember(parametricFrequencies) { mutableStateOf(parametricFrequencies) }
     var gain by remember(parametricGains) { mutableStateOf(parametricGains) }
     var q by remember(parametricQs) { mutableStateOf(parametricQs) }
     var activeParamBand by remember { mutableIntStateOf(0) }
     var showCurveInfo by remember { mutableStateOf(false) }
+    var numericEdit by remember { mutableStateOf<NumericEditRequest?>(null) }
 
     val dspStatus = DspRuntimeState.uiStatus
     val activeStreamRate = dspStatus.sampleRate.takeIf { it > 0 }
@@ -242,337 +258,479 @@ fun EqualizerScreen(
     val autoPreampTarget = (-maxGraphicBoost).coerceIn(-12f, 0f)
     val needsAutoPreamp = enabled && maxGraphicBoost > 0.5f && estimatedPeakDb > 0.5f
 
+    // Numeric value dialog for typing exact dB / Hz / Q values
+    numericEdit?.let { req ->
+        EqNumericValueDialog(
+            request = req,
+            onDismiss = { numericEdit = null }
+        )
+    }
+
+    // Save custom preset dialog triggered by "Simpan" or "Kustom"
+    if (showSavePresetDialog) {
+        AlertDialog(
+            onDismissRequest = { showSavePresetDialog = false },
+            containerColor = ShyntaxPanel,
+            title = {
+                Text("Simpan Preset Equalizer", color = ShyntaxText, fontWeight = FontWeight.Bold)
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Beri nama untuk menyimpan kurva EQ saat ini agar bisa dipakai kembali kapan saja.",
+                        color = ShyntaxMuted,
+                        fontSize = 12.sp
+                    )
+                    OutlinedTextField(
+                        value = customName,
+                        onValueChange = { customName = it.take(24) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        placeholder = { Text("Contoh: IEM Bass Hangat", color = ShyntaxMuted, fontSize = 12.sp) },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = ShyntaxPanelRaised,
+                            unfocusedContainerColor = ShyntaxBackground,
+                            focusedBorderColor = ShyntaxIce,
+                            unfocusedBorderColor = ShyntaxBorder,
+                            focusedTextColor = ShyntaxText,
+                            unfocusedTextColor = ShyntaxText
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (custom.isNotEmpty()) {
+                        Text("Preset tersimpan (${custom.size})", color = ShyntaxMuted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            custom.keys.sorted().forEach { name ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(ShyntaxPanelRaised)
+                                        .clickable {
+                                            selected = name
+                                            onCustomPresetApply(custom[name] ?: List(31) { 0f })
+                                            showSavePresetDialog = false
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(name, color = ShyntaxText, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                                    IconButton(
+                                        onClick = {
+                                            prefs.edit().remove(name).apply()
+                                            custom = custom - name
+                                            if (selected == name) selected = "Custom"
+                                        },
+                                        modifier = Modifier.size(26.dp)
+                                    ) {
+                                        Icon(Icons.Default.Delete, "Hapus $name", tint = ShyntaxDanger, modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = customName.isNotBlank(),
+                    onClick = {
+                        val name = customName.trim()
+                        prefs.edit().putString(name, levels.take(31).joinToString(",")).apply()
+                        custom = custom + (name to levels.take(31))
+                        selected = name
+                        customName = ""
+                        showSavePresetDialog = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = ShyntaxIce, contentColor = ShyntaxOnIce)
+                ) {
+                    Text("Simpan", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSavePresetDialog = false }) {
+                    Text("Tutup", color = ShyntaxMuted)
+                }
+            }
+        )
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(
-                Brush.verticalGradient(listOf(ShyntaxBackgroundTop, ShyntaxBackground, ShyntaxBackground))
-            )
+            .background(shyntaxScreenBackdropBrush())
             .testTag(ShyntaxTestTags.EQUALIZER_SCREEN)
     ) {
-        // Full-screen studio top bar (sticky, never scrolls away)
+        // Black Ice Blue top bar: circular back, centered SHYNTAX AUDIO emblem, circular reset
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 6.dp, end = 14.dp, top = 8.dp, bottom = 6.dp),
+                .padding(horizontal = 14.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            IconButton(
-                onClick = onDismiss,
+            Box(
                 modifier = Modifier
-                    .size(44.dp)
-                    .testTag(ShyntaxTestTags.EQUALIZER_BACK)
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(shyntaxGlassCardBrush())
+                    .border(1.dp, shyntaxGlassBorderBrush(), CircleShape)
+                    .clickable(onClick = onDismiss)
+                    .testTag(ShyntaxTestTags.EQUALIZER_BACK),
+                contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    imageVector = Icons.Default.ArrowBack,
-                    contentDescription = "Kembali",
-                    tint = ShyntaxText
-                )
+                Icon(Icons.Default.ArrowBack, contentDescription = "Kembali", tint = ShyntaxText, modifier = Modifier.size(19.dp))
             }
-            Spacer(Modifier.width(2.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "SHYNTAX AUDIO",
-                    color = ShyntaxIce,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.6.sp,
-                    maxLines = 1,
-                    softWrap = false
-                )
-                Text(
-                    text = "Equalizer",
-                    color = ShyntaxText,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = "Kontrol nada, tempo & efek DSP",
-                    color = ShyntaxMuted,
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            Spacer(Modifier.width(8.dp))
-            // Direct master EQ power pill right in the header
-            Surface(
-                onClick = { onEnabledChange(!enabled) },
-                color = if (enabled) ShyntaxSelectedFill else ShyntaxPanelRaised,
-                shape = RoundedCornerShape(999.dp),
-                border = BorderStroke(
-                    1.dp,
-                    if (enabled) ShyntaxIce.copy(alpha = 0.55f) else ShyntaxBorder
-                )
+            Row(
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(8.dp)
-                            .background(
-                                if (enabled) ShyntaxIce else ShyntaxMuted.copy(alpha = 0.55f),
-                                CircleShape
-                            )
+                ShyntaxBrandMark(size = 30.dp)
+                Spacer(Modifier.width(8.dp))
+                Column {
+                    Text(
+                        text = "SHYNTAX",
+                        color = ShyntaxText,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Black,
+                        letterSpacing = 1.6.sp,
+                        maxLines = 1
                     )
                     Text(
-                        text = if (enabled) "AKTIF" else "MATI",
-                        color = if (enabled) ShyntaxIce else ShyntaxMuted,
-                        fontSize = 11.sp,
+                        text = "A U D I O",
+                        color = ShyntaxIce,
+                        fontSize = 9.sp,
                         fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.8.sp,
-                        maxLines = 1,
-                        softWrap = false
+                        letterSpacing = 2.6.sp,
+                        maxLines = 1
                     )
                 }
             }
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(shyntaxGlassCardBrush())
+                    .border(1.dp, shyntaxGlassBorderBrush(), CircleShape)
+                    .clickable {
+                        when (tab) {
+                            0 -> { selected = "Flat"; onPreset("Flat") }
+                            1 -> {
+                                freq = AudioEffectSettings.DEFAULT_PARAMETRIC_FREQUENCIES
+                                gain = AudioEffectSettings.DEFAULT_PARAMETRIC_GAINS
+                                q = AudioEffectSettings.DEFAULT_PARAMETRIC_QS
+                            }
+                            2 -> onResetPlayback()
+                            else -> onDspChange(0, 0, 0, 0)
+                        }
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Default.Refresh, contentDescription = "Atur ulang", tint = ShyntaxIce, modifier = Modifier.size(19.dp))
+            }
         }
 
-        // Main scrollable studio workspace filling all available height
+        // Scrollable studio workspace
         Column(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 14.dp, vertical = 4.dp),
+                .padding(horizontal = 14.dp, vertical = 2.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Compact live RBJ frequency response curve with area fill & parametric band markers
-            EqResponseChartCard(
-                curve = responseCurve,
-                effectiveMode = dspStatus.effectiveMode,
-                fallbackActive = dspStatus.fallbackActive,
-                hasActiveStreamRate = activeStreamRate != null,
-                parametricUnappliedPreview = parametricHasUnappliedEdits,
-                eqEnabled = enabled,
-                eqModeSummary = if (eqParametricActive) "Parametrik 5-band" else "Grafis $bandCount-band",
-                parametricBands = if (tab == 1) freq else emptyList(),
-                selectedParamBand = activeParamBand,
-                showDetails = showCurveInfo,
-                onToggleDetails = { showCurveInfo = !showCurveInfo }
-            )
+            // Hero row: Bold "Equalizer" + subtitle + "Aktif" toggle switch
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Equalizer",
+                            color = ShyntaxText,
+                            fontSize = 23.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
+                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(ShyntaxSelectedFill)
+                                .border(1.dp, ShyntaxIce.copy(alpha = 0.4f), RoundedCornerShape(8.dp))
+                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = if (tab == 1) "5 Band" else "$bandCount Band",
+                                color = ShyntaxIce,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                    Text(
+                        text = "Kontrol nada, tempo & efek DSP",
+                        color = ShyntaxMuted,
+                        fontSize = 11.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = if (enabled) "Aktif" else "Mati",
+                        color = if (enabled) ShyntaxIce else ShyntaxMuted,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Switch(
+                        checked = enabled,
+                        onCheckedChange = onEnabledChange,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = ShyntaxIce,
+                            uncheckedThumbColor = ShyntaxMuted,
+                            uncheckedTrackColor = ShyntaxPanelRaised,
+                            uncheckedBorderColor = ShyntaxBorder
+                        )
+                    )
+                }
+            }
 
-            // Segmented studio tab bar (fits cleanly on 360dp and 411dp without wrapping)
+            // Segmented studio mode bar
             EqSegmentedTabs(
                 selectedIndex = tab,
                 onSelect = { tab = it }
             )
 
             if (tab == 0) {
-                // Quick mode & action toolbar: 10/31-band toggle + Auto-Preamp + Reset Flat
+                // Preset header + "Kustom" quick action
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Surface(
-                        color = ShyntaxPanel,
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, ShyntaxBorder)
-                    ) {
-                        Row(modifier = Modifier.padding(3.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                            listOf(10, 31).forEach { n ->
-                                val active = bandCount == n
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(if (active) ShyntaxSelectedFill else Color.Transparent)
-                                        .clickable { onBandCountChange(n) }
-                                        .padding(horizontal = 10.dp, vertical = 6.dp)
-                                ) {
-                                    Text(
-                                        text = "$n-band",
-                                        color = if (active) ShyntaxIce else ShyntaxMuted,
-                                        fontSize = 11.5.sp,
-                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                                        maxLines = 1,
-                                        softWrap = false
-                                    )
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Preset", color = ShyntaxText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(shyntaxGlassCardBrush())
+                                .border(1.dp, shyntaxGlassBorderBrush(), RoundedCornerShape(9.dp))
+                                .padding(2.dp)
+                        ) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                listOf(10, 31).forEach { n ->
+                                    val active = bandCount == n
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(7.dp))
+                                            .background(if (active) ShyntaxSelectedFill else Color.Transparent)
+                                            .clickable { onBandCountChange(n) }
+                                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                                    ) {
+                                        Text(
+                                            text = "${n}B",
+                                            color = if (active) ShyntaxIce else ShyntaxMuted,
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
-
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         if (needsAutoPreamp) {
-                            Surface(
-                                onClick = { onPreampChange(snapHalfDb(autoPreampTarget)) },
-                                color = ShyntaxWarning.copy(alpha = 0.14f),
-                                shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, ShyntaxWarning.copy(alpha = 0.45f))
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(ShyntaxWarning.copy(alpha = 0.14f))
+                                    .border(1.dp, ShyntaxWarning.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                                    .clickable { onPreampChange(snapHalfDb(autoPreampTarget)) }
+                                    .padding(horizontal = 7.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    Icon(Icons.Default.Bolt, null, tint = ShyntaxWarning, modifier = Modifier.size(14.dp))
-                                    Text(
-                                        text = "Auto-Preamp",
-                                        color = ShyntaxWarning,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        maxLines = 1,
-                                        softWrap = false
-                                    )
-                                }
+                                Icon(Icons.Default.Bolt, null, tint = ShyntaxWarning, modifier = Modifier.size(12.dp))
+                                Text("Auto-Preamp", color = ShyntaxWarning, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
                             }
                         }
-                        Surface(
-                            onClick = { selected = "Flat"; onPreset("Flat") },
-                            color = ShyntaxPanelRaised,
-                            shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, ShyntaxBorder)
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        Text(
+                            text = if (custom.isEmpty()) "Kustom" else "Kustom (${custom.size})",
+                            color = ShyntaxIce,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.clickable {
+                                if (custom.isEmpty()) showSavePresetDialog = true else menu = true
+                            }
+                        )
+                    }
+                }
+
+                // Glowing preset pills row (matching Black Ice Blue mockup)
+                Box {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        builtInPresets.forEach { name ->
+                            val isSel = selected == name
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(
+                                        if (isSel) shyntaxIceGlowBrush() else shyntaxGlassCardBrush()
+                                    )
+                                    .border(
+                                        1.dp,
+                                        if (isSel) Brush.linearGradient(listOf(Color.White.copy(alpha = 0.55f), ShyntaxIce))
+                                        else shyntaxGlassBorderBrush(),
+                                        RoundedCornerShape(12.dp)
+                                    )
+                                    .clickable { selected = name; onPreset(name) }
+                                    .padding(horizontal = 14.dp, vertical = 8.dp)
                             ) {
-                                Icon(Icons.Default.Refresh, null, tint = ShyntaxIce, modifier = Modifier.size(14.dp))
                                 Text(
-                                    text = "Flat",
-                                    color = ShyntaxText,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
+                                    text = name,
+                                    color = if (isSel) ShyntaxOnIce else ShyntaxText,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
                                     maxLines = 1,
                                     softWrap = false
                                 )
                             }
                         }
-                    }
-                }
-
-                // Preset pill strip
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    builtInPresets.forEach { name ->
-                        val isSel = selected == name
-                        Surface(
-                            onClick = { selected = name; onPreset(name) },
-                            color = if (isSel) ShyntaxSelectedFill else ShyntaxPanel,
-                            shape = RoundedCornerShape(999.dp),
-                            border = BorderStroke(
-                                1.dp,
-                                if (isSel) ShyntaxIce.copy(alpha = 0.55f) else ShyntaxBorder
-                            )
-                        ) {
-                            Text(
-                                text = name,
-                                color = if (isSel) ShyntaxIce else ShyntaxText,
-                                fontSize = 11.5.sp,
-                                fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
-                                maxLines = 1,
-                                softWrap = false,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                            )
-                        }
-                    }
-                    if (custom.isNotEmpty()) {
-                        Box {
-                            Surface(
-                                onClick = { menu = true },
-                                color = if (custom.containsKey(selected)) ShyntaxSelectedFill else ShyntaxPanelRaised,
-                                shape = RoundedCornerShape(999.dp),
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (custom.containsKey(selected)) ShyntaxIce.copy(alpha = 0.55f) else ShyntaxBorder
-                                )
+                        if (custom.isNotEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(
+                                        if (custom.containsKey(selected)) shyntaxIceGlowBrush() else shyntaxGlassCardBrush()
+                                    )
+                                    .border(1.dp, shyntaxGlassBorderBrush(highlighted = custom.containsKey(selected)), RoundedCornerShape(12.dp))
+                                    .clickable { menu = true }
+                                    .padding(horizontal = 12.dp, vertical = 8.dp)
                             ) {
                                 Text(
-                                    text = "Preset saya (${custom.size}) ▾",
-                                    color = ShyntaxIce,
-                                    fontSize = 11.5.sp,
+                                    text = "Preset saya ▾",
+                                    color = if (custom.containsKey(selected)) ShyntaxOnIce else ShyntaxIce,
+                                    fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                    maxLines = 1
                                 )
-                            }
-                            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                                custom.keys.sorted().forEach { name ->
-                                    DropdownMenuItem(
-                                        text = {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                modifier = Modifier.fillMaxWidth()
-                                            ) {
-                                                Text(name, modifier = Modifier.weight(1f))
-                                                IconButton(
-                                                    onClick = {
-                                                        prefs.edit().remove(name).apply()
-                                                        custom = custom - name
-                                                        if (selected == name) selected = "Custom"
-                                                        if (custom.isEmpty()) menu = false
-                                                    },
-                                                    modifier = Modifier.size(28.dp)
-                                                ) {
-                                                    Icon(
-                                                        Icons.Default.Delete,
-                                                        contentDescription = "Hapus preset",
-                                                        tint = ShyntaxDanger,
-                                                        modifier = Modifier.size(16.dp)
-                                                    )
-                                                }
-                                            }
-                                        },
-                                        onClick = {
-                                            menu = false
-                                            selected = name
-                                            onCustomPresetApply(custom[name] ?: List(31) { 0f })
-                                        }
-                                    )
-                                }
                             }
                         }
                     }
+                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                        custom.keys.sorted().forEach { name ->
+                            DropdownMenuItem(
+                                text = {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(name, modifier = Modifier.weight(1f))
+                                        IconButton(
+                                            onClick = {
+                                                prefs.edit().remove(name).apply()
+                                                custom = custom - name
+                                                if (selected == name) selected = "Custom"
+                                                if (custom.isEmpty()) menu = false
+                                            },
+                                            modifier = Modifier.size(28.dp)
+                                        ) {
+                                            Icon(Icons.Default.Delete, "Hapus preset", tint = ShyntaxDanger, modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+                                },
+                                onClick = {
+                                    menu = false
+                                    selected = name
+                                    onCustomPresetApply(custom[name] ?: List(31) { 0f })
+                                }
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = { Text("+ Simpan preset baru…", color = ShyntaxIce, fontWeight = FontWeight.SemiBold) },
+                            onClick = { menu = false; showSavePresetDialog = true }
+                        )
+                    }
                 }
+            }
 
-                // Studio Graphic Equalizer fader console — immediately visible above the fold!
-                Surface(
-                    color = ShyntaxPanel,
-                    shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.dp, ShyntaxBorder),
-                    modifier = Modifier.fillMaxWidth()
+            // Glowing Frequency Response Curve Card with tappable Preamp numeric pill
+            EqResponseChartCard(
+                curve = responseCurve,
+                effectiveMode = dspStatus.effectiveMode,
+                fallbackActive = dspStatus.fallbackActive,
+                hasActiveStreamRate = activeStreamRate != null,
+                parametricUnappliedPreview = parametricHasUnappliedEdits,
+                preampDb = preamp,
+                onPreampPillClick = {
+                    numericEdit = NumericEditRequest(
+                        title = "Atur Preamp",
+                        subtitle = "Penguatan utama sebelum filter EQ (-12.0 s/d +12.0 dB)",
+                        unit = "dB",
+                        initialValue = preamp,
+                        minValue = -12f,
+                        maxValue = 12f,
+                        quickDeltas = listOf(-2f, -0.5f, 0.5f, 2f),
+                        resetValue = 0f,
+                        onApply = { onPreampChange(it.coerceIn(-12f, 12f)) }
+                    )
+                },
+                parametricBands = if (tab == 1) freq else emptyList(),
+                selectedParamBand = activeParamBand,
+                showDetails = showCurveInfo,
+                onToggleDetails = { showCurveInfo = !showCurveInfo }
+            )
+
+            if (tab == 0) {
+                // Glowing Graphic EQ Fader Console with numeric typing on EVERY bar
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(shyntaxGlassCardBrush())
+                        .border(1.dp, shyntaxGlassBorderBrush(), RoundedCornerShape(18.dp))
+                        .padding(vertical = 12.dp)
+                        .alpha(if (enabled) 1f else 0.58f)
                 ) {
-                    Column(
-                        modifier = Modifier
-                            .padding(vertical = 12.dp)
-                            .alpha(if (enabled) 1f else 0.58f)
-                    ) {
+                    Column {
                         Row(
                             modifier = Modifier
-                                .padding(horizontal = 12.dp)
-                                .fillMaxWidth(),
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "GRAPHIC EQUALIZER • $bandCount BAND",
+                                text = "GRAPHIC EQ • $bandCount BAND",
                                 color = ShyntaxText,
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
-                                letterSpacing = 1.1.sp,
-                                maxLines = 1
+                                letterSpacing = 1.1.sp
                             )
                             Text(
-                                text = "Ketuk 2× fader = 0 dB",
-                                color = ShyntaxMuted,
+                                text = "Ketuk angka = ketik dB • 2× bar = 0",
+                                color = ShyntaxIce.copy(alpha = 0.85f),
                                 fontSize = 10.sp,
+                                fontWeight = FontWeight.Medium,
                                 maxLines = 1
                             )
                         }
@@ -583,9 +741,9 @@ fun EqualizerScreen(
                                 .padding(horizontal = 6.dp)
                         ) {
                             val faderWidth = if (bandCount == 10) {
-                                ((maxWidth - 18.dp) / 10).coerceAtLeast(35.dp)
+                                ((maxWidth - 18.dp) / 10).coerceAtLeast(36.dp)
                             } else {
-                                42.dp
+                                44.dp
                             }
                             Row(
                                 modifier = Modifier
@@ -594,78 +752,130 @@ fun EqualizerScreen(
                                 horizontalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
                                 activeGraphicIndices.forEachIndexed { i, source ->
+                                    val bandLabel = if (bandCount == 31) eqFreqLabels31[i] else eqFreqLabels10[i]
+                                    val bandValue = levels.getOrElse(source) { 0f }
                                     VerticalEqFader(
-                                        value = levels.getOrElse(source) { 0f },
-                                        label = if (bandCount == 31) eqFreqLabels31[i] else eqFreqLabels10[i],
+                                        value = bandValue,
+                                        label = bandLabel,
                                         width = faderWidth,
+                                        numberTestTag = "eq_band_number_$i",
                                         onValueChange = { next ->
                                             selected = "Custom"
                                             onBandChange(source, next)
+                                        },
+                                        onEditNumberClick = {
+                                            numericEdit = NumericEditRequest(
+                                                title = "Atur Band $bandLabel Hz",
+                                                subtitle = "Ketik angka gain presisi (-12.0 s/d +12.0 dB)",
+                                                unit = "dB",
+                                                initialValue = bandValue,
+                                                minValue = -12f,
+                                                maxValue = 12f,
+                                                quickDeltas = listOf(-2f, -0.5f, 0.5f, 2f),
+                                                resetValue = 0f,
+                                                onApply = { typed ->
+                                                    selected = "Custom"
+                                                    onBandChange(source, typed.coerceIn(-12f, 12f))
+                                                }
+                                            )
                                         }
                                     )
                                 }
                             }
                         }
-                        if (bandCount == 31) {
-                            Text(
-                                text = "Geser kiri/kanan untuk menjangkau 20 Hz – 20 kHz",
-                                color = ShyntaxMuted,
-                                fontSize = 11.sp,
-                                modifier = Modifier
-                                    .align(Alignment.CenterHorizontally)
-                                    .padding(top = 6.dp, start = 10.dp, end = 10.dp),
-                                textAlign = TextAlign.Center
+                    }
+                }
+
+                // Bottom action pair matching mockup #3: "Atur Ulang" + glowing "✓ Simpan"
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(shyntaxGlassCardBrush())
+                            .border(1.dp, shyntaxGlassBorderBrush(), RoundedCornerShape(14.dp))
+                            .clickable {
+                                selected = "Flat"
+                                onPreset("Flat")
+                                onPreampChange(0f)
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(Icons.Default.Refresh, null, tint = ShyntaxText, modifier = Modifier.size(18.dp))
+                            Text("Atur Ulang", color = ShyntaxText, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(shyntaxIceGlowBrush())
+                            .border(
+                                1.dp,
+                                Brush.linearGradient(listOf(Color.White.copy(alpha = 0.5f), ShyntaxIce)),
+                                RoundedCornerShape(14.dp)
                             )
+                            .clickable { showSavePresetDialog = true },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(Icons.Default.Check, null, tint = ShyntaxOnIce, modifier = Modifier.size(18.dp))
+                            Text("Simpan", color = ShyntaxOnIce, fontSize = 13.5.sp, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
 
-                // Preamp, Headroom, Bass Boost & Limiter Studio Card
-                Surface(
-                    color = ShyntaxPanel,
-                    shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.dp, ShyntaxBorder),
-                    modifier = Modifier.fillMaxWidth()
+                // Preamp, Bass Boost & Limiter Studio Card
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(shyntaxGlassCardBrush())
+                        .border(1.dp, shyntaxGlassBorderBrush(), RoundedCornerShape(18.dp))
+                        .padding(14.dp)
                 ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Text(
-                                    text = "PREAMP",
-                                    color = ShyntaxText,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 1.1.sp
-                                )
-                                if (abs(preamp) >= 0.1f) {
-                                    Text(
-                                        text = "0 dB",
-                                        color = ShyntaxMuted,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(ShyntaxPanelRaised)
-                                            .clickable { onPreampChange(0f) }
-                                            .padding(horizontal = 6.dp, vertical = 2.dp)
-                                    )
-                                }
-                            }
+                            Text("PREAMP", color = ShyntaxText, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
                             Text(
                                 text = String.format(Locale.US, "%+.1f dB", preamp),
                                 color = if (estimatedPeakDb > 0.5f && enabled) ShyntaxWarning else ShyntaxIce,
                                 fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(ShyntaxPanelRaised)
+                                    .border(1.dp, ShyntaxBorder, RoundedCornerShape(7.dp))
+                                    .clickable {
+                                        numericEdit = NumericEditRequest(
+                                            title = "Atur Preamp",
+                                            subtitle = "Ketik angka gain preamp (-12.0 s/d +12.0 dB)",
+                                            unit = "dB",
+                                            initialValue = preamp,
+                                            minValue = -12f,
+                                            maxValue = 12f,
+                                            quickDeltas = listOf(-2f, -0.5f, 0.5f, 2f),
+                                            resetValue = 0f,
+                                            onApply = { onPreampChange(it.coerceIn(-12f, 12f)) }
+                                        )
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 3.dp)
                             )
                         }
                         ShyntaxAudioSlider(
@@ -679,12 +889,11 @@ fun EqualizerScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(10.dp))
-                                    .background(ShyntaxWarning.copy(alpha = 0.1f))
-                                    .border(1.dp, ShyntaxWarning.copy(alpha = 0.3f), RoundedCornerShape(10.dp))
+                                    .background(ShyntaxWarning.copy(alpha = 0.12f))
+                                    .border(1.dp, ShyntaxWarning.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
                                     .clickable { onPreampChange(snapHalfDb(autoPreampTarget)) }
                                     .padding(horizontal = 10.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
                                     text = String.format(
@@ -695,32 +904,16 @@ fun EqualizerScreen(
                                     ),
                                     color = ShyntaxWarning,
                                     fontSize = 11.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    modifier = Modifier.weight(1f)
+                                    fontWeight = FontWeight.Medium
                                 )
                             }
                         }
 
-                        HorizontalDivider(color = ShyntaxBorder.copy(alpha = 0.6f))
+                        HorizontalDivider(color = ShyntaxBorder.copy(alpha = 0.55f))
 
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "BASS BOOST",
-                                color = ShyntaxText,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = 1.1.sp
-                            )
-                            Text(
-                                text = "$bassBoost%",
-                                color = ShyntaxIce,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold
-                            )
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("BASS BOOST", color = ShyntaxText, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
+                            Text("$bassBoost%", color = ShyntaxIce, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
                         ShyntaxAudioSlider(
                             value = bassBoost.toFloat(),
@@ -728,27 +921,17 @@ fun EqualizerScreen(
                             valueRange = 0f..100f
                         )
 
-                        HorizontalDivider(color = ShyntaxBorder.copy(alpha = 0.6f))
+                        HorizontalDivider(color = ShyntaxBorder.copy(alpha = 0.55f))
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .padding(end = 8.dp)
-                            ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                Text("LIMITER", color = ShyntaxText, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
                                 Text(
-                                    text = "LIMITER",
-                                    color = ShyntaxText,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 1.1.sp
-                                )
-                                Text(
-                                    text = if (limiterEnabled) "Proteksi puncak -1 dBFS aktif" else "Proteksi puncak nonaktif",
+                                    if (limiterEnabled) "Proteksi puncak -1 dBFS aktif" else "Proteksi puncak nonaktif",
                                     color = ShyntaxMuted,
                                     fontSize = 12.sp
                                 )
@@ -757,144 +940,33 @@ fun EqualizerScreen(
                         }
                     }
                 }
-
-                // Custom preset manager card
-                Surface(
-                    color = ShyntaxPanel,
-                    shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.dp, ShyntaxBorder),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = "SIMPAN PRESET KUSTOM",
-                            color = ShyntaxText,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 1.1.sp
-                        )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            OutlinedTextField(
-                                value = customName,
-                                onValueChange = { customName = it.take(22) },
-                                modifier = Modifier.weight(1f),
-                                singleLine = true,
-                                shape = RoundedCornerShape(12.dp),
-                                placeholder = { Text("Nama preset baru…", color = ShyntaxMuted, fontSize = 12.sp) },
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedContainerColor = ShyntaxPanelRaised,
-                                    unfocusedContainerColor = ShyntaxBackground,
-                                    focusedBorderColor = ShyntaxIce,
-                                    unfocusedBorderColor = ShyntaxBorder,
-                                    focusedTextColor = ShyntaxText,
-                                    unfocusedTextColor = ShyntaxText
-                                )
-                            )
-                            Button(
-                                enabled = customName.isNotBlank(),
-                                onClick = {
-                                    val name = customName.trim()
-                                    prefs.edit().putString(name, levels.take(31).joinToString(",")).apply()
-                                    custom = custom + (name to levels.take(31))
-                                    selected = name
-                                    customName = ""
-                                },
-                                shape = RoundedCornerShape(12.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = ShyntaxIce,
-                                    contentColor = ShyntaxOnIce
-                                ),
-                                modifier = Modifier.heightIn(min = 48.dp)
-                            ) {
-                                Text("Simpan", fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                            }
-                        }
-                        if (custom.isNotEmpty()) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                custom.keys.sorted().forEach { name ->
-                                    val isSel = selected == name
-                                    Surface(
-                                        color = if (isSel) ShyntaxSelectedFill else ShyntaxPanelRaised,
-                                        shape = RoundedCornerShape(999.dp),
-                                        border = BorderStroke(
-                                            1.dp,
-                                            if (isSel) ShyntaxIce.copy(alpha = 0.5f) else ShyntaxBorder
-                                        )
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp)
-                                        ) {
-                                            Text(
-                                                text = name,
-                                                color = if (isSel) ShyntaxIce else ShyntaxText,
-                                                fontSize = 11.5.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                modifier = Modifier.clickable {
-                                                    selected = name
-                                                    onCustomPresetApply(custom[name] ?: List(31) { 0f })
-                                                }
-                                            )
-                                            Spacer(Modifier.width(4.dp))
-                                            Icon(
-                                                Icons.Default.Close,
-                                                contentDescription = "Hapus $name",
-                                                tint = ShyntaxMuted,
-                                                modifier = Modifier
-                                                    .size(16.dp)
-                                                    .clip(CircleShape)
-                                                    .clickable {
-                                                        prefs.edit().remove(name).apply()
-                                                        custom = custom - name
-                                                        if (selected == name) selected = "Custom"
-                                                    }
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
             } else if (tab == 1) {
                 val safeBand = activeParamBand.coerceIn(0, (freq.size - 1).coerceAtLeast(0))
 
-                // 5-band interactive selector strip right beneath the curve
+                // 5-band interactive selector strip
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     freq.indices.forEach { i ->
                         val isSel = i == safeBand
-                        val g = snapHalfDb(gain[i])
-                        val hasGain = abs(g) >= 0.1f
-                        Surface(
-                            onClick = { activeParamBand = i },
-                            color = if (isSel) ShyntaxSelectedFill else ShyntaxPanel,
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(
-                                1.dp,
-                                when {
-                                    isSel -> ShyntaxIce
-                                    hasGain -> ShyntaxIce.copy(alpha = 0.35f)
-                                    else -> ShyntaxBorder
-                                }
-                            ),
-                            modifier = Modifier.weight(1f)
+                        val g = gain[i]
+                        val hasGain = abs(g) >= 0.05f
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(13.dp))
+                                .background(shyntaxGlassCardBrush(highlighted = isSel))
+                                .border(
+                                    1.dp,
+                                    shyntaxGlassBorderBrush(highlighted = isSel || hasGain),
+                                    RoundedCornerShape(13.dp)
+                                )
+                                .clickable { activeParamBand = i }
+                                .padding(vertical = 8.dp, horizontal = 4.dp),
+                            contentAlignment = Alignment.Center
                         ) {
                             Column(
-                                modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
@@ -902,8 +974,7 @@ fun EqualizerScreen(
                                     text = "B${i + 1}",
                                     color = if (isSel) ShyntaxIce else ShyntaxMuted,
                                     fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1
+                                    fontWeight = FontWeight.Bold
                                 )
                                 Text(
                                     text = formatFreqShort(freq[i]),
@@ -926,17 +997,16 @@ fun EqualizerScreen(
                     }
                 }
 
-                // Focused active band editor with LOGARITHMIC frequency control + fine steppers
-                Surface(
-                    color = ShyntaxPanel,
-                    shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.dp, ShyntaxBorder),
-                    modifier = Modifier.fillMaxWidth()
+                // Focused active band editor with LOGARITHMIC frequency control + numeric typing
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(shyntaxGlassCardBrush())
+                        .border(1.dp, shyntaxGlassBorderBrush(), RoundedCornerShape(18.dp))
+                        .padding(14.dp)
                 ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -976,7 +1046,7 @@ fun EqualizerScreen(
                             )
                         }
 
-                        // Logarithmic Frequency slider + fine steppers
+                        // Logarithmic Frequency slider + tappable numeric pill
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -995,7 +1065,26 @@ fun EqualizerScreen(
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.Bold,
                                         textAlign = TextAlign.Center,
-                                        modifier = Modifier.widthIn(min = 66.dp)
+                                        modifier = Modifier
+                                            .widthIn(min = 72.dp)
+                                            .clip(RoundedCornerShape(7.dp))
+                                            .background(ShyntaxPanelRaised)
+                                            .border(1.dp, ShyntaxBorder, RoundedCornerShape(7.dp))
+                                            .clickable {
+                                                numericEdit = NumericEditRequest(
+                                                    title = "Frekuensi Band ${safeBand + 1}",
+                                                    subtitle = "Ketik frekuensi dalam Hz (40 s/d 16000 Hz)",
+                                                    unit = "Hz",
+                                                    initialValue = freq[safeBand],
+                                                    minValue = PARAM_FREQ_MIN,
+                                                    maxValue = PARAM_FREQ_MAX,
+                                                    quickDeltas = listOf(-100f, -10f, 10f, 100f),
+                                                    resetValue = AudioEffectSettings.DEFAULT_PARAMETRIC_FREQUENCIES.getOrElse(safeBand) { 1000f },
+                                                    formatPattern = "%.0f",
+                                                    onApply = { v -> freq = freq.toMutableList().also { it[safeBand] = v } }
+                                                )
+                                            }
+                                            .padding(horizontal = 6.dp, vertical = 3.dp)
                                     )
                                     StepIconButton(Icons.Default.Add, "Naikkan frekuensi") {
                                         val next = (freq[safeBand] * 1.06f).coerceIn(PARAM_FREQ_MIN, PARAM_FREQ_MAX)
@@ -1019,42 +1108,44 @@ fun EqualizerScreen(
                             }
                         }
 
-                        // Gain slider with center origin + 0 dB reset
+                        // Gain slider + tappable numeric pill
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    Text("GAIN", color = ShyntaxMuted, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
-                                    if (abs(gain[safeBand]) >= 0.1f) {
-                                        Text(
-                                            text = "0 dB",
-                                            color = ShyntaxMuted,
-                                            fontSize = 10.sp,
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(6.dp))
-                                                .background(ShyntaxPanelRaised)
-                                                .clickable {
-                                                    gain = gain.toMutableList().also { it[safeBand] = 0f }
-                                                }
-                                                .padding(horizontal = 6.dp, vertical = 2.dp)
-                                        )
-                                    }
-                                }
+                                Text("GAIN", color = ShyntaxMuted, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
                                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                                     StepIconButton(Icons.Default.Remove, "Turunkan gain") {
                                         val next = snapHalfDb(gain[safeBand] - 0.5f)
                                         gain = gain.toMutableList().also { it[safeBand] = next }
                                     }
                                     Text(
-                                        text = String.format(Locale.US, "%+.1f dB", snapHalfDb(gain[safeBand])),
+                                        text = "${formatDbCompact(gain[safeBand])} dB",
                                         color = ShyntaxIce,
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.Bold,
                                         textAlign = TextAlign.Center,
-                                        modifier = Modifier.widthIn(min = 66.dp)
+                                        modifier = Modifier
+                                            .widthIn(min = 72.dp)
+                                            .clip(RoundedCornerShape(7.dp))
+                                            .background(ShyntaxPanelRaised)
+                                            .border(1.dp, ShyntaxBorder, RoundedCornerShape(7.dp))
+                                            .clickable {
+                                                numericEdit = NumericEditRequest(
+                                                    title = "Gain Band ${safeBand + 1}",
+                                                    subtitle = "Ketik gain dalam dB (-12.0 s/d +12.0 dB)",
+                                                    unit = "dB",
+                                                    initialValue = gain[safeBand],
+                                                    minValue = -12f,
+                                                    maxValue = 12f,
+                                                    quickDeltas = listOf(-2f, -0.5f, 0.5f, 2f),
+                                                    resetValue = 0f,
+                                                    onApply = { v -> gain = gain.toMutableList().also { it[safeBand] = v } }
+                                                )
+                                            }
+                                            .padding(horizontal = 6.dp, vertical = 3.dp)
                                     )
                                     StepIconButton(Icons.Default.Add, "Naikkan gain") {
                                         val next = snapHalfDb(gain[safeBand] + 0.5f)
@@ -1072,7 +1163,7 @@ fun EqualizerScreen(
                             )
                         }
 
-                        // Q factor slider with bandwidth descriptor
+                        // Q factor slider + tappable numeric pill
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             val qVal = q[safeBand]
                             val qDesc = when {
@@ -1090,7 +1181,25 @@ fun EqualizerScreen(
                                     text = "$qDesc • Q ${String.format(Locale.US, "%.1f", qVal)}",
                                     color = ShyntaxIce,
                                     fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(7.dp))
+                                        .background(ShyntaxPanelRaised)
+                                        .border(1.dp, ShyntaxBorder, RoundedCornerShape(7.dp))
+                                        .clickable {
+                                            numericEdit = NumericEditRequest(
+                                                title = "Lebar Pita Q • Band ${safeBand + 1}",
+                                                subtitle = "Ketik nilai Q (0.3 lebar s/d 4.0 sempit)",
+                                                unit = "Q",
+                                                initialValue = qVal,
+                                                minValue = 0.3f,
+                                                maxValue = 4.0f,
+                                                quickDeltas = listOf(-0.5f, -0.1f, 0.1f, 0.5f),
+                                                resetValue = AudioEffectSettings.DEFAULT_PARAMETRIC_QS.getOrElse(safeBand) { 1.4f },
+                                                onApply = { v -> q = q.toMutableList().also { it[safeBand] = v } }
+                                            )
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 3.dp)
                                 )
                             }
                             ShyntaxAudioSlider(
@@ -1105,59 +1214,58 @@ fun EqualizerScreen(
                     }
                 }
 
-                // Apply & Reset All row
+                // Apply & Reset row
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    OutlinedButton(
-                        onClick = {
-                            freq = AudioEffectSettings.DEFAULT_PARAMETRIC_FREQUENCIES
-                            gain = AudioEffectSettings.DEFAULT_PARAMETRIC_GAINS
-                            q = AudioEffectSettings.DEFAULT_PARAMETRIC_QS
-                        },
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, ShyntaxBorder),
-                        modifier = Modifier.heightIn(min = 48.dp)
+                    Box(
+                        modifier = Modifier
+                            .height(48.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(shyntaxGlassCardBrush())
+                            .border(1.dp, shyntaxGlassBorderBrush(), RoundedCornerShape(14.dp))
+                            .clickable {
+                                freq = AudioEffectSettings.DEFAULT_PARAMETRIC_FREQUENCIES
+                                gain = AudioEffectSettings.DEFAULT_PARAMETRIC_GAINS
+                                q = AudioEffectSettings.DEFAULT_PARAMETRIC_QS
+                            }
+                            .padding(horizontal = 16.dp),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Text("Reset", color = ShyntaxText, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Reset", color = ShyntaxText, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
                     }
-                    Button(
-                        onClick = { onParametricApply(freq, gain, q); onEnabledChange(true) },
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = ShyntaxIce,
-                            contentColor = ShyntaxOnIce
-                        ),
+                    Box(
                         modifier = Modifier
                             .weight(1f)
-                            .heightIn(min = 48.dp)
+                            .height(48.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(shyntaxIceGlowBrush())
+                            .clickable { onParametricApply(freq, gain, q); onEnabledChange(true) },
+                        contentAlignment = Alignment.Center
                     ) {
-                        Icon(Icons.Default.Check, null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = if (parametricHasUnappliedEdits) "TERAPKAN PARAMETRIC EQ" else "PARAMETRIC EQ AKTIF",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Icon(Icons.Default.Check, null, tint = ShyntaxOnIce, modifier = Modifier.size(16.dp))
+                            Text(
+                                text = if (parametricHasUnappliedEdits) "TERAPKAN PARAMETRIC EQ" else "PARAMETRIC EQ AKTIF",
+                                color = ShyntaxOnIce,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
                 }
             } else if (tab == 2) {
-                Surface(
-                    color = ShyntaxPanel,
-                    shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.dp, ShyntaxBorder),
-                    modifier = Modifier.fillMaxWidth()
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(shyntaxGlassCardBrush())
+                        .border(1.dp, shyntaxGlassBorderBrush(), RoundedCornerShape(18.dp))
+                        .padding(14.dp)
                 ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                             Text("TEMPO / KECEPATAN", color = ShyntaxText, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
                             Text(String.format(Locale.US, "%.2f×", speed), color = ShyntaxIce, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                         }
@@ -1167,37 +1275,32 @@ fun EqualizerScreen(
                             valueRange = 0.5f..2f
                         )
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             listOf(0.75f, 0.85f, 1.0f, 1.15f, 1.25f, 1.5f).forEach { presetSpeed ->
                                 val isSel = abs(speed - presetSpeed) < 0.02f
-                                Surface(
-                                    onClick = { onSpeedChange(presetSpeed) },
-                                    color = if (isSel) ShyntaxSelectedFill else ShyntaxPanelRaised,
-                                    shape = RoundedCornerShape(999.dp),
-                                    border = BorderStroke(1.dp, if (isSel) ShyntaxIce.copy(alpha = 0.55f) else ShyntaxBorder)
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(if (isSel) shyntaxIceGlowBrush() else shyntaxGlassCardBrush())
+                                        .border(1.dp, shyntaxGlassBorderBrush(highlighted = isSel), RoundedCornerShape(999.dp))
+                                        .clickable { onSpeedChange(presetSpeed) }
+                                        .padding(horizontal = 11.dp, vertical = 6.dp)
                                 ) {
                                     Text(
                                         text = String.format(Locale.US, "%.2g×", presetSpeed),
-                                        color = if (isSel) ShyntaxIce else ShyntaxText,
+                                        color = if (isSel) ShyntaxOnIce else ShyntaxText,
                                         fontSize = 11.sp,
-                                        fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                        fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium
                                     )
                                 }
                             }
                         }
 
-                        HorizontalDivider(color = ShyntaxBorder.copy(alpha = 0.6f))
+                        HorizontalDivider(color = ShyntaxBorder.copy(alpha = 0.55f))
 
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                             Text("PITCH", color = ShyntaxText, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
                             Text(
                                 text = "${if (pitchSemitones > 0) "+" else ""}$pitchSemitones semitone",
@@ -1212,42 +1315,43 @@ fun EqualizerScreen(
                             valueRange = -12f..12f,
                             centerOrigin = true
                         )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             listOf(-2, -1, 0, 1, 2).forEach { semi ->
                                 val isSel = pitchSemitones == semi
-                                Surface(
-                                    onClick = { onPitchChange(semi) },
-                                    color = if (isSel) ShyntaxSelectedFill else ShyntaxPanelRaised,
-                                    shape = RoundedCornerShape(999.dp),
-                                    border = BorderStroke(1.dp, if (isSel) ShyntaxIce.copy(alpha = 0.55f) else ShyntaxBorder),
-                                    modifier = Modifier.weight(1f)
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(if (isSel) shyntaxIceGlowBrush() else shyntaxGlassCardBrush())
+                                        .border(1.dp, shyntaxGlassBorderBrush(highlighted = isSel), RoundedCornerShape(999.dp))
+                                        .clickable { onPitchChange(semi) }
+                                        .padding(vertical = 6.dp),
+                                    contentAlignment = Alignment.Center
                                 ) {
                                     Text(
                                         text = if (semi > 0) "+$semi" else "$semi",
-                                        color = if (isSel) ShyntaxIce else ShyntaxText,
+                                        color = if (isSel) ShyntaxOnIce else ShyntaxText,
                                         fontSize = 11.5.sp,
-                                        fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
-                                        textAlign = TextAlign.Center,
-                                        modifier = Modifier.padding(vertical = 6.dp)
+                                        fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium
                                     )
                                 }
                             }
                         }
 
-                        OutlinedButton(
-                            onClick = onResetPlayback,
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, ShyntaxBorder),
+                        Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = 44.dp)
+                                .height(44.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(shyntaxGlassCardBrush())
+                                .border(1.dp, shyntaxGlassBorderBrush(), RoundedCornerShape(12.dp))
+                                .clickable(onClick = onResetPlayback),
+                            contentAlignment = Alignment.Center
                         ) {
-                            Icon(Icons.Default.Refresh, null, tint = ShyntaxIce, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("RESET TEMPO & PITCH", color = ShyntaxIce, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Icon(Icons.Default.Refresh, null, tint = ShyntaxIce, modifier = Modifier.size(16.dp))
+                                Text("RESET TEMPO & PITCH", color = ShyntaxIce, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                            }
                         }
                         Text(
                             text = "Tempo dan pitch diproses oleh Media3. Kualitas time-stretch bergantung pada codec dan perangkat.",
@@ -1262,16 +1366,15 @@ fun EqualizerScreen(
                 var dspW by remember(dspWidth) { mutableFloatStateOf(dspWidth.toFloat()) }
                 var dspL by remember(dspLoudness) { mutableFloatStateOf(dspLoudness.toFloat()) }
 
-                Surface(
-                    color = ShyntaxPanel,
-                    shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.dp, ShyntaxBorder),
-                    modifier = Modifier.fillMaxWidth()
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(shyntaxGlassCardBrush())
+                        .border(1.dp, shyntaxGlassBorderBrush(), RoundedCornerShape(18.dp))
+                        .padding(14.dp)
                 ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             Text("BASS BOOST", color = ShyntaxText, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.1.sp)
                             Text("${dspB.roundToInt()}%", color = ShyntaxIce, fontSize = 12.sp, fontWeight = FontWeight.Bold)
@@ -1302,33 +1405,32 @@ fun EqualizerScreen(
 
                         Text(dspStatus.dspPanelStatusNote, color = ShyntaxMuted, fontSize = 11.5.sp)
 
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            OutlinedButton(
-                                onClick = {
-                                    dspB = 0f; dspT = 0f; dspW = 0f; dspL = 0f
-                                    onDspChange(0, 0, 0, 0)
-                                },
-                                shape = RoundedCornerShape(12.dp),
-                                border = BorderStroke(1.dp, ShyntaxBorder),
-                                modifier = Modifier.heightIn(min = 48.dp)
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(shyntaxGlassCardBrush())
+                                    .border(1.dp, shyntaxGlassBorderBrush(), RoundedCornerShape(14.dp))
+                                    .clickable {
+                                        dspB = 0f; dspT = 0f; dspW = 0f; dspL = 0f
+                                        onDspChange(0, 0, 0, 0)
+                                    }
+                                    .padding(horizontal = 16.dp),
+                                contentAlignment = Alignment.Center
                             ) {
-                                Text("Reset", color = ShyntaxText, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                Text("Reset", color = ShyntaxText, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
                             }
-                            Button(
-                                onClick = { onDspChange(dspB.roundToInt(), dspT.roundToInt(), dspW.roundToInt(), dspL.roundToInt()) },
-                                shape = RoundedCornerShape(12.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = ShyntaxIce,
-                                    contentColor = ShyntaxOnIce
-                                ),
+                            Box(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .heightIn(min = 48.dp)
+                                    .height(48.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(shyntaxIceGlowBrush())
+                                    .clickable { onDspChange(dspB.roundToInt(), dspT.roundToInt(), dspW.roundToInt(), dspL.roundToInt()) },
+                                contentAlignment = Alignment.Center
                             ) {
-                                Text("TERAPKAN DSP", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                Text("TERAPKAN DSP", color = ShyntaxOnIce, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
@@ -1345,6 +1447,130 @@ fun EqualizerScreen(
 }
 
 @Composable
+private fun EqNumericValueDialog(
+    request: NumericEditRequest,
+    onDismiss: () -> Unit
+) {
+    var text by remember(request) {
+        mutableStateOf(String.format(Locale.US, request.formatPattern, request.initialValue))
+    }
+    var errorMsg by remember(request) { mutableStateOf("") }
+
+    fun parseTyped(): Float? = text.trim().replace(',', '.').toFloatOrNull()
+
+    fun commit() {
+        val parsed = parseTyped()
+        if (parsed == null) {
+            errorMsg = "Masukkan angka valid (${String.format(Locale.US, request.formatPattern, request.minValue)} s/d ${String.format(Locale.US, request.formatPattern, request.maxValue)})"
+            return
+        }
+        request.onApply(parsed.coerceIn(request.minValue, request.maxValue))
+        onDismiss()
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ShyntaxPanel,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(request.title, color = ShyntaxText, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Text(request.subtitle, color = ShyntaxMuted, fontSize = 11.5.sp)
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { next ->
+                        if (next.length <= 8) {
+                            text = next
+                            errorMsg = ""
+                        }
+                    },
+                    singleLine = true,
+                    suffix = { Text(request.unit, color = ShyntaxIce, fontWeight = FontWeight.Bold) },
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Decimal,
+                        imeAction = ImeAction.Done
+                    ),
+                    keyboardActions = KeyboardActions(onDone = { commit() }),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = ShyntaxPanelRaised,
+                        unfocusedContainerColor = ShyntaxBackground,
+                        focusedBorderColor = ShyntaxIce,
+                        unfocusedBorderColor = ShyntaxBorder,
+                        focusedTextColor = ShyntaxText,
+                        unfocusedTextColor = ShyntaxText
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (errorMsg.isNotBlank()) {
+                    Text(errorMsg, color = ShyntaxDanger, fontSize = 11.sp)
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    request.quickDeltas.forEach { delta ->
+                        val label = if (delta > 0f) {
+                            if (abs(delta - delta.roundToInt()) < 0.01f) "+${delta.roundToInt()}" else String.format(Locale.US, "+%.1f", delta)
+                        } else {
+                            if (abs(delta - delta.roundToInt()) < 0.01f) "${delta.roundToInt()}" else String.format(Locale.US, "%.1f", delta)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(ShyntaxPanelRaised)
+                                .border(1.dp, ShyntaxBorder, RoundedCornerShape(9.dp))
+                                .clickable {
+                                    val base = parseTyped() ?: request.initialValue
+                                    val next = (base + delta).coerceIn(request.minValue, request.maxValue)
+                                    text = String.format(Locale.US, request.formatPattern, next)
+                                    errorMsg = ""
+                                }
+                                .padding(vertical = 7.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(label, color = ShyntaxText, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(ShyntaxSelectedFill)
+                            .border(1.dp, ShyntaxIce.copy(alpha = 0.45f), RoundedCornerShape(9.dp))
+                            .clickable {
+                                text = String.format(Locale.US, request.formatPattern, request.resetValue)
+                                errorMsg = ""
+                            }
+                            .padding(vertical = 7.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("Reset", color = ShyntaxIce, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { commit() },
+                colors = ButtonDefaults.buttonColors(containerColor = ShyntaxIce, contentColor = ShyntaxOnIce)
+            ) {
+                Text("Terapkan", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Batal", color = ShyntaxMuted)
+            }
+        }
+    )
+}
+
+@Composable
 private fun EqSegmentedTabs(
     selectedIndex: Int,
     onSelect: (Int) -> Unit
@@ -1355,16 +1581,16 @@ private fun EqSegmentedTabs(
         "Tempo/Pitch" to 1.25f,
         "DSP" to 0.72f
     )
-    Surface(
-        color = ShyntaxPanel,
-        shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(1.dp, ShyntaxBorder),
-        modifier = Modifier.fillMaxWidth()
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(shyntaxGlassCardBrush())
+            .border(1.dp, shyntaxGlassBorderBrush(), RoundedCornerShape(14.dp))
+            .padding(4.dp)
     ) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(4.dp),
+            modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -1374,9 +1600,12 @@ private fun EqSegmentedTabs(
                     modifier = Modifier
                         .weight(weight)
                         .clip(RoundedCornerShape(10.dp))
-                        .background(if (isSelected) ShyntaxSelectedFill else Color.Transparent)
+                        .background(
+                            if (isSelected) shyntaxGlassCardBrush(highlighted = true)
+                            else Brush.linearGradient(listOf(Color.Transparent, Color.Transparent))
+                        )
                         .then(
-                            if (isSelected) Modifier.border(1.dp, ShyntaxIce.copy(alpha = 0.38f), RoundedCornerShape(10.dp))
+                            if (isSelected) Modifier.border(1.dp, shyntaxGlassBorderBrush(highlighted = true), RoundedCornerShape(10.dp))
                             else Modifier
                         )
                         .clickable { onSelect(idx) }
@@ -1407,6 +1636,7 @@ private fun ShyntaxAudioSlider(
     modifier: Modifier = Modifier,
     centerOrigin: Boolean = false
 ) {
+    val isDark = ShyntaxThemeState.palette.isDark
     val span = (valueRange.endInclusive - valueRange.start).coerceAtLeast(1e-4f)
     Slider(
         value = value.coerceIn(valueRange.start, valueRange.endInclusive),
@@ -1416,12 +1646,21 @@ private fun ShyntaxAudioSlider(
             .fillMaxWidth()
             .height(28.dp),
         thumb = {
-            Box(
-                modifier = Modifier
-                    .size(16.dp)
-                    .background(ShyntaxText, CircleShape)
-                    .border(2.dp, ShyntaxIce, CircleShape)
-            )
+            Box(contentAlignment = Alignment.Center) {
+                if (isDark) {
+                    Box(
+                        modifier = Modifier
+                            .size(22.dp)
+                            .background(ShyntaxIce.copy(alpha = 0.25f), CircleShape)
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(15.dp)
+                        .background(if (isDark) Color(0xFFE6FAFF) else ShyntaxText, CircleShape)
+                        .border(2.dp, ShyntaxIce, CircleShape)
+                )
+            }
         },
         track = { sliderState ->
             val fraction = ((sliderState.value - valueRange.start) / span).coerceIn(0f, 1f)
@@ -1450,6 +1689,15 @@ private fun ShyntaxAudioSlider(
                         strokeWidth = 1.2.dp.toPx(),
                         cap = StrokeCap.Round
                     )
+                    if (isDark) {
+                        drawLine(
+                            color = ShyntaxIce.copy(alpha = 0.28f),
+                            start = Offset(zeroX, cy),
+                            end = Offset(valX, cy),
+                            strokeWidth = trackH * 2.2f,
+                            cap = StrokeCap.Round
+                        )
+                    }
                     drawLine(
                         color = ShyntaxIce,
                         start = Offset(zeroX, cy),
@@ -1458,10 +1706,20 @@ private fun ShyntaxAudioSlider(
                         cap = StrokeCap.Round
                     )
                 } else {
+                    val endX = size.width * fraction
+                    if (isDark && endX > 1f) {
+                        drawLine(
+                            color = ShyntaxIce.copy(alpha = 0.28f),
+                            start = Offset(0f, cy),
+                            end = Offset(endX, cy),
+                            strokeWidth = trackH * 2.2f,
+                            cap = StrokeCap.Round
+                        )
+                    }
                     drawLine(
                         color = ShyntaxIce,
                         start = Offset(0f, cy),
-                        end = Offset(size.width * fraction, cy),
+                        end = Offset(endX, cy),
                         strokeWidth = trackH,
                         cap = StrokeCap.Round
                     )
@@ -1497,13 +1755,14 @@ private fun EqResponseChartCard(
     fallbackActive: Boolean,
     hasActiveStreamRate: Boolean,
     parametricUnappliedPreview: Boolean,
-    eqEnabled: Boolean,
-    eqModeSummary: String,
+    preampDb: Float,
+    onPreampPillClick: () -> Unit,
     parametricBands: List<Float>,
     selectedParamBand: Int,
     showDetails: Boolean,
     onToggleDetails: () -> Unit
 ) {
+    val isDark = ShyntaxThemeState.palette.isDark
     val isBypass = effectiveMode == EffectiveDspMode.BYPASS
     val isNative = effectiveMode == EffectiveDspMode.NATIVE
     val scale = curve.scaleHalfRangeDb
@@ -1513,8 +1772,8 @@ private fun EqResponseChartCard(
     val modeBadgeText = when {
         isBypass -> "BYPASS"
         isNative -> "NATIVE RUST"
-        fallbackActive -> "FALLBACK LEGACY"
-        else -> "MODE LEGACY"
+        fallbackActive -> "FALLBACK"
+        else -> "LEGACY"
     }
     val modeBadgeColor = when {
         isNative -> ShyntaxIce
@@ -1522,48 +1781,62 @@ private fun EqResponseChartCard(
         else -> ShyntaxWarning
     }
 
-    Surface(
-        color = ShyntaxPanel,
-        shape = RoundedCornerShape(16.dp),
-        border = BorderStroke(1.dp, ShyntaxBorder),
-        modifier = Modifier.fillMaxWidth()
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(shyntaxGlassCardBrush())
+            .border(1.dp, shyntaxGlassBorderBrush(), RoundedCornerShape(18.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp)
     ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(5.dp)
-        ) {
+        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "RESPONS FREKUENSI • ${if (eqEnabled) eqModeSummary else "Bypass Band"}",
-                    color = ShyntaxMuted,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.8.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                Spacer(Modifier.width(6.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Kurva Frekuensi",
+                        color = ShyntaxText,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
+                    Text(
+                        text = "20 Hz — 20 kHz • $modeBadgeText",
+                        color = modeBadgeColor,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text(
-                        text = modeBadgeText,
-                        color = modeBadgeColor,
-                        fontSize = 9.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        softWrap = false,
+                    // Tappable Preamp numeric pill right inside Kurva Frekuensi header (like mockup #3)
+                    Row(
                         modifier = Modifier
-                            .background(ShyntaxPanelRaised, RoundedCornerShape(6.dp))
-                            .border(1.dp, modeBadgeColor.copy(alpha = 0.28f), RoundedCornerShape(6.dp))
-                            .padding(horizontal = 6.dp, vertical = 2.dp)
-                    )
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(shyntaxGlassCardBrush(highlighted = abs(preampDb) >= 0.1f))
+                            .border(1.dp, shyntaxGlassBorderBrush(highlighted = abs(preampDb) >= 0.1f), RoundedCornerShape(10.dp))
+                            .clickable(onClick = onPreampPillClick)
+                            .padding(horizontal = 9.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(Icons.Default.GraphicEq, null, tint = ShyntaxIce, modifier = Modifier.size(13.dp))
+                        Text(
+                            text = "Preamp ${formatDbCompact(preampDb)} dB",
+                            color = ShyntaxIce,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                     Icon(
                         imageVector = Icons.Default.Info,
                         contentDescription = "Info kurva respons",
@@ -1576,23 +1849,23 @@ private fun EqResponseChartCard(
                 }
             }
 
-            // Chart body: left dB labels + log-frequency canvas with soft gradient fill
+            // Glowing log-frequency response canvas
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(106.dp),
+                    .height(114.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(
                     modifier = Modifier
-                        .width(32.dp)
+                        .width(30.dp)
                         .fillMaxHeight(),
                     verticalArrangement = Arrangement.SpaceBetween,
                     horizontalAlignment = Alignment.End
                 ) {
-                    Text("+$scale", color = ShyntaxMuted, fontSize = 9.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
-                    Text("0 dB", color = ShyntaxText, fontSize = 9.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
-                    Text("-$scale", color = ShyntaxMuted, fontSize = 9.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                    Text("+$scale", color = ShyntaxMuted, fontSize = 9.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                    Text("0", color = ShyntaxText, fontSize = 9.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                    Text("-$scale", color = ShyntaxMuted, fontSize = 9.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                 }
                 Spacer(Modifier.width(6.dp))
                 Canvas(
@@ -1600,30 +1873,33 @@ private fun EqResponseChartCard(
                         .weight(1f)
                         .fillMaxHeight()
                 ) {
-                    val padY = 6.dp.toPx()
+                    val padY = 8.dp.toPx()
                     val plotHeight = (size.height - padY * 2f).coerceAtLeast(1f)
                     val zeroY = padY + plotHeight / 2f
+                    val gridDash = PathEffect.dashPathEffect(floatArrayOf(4f, 6f), 0f)
 
-                    // Horizontal grid lines (+scale, +scale/2, 0, -scale/2, -scale)
+                    // Horizontal dashed grid lines
                     for (i in 0..4) {
                         val y = padY + plotHeight * i / 4f
                         val isZero = i == 2
                         drawLine(
-                            color = if (isZero) ShyntaxText.copy(alpha = 0.28f) else ShyntaxText.copy(alpha = 0.08f),
+                            color = if (isZero) ShyntaxIce.copy(alpha = 0.22f) else ShyntaxText.copy(alpha = 0.08f),
                             start = Offset(0f, y),
                             end = Offset(size.width, y),
-                            strokeWidth = if (isZero) 1.2.dp.toPx() else 1.dp.toPx()
+                            strokeWidth = if (isZero) 1.dp.toPx() else 0.8.dp.toPx(),
+                            pathEffect = if (isZero) null else gridDash
                         )
                     }
 
-                    // Vertical log-frequency grid lines at 63 Hz, 200 Hz, 1 kHz, 2 kHz, 8 kHz
-                    listOf(63.0, 200.0, 1_000.0, 2_000.0, 8_000.0).forEach { freqMark ->
+                    // Vertical log-frequency grid lines (63, 250, 1k, 4k, 16k Hz)
+                    listOf(63.0, 250.0, 1_000.0, 4_000.0, 16_000.0).forEach { freqMark ->
                         val x = size.width * EqResponse.logPositionFor(freqMark)
                         drawLine(
                             color = ShyntaxText.copy(alpha = 0.07f),
                             start = Offset(x, padY),
                             end = Offset(x, size.height - padY),
-                            strokeWidth = 1.dp.toPx()
+                            strokeWidth = 0.8.dp.toPx(),
+                            pathEffect = gridDash
                         )
                     }
 
@@ -1632,20 +1908,29 @@ private fun EqResponseChartCard(
                             color = ShyntaxMuted,
                             start = Offset(0f, zeroY),
                             end = Offset(size.width, zeroY),
-                            strokeWidth = 2.2.dp.toPx(),
+                            strokeWidth = 2.dp.toPx(),
                             cap = StrokeCap.Round
                         )
                     } else if (curve.points.isNotEmpty()) {
                         val path = Path()
                         val fillPath = Path()
                         val halfRange = scale.toFloat().coerceAtLeast(12f)
+                        var peakX = 0f
+                        var peakY = zeroY
+                        var maxAbsDb = -1.0
+
                         curve.points.forEachIndexed { idx, pt ->
                             val x = size.width * pt.logPosition
                             val normalized = (pt.magnitudeDb.toFloat() / halfRange).coerceIn(-1f, 1f)
                             val y = zeroY - normalized * (plotHeight / 2f)
+                            if (abs(pt.magnitudeDb) > maxAbsDb) {
+                                maxAbsDb = abs(pt.magnitudeDb)
+                                peakX = x
+                                peakY = y
+                            }
                             if (idx == 0) {
                                 path.moveTo(x, y)
-                                fillPath.moveTo(x, zeroY)
+                                fillPath.moveTo(x, size.height - padY)
                                 fillPath.lineTo(x, y)
                             } else {
                                 path.lineTo(x, y)
@@ -1653,35 +1938,45 @@ private fun EqResponseChartCard(
                             }
                         }
                         val lastX = size.width * curve.points.last().logPosition
-                        fillPath.lineTo(lastX, zeroY)
+                        fillPath.lineTo(lastX, size.height - padY)
                         fillPath.close()
 
+                        // Luminous vertical ice gradient under the curve
                         drawPath(
                             path = fillPath,
-                            color = ShyntaxIce.copy(alpha = if (isNative) 0.16f else 0.10f)
+                            brush = Brush.verticalGradient(
+                                colors = listOf(
+                                    ShyntaxIce.copy(alpha = if (isDark) 0.30f else 0.18f),
+                                    ShyntaxIce.copy(alpha = if (isDark) 0.08f else 0.04f),
+                                    Color.Transparent
+                                ),
+                                startY = padY,
+                                endY = size.height - padY
+                            )
                         )
 
-                        val stroke = if (isNative) {
-                            Stroke(
-                                width = 2.4.dp.toPx(),
-                                cap = StrokeCap.Round,
-                                join = StrokeJoin.Round
-                            )
-                        } else {
-                            Stroke(
-                                width = 2.dp.toPx(),
-                                cap = StrokeCap.Round,
-                                join = StrokeJoin.Round,
-                                pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
+                        // Outer soft neon glow + core crisp stroke
+                        val dashEffect = if (isNative) null else PathEffect.dashPathEffect(floatArrayOf(12f, 7f), 0f)
+                        if (isDark) {
+                            drawPath(
+                                path = path,
+                                color = ShyntaxIce.copy(alpha = 0.24f),
+                                style = Stroke(width = 7.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round, pathEffect = dashEffect)
                             )
                         }
                         drawPath(
                             path = path,
-                            color = if (isNative) ShyntaxIce else ShyntaxIce.copy(alpha = 0.72f),
-                            style = stroke
+                            color = if (isDark) Color(0xFFBDF2FF) else ShyntaxIce,
+                            style = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round, pathEffect = dashEffect)
                         )
 
-                        // Parametric band handle markers along the curve
+                        // Highlight peak glow dot when curve has shaping
+                        if (parametricBands.isEmpty() && maxAbsDb > 0.3) {
+                            drawCircle(ShyntaxIce.copy(alpha = 0.28f), radius = 8.dp.toPx(), center = Offset(peakX, peakY))
+                            drawCircle(Color.White, radius = 3.2.dp.toPx(), center = Offset(peakX, peakY))
+                        }
+
+                        // Parametric band handle markers
                         if (parametricBands.isNotEmpty()) {
                             parametricBands.forEachIndexed { idx, bandHz ->
                                 val targetPos = EqResponse.logPositionFor(bandHz.toDouble())
@@ -1692,20 +1987,16 @@ private fun EqResponseChartCard(
                                     val my = zeroY - normalized * (plotHeight / 2f)
                                     val isSel = idx == selectedParamBand
                                     if (isSel) {
-                                        drawCircle(
-                                            color = ShyntaxIce.copy(alpha = 0.28f),
-                                            radius = 9.dp.toPx(),
-                                            center = Offset(mx, my)
-                                        )
+                                        drawCircle(ShyntaxIce.copy(alpha = 0.32f), radius = 10.dp.toPx(), center = Offset(mx, my))
                                     }
                                     drawCircle(
-                                        color = if (isSel) ShyntaxText else ShyntaxPanelRaised,
+                                        color = if (isSel) Color.White else ShyntaxPanelRaised,
                                         radius = if (isSel) 5.dp.toPx() else 3.8.dp.toPx(),
                                         center = Offset(mx, my)
                                     )
                                     drawCircle(
                                         color = ShyntaxIce,
-                                        radius = if (isSel) 3.dp.toPx() else 2.2.dp.toPx(),
+                                        radius = if (isSel) 3.dp.toPx() else 2.4.dp.toPx(),
                                         center = Offset(mx, my)
                                     )
                                 }
@@ -1715,14 +2006,14 @@ private fun EqResponseChartCard(
                 }
             }
 
-            // Log frequency axis aligned to the canvas area
+            // Log frequency ticks
             Row(modifier = Modifier.fillMaxWidth()) {
-                Spacer(Modifier.width(38.dp))
+                Spacer(Modifier.width(36.dp))
                 Row(
                     modifier = Modifier.weight(1f),
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    listOf("20", "200", "2k", "20k Hz").forEach { tick ->
+                    listOf("20", "62", "250", "1k", "4k", "16k Hz").forEach { tick ->
                         Text(
                             text = tick,
                             color = ShyntaxMuted,
@@ -1745,26 +2036,11 @@ private fun EqResponseChartCard(
                 )
             }
 
-            // Compact 1-line summary by default; tap info icon to reveal full technical scope
-            val compactCaption = when {
-                isBypass -> "Mode Bypass • EQ tidak diproses ($rateLabel)"
-                isNative -> "Model biquad RBJ Native • $rateLabel • ±$scale dB"
-                fallbackActive -> "Fallback Legacy • kurva putus-putus model Native ($rateLabel)"
-                else -> "Mode Legacy • kurva putus-putus model Native ($rateLabel)"
-            }
-            Text(
-                text = compactCaption,
-                color = if (isNative || isBypass) ShyntaxMuted else ShyntaxWarning,
-                fontSize = 11.sp,
-                maxLines = if (showDetails) 3 else 1,
-                overflow = TextOverflow.Ellipsis
-            )
-
             if (showDetails) {
                 val detailCaption = when {
-                    isBypass -> "Mode Bypass aktif — EQ dan kontrol nada dilewati."
+                    isBypass -> "Mode Bypass aktif — EQ dan kontrol nada dilewati ($rateLabel)."
                     isNative -> "Respons dihitung langsung dari koefisien biquad RBJ Native (Rust) pada $rateLabel."
-                    else -> "Pada mode Legacy, EQ perangkat Android (umumnya 5 band) menghasilkan respons berbeda dari kurva model Native."
+                    else -> "Pada mode Legacy ($rateLabel), kurva putus-putus menampilkan model Native; EQ sesi Android menghasilkan respons berbeda."
                 }
                 Text(
                     text = "$detailCaption Mencakup preamp, EQ aktif, bass shelf 100 Hz, dan treble shelf 6,3 kHz (tidak mencakup loudness, reverb, width, dan limiter).",
@@ -1788,30 +2064,54 @@ private fun floatListsClose(a: List<Float>, b: List<Float>): Boolean {
 private fun VerticalEqFader(
     value: Float,
     label: String,
-    width: Dp = 42.dp,
-    onValueChange: (Float) -> Unit
+    width: Dp = 44.dp,
+    numberTestTag: String = "",
+    onValueChange: (Float) -> Unit,
+    onEditNumberClick: () -> Unit
 ) {
+    val isDark = ShyntaxThemeState.palette.isDark
     val v = value.coerceIn(-12f, 12f)
     val latestOnChange by rememberUpdatedState(onValueChange)
-    val isNonZero = abs(snapHalfDb(v)) >= 0.1f
+    val isNonZero = abs(v) >= 0.05f
 
     Column(
         modifier = Modifier.width(width),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(3.dp)
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        Text(
-            text = formatDbCompact(v),
-            color = if (isNonZero) ShyntaxIce else ShyntaxMuted,
-            fontSize = 10.sp,
-            fontWeight = FontWeight.Bold,
-            maxLines = 1,
-            softWrap = false
-        )
+        // Tappable numeric value pill: tap to type exact dB number!
+        Box(
+            modifier = Modifier
+                .then(if (numberTestTag.isNotEmpty()) Modifier.testTag(numberTestTag) else Modifier)
+                .clip(RoundedCornerShape(6.dp))
+                .background(
+                    if (isNonZero) ShyntaxSelectedFill
+                    else if (isDark) Color(0xFF0E1B2C) else ShyntaxPanelRaised
+                )
+                .border(
+                    0.8.dp,
+                    if (isNonZero) ShyntaxIce.copy(alpha = 0.55f) else ShyntaxBorder.copy(alpha = 0.7f),
+                    RoundedCornerShape(6.dp)
+                )
+                .clickable(onClick = onEditNumberClick)
+                .padding(horizontal = 3.dp, vertical = 2.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = formatDbCompact(v),
+                color = if (isNonZero) ShyntaxIce else ShyntaxMuted,
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                softWrap = false
+            )
+        }
+
+        // Luminous vertical fader track + glowing ice dot
         Canvas(
             modifier = Modifier
                 .width((width - 2.dp).coerceAtLeast(32.dp))
-                .height(152.dp)
+                .height(148.dp)
                 .pointerInput(label) {
                     detectTapGestures(
                         onTap = { p ->
@@ -1840,51 +2140,60 @@ private fun VerticalEqFader(
             val zero = (top + bottom) / 2f
             val thumb = top + ((12f - v) / 24f) * (bottom - top)
 
-            // Subtle scale ticks (+12, +6, 0, -6, -12)
-            for (step in 0..4) {
-                val ty = top + (bottom - top) * step / 4f
-                val isCenter = step == 2
-                val halfTick = if (isCenter) 9.dp.toPx() else 5.dp.toPx()
-                drawLine(
-                    color = if (isCenter) ShyntaxText.copy(alpha = 0.34f) else ShyntaxText.copy(alpha = 0.10f),
-                    start = Offset(x - halfTick, ty),
-                    end = Offset(x + halfTick, ty),
-                    strokeWidth = if (isCenter) 1.2.dp.toPx() else 1.dp.toPx(),
-                    cap = StrokeCap.Round
-                )
-            }
+            // Center 0 dB hairline tick
+            drawLine(
+                color = ShyntaxText.copy(alpha = 0.25f),
+                start = Offset(x - 7.dp.toPx(), zero),
+                end = Offset(x + 7.dp.toPx(), zero),
+                strokeWidth = 1.dp.toPx(),
+                cap = StrokeCap.Round
+            )
 
-            // Rail background
+            // Inactive background rail
             drawLine(
                 color = ShyntaxInactiveTrack,
                 start = Offset(x, top),
+                end = Offset(x, bottom),
+                strokeWidth = 4.dp.toPx(),
+                cap = StrokeCap.Round
+            )
+
+            // Soft glowing vertical column fill from bottom to thumb (Black Ice Blue style)
+            drawLine(
+                brush = Brush.verticalGradient(
+                    colors = listOf(
+                        ShyntaxIce.copy(alpha = if (isNonZero) 0.78f else 0.30f),
+                        ShyntaxIce.copy(alpha = if (isNonZero) 0.25f else 0.08f)
+                    ),
+                    startY = thumb,
+                    endY = bottom
+                ),
+                start = Offset(x, thumb),
                 end = Offset(x, bottom),
                 strokeWidth = 4.5.dp.toPx(),
                 cap = StrokeCap.Round
             )
 
-            // Active boost/cut bar from 0 dB center
-            if (isNonZero) {
-                drawLine(
-                    color = if (v > 0f) ShyntaxIce else ShyntaxIce.copy(alpha = 0.65f),
-                    start = Offset(x, zero),
-                    end = Offset(x, thumb),
-                    strokeWidth = 4.5.dp.toPx(),
-                    cap = StrokeCap.Round
-                )
-            }
-
-            // Studio dual-ring thumb
-            if (isNonZero) {
+            // Glowing radial halo + crisp ice-blue thumb dot
+            if (isDark) {
                 drawCircle(
-                    color = ShyntaxIce.copy(alpha = 0.22f),
-                    radius = 10.dp.toPx(),
+                    color = ShyntaxIce.copy(alpha = if (isNonZero) 0.34f else 0.16f),
+                    radius = 11.dp.toPx(),
                     center = Offset(x, thumb)
                 )
             }
-            drawCircle(ShyntaxText, 7.2.dp.toPx(), Offset(x, thumb))
-            drawCircle(if (isNonZero) ShyntaxIce else ShyntaxMuted, 4.dp.toPx(), Offset(x, thumb))
+            drawCircle(
+                color = if (isDark) Color(0xFFD6F7FF) else ShyntaxText,
+                radius = 6.8.dp.toPx(),
+                center = Offset(x, thumb)
+            )
+            drawCircle(
+                color = if (isNonZero) ShyntaxIce else ShyntaxIce.copy(alpha = 0.65f),
+                radius = 4.2.dp.toPx(),
+                center = Offset(x, thumb)
+            )
         }
+
         Text(
             text = label,
             color = if (isNonZero) ShyntaxText else ShyntaxMuted,
@@ -1934,7 +2243,6 @@ private fun ReverbKnob(
             val arcTopLeft = Offset(cx - arcRadius, cy - arcRadius)
             val arcSize = Size(arcRadius * 2f, arcRadius * 2f)
 
-            // 270° background arc + glowing active arc
             drawArc(
                 color = ShyntaxInactiveTrack,
                 startAngle = 135f,
@@ -1956,7 +2264,6 @@ private fun ReverbKnob(
                 )
             }
 
-            // Inner dial cap
             val innerR = (arcRadius - 5.dp.toPx()).coerceAtLeast(8.dp.toPx())
             drawCircle(ShyntaxPanelRaised, radius = innerR, center = Offset(cx, cy))
             drawCircle(ShyntaxBorder, radius = innerR, center = Offset(cx, cy), style = Stroke(width = 1.dp.toPx()))
@@ -2009,16 +2316,15 @@ private fun ReverbPanel(reverb: ReverbSettings, onReverbChange: (ReverbSettings)
             "Plate" to ReverbSettings(enabled = true, damp = 0.70f, filter = 0.50f, decay = 0.60f, preDelay = 0.02f, preDelayMix = 0.20f, size = 0.60f, mix = 0.50f)
         )
     }
-    Surface(
-        color = ShyntaxPanel,
-        shape = RoundedCornerShape(16.dp),
-        border = BorderStroke(1.dp, ShyntaxBorder),
-        modifier = Modifier.fillMaxWidth()
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(shyntaxGlassCardBrush())
+            .border(1.dp, shyntaxGlassBorderBrush(), RoundedCornerShape(18.dp))
+            .padding(14.dp)
     ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -2038,7 +2344,6 @@ private fun ReverbPanel(reverb: ReverbSettings, onReverbChange: (ReverbSettings)
                 )
             }
 
-            // 1-tap horizontal Reverb preset pills
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2047,23 +2352,24 @@ private fun ReverbPanel(reverb: ReverbSettings, onReverbChange: (ReverbSettings)
             ) {
                 presets.forEach { (name, preset) ->
                     val isSel = rv.enabled && activePresetName == name
-                    Surface(
-                        onClick = {
-                            activePresetName = name
-                            update(preset)
-                        },
-                        color = if (isSel) ShyntaxSelectedFill else ShyntaxPanelRaised,
-                        shape = RoundedCornerShape(999.dp),
-                        border = BorderStroke(1.dp, if (isSel) ShyntaxIce.copy(alpha = 0.55f) else ShyntaxBorder)
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (isSel) shyntaxIceGlowBrush() else shyntaxGlassCardBrush())
+                            .border(1.dp, shyntaxGlassBorderBrush(highlighted = isSel), RoundedCornerShape(999.dp))
+                            .clickable {
+                                activePresetName = name
+                                update(preset)
+                            }
+                            .padding(horizontal = 11.dp, vertical = 6.dp)
                     ) {
                         Text(
                             text = name,
-                            color = if (isSel) ShyntaxIce else ShyntaxText,
+                            color = if (isSel) ShyntaxOnIce else ShyntaxText,
                             fontSize = 11.sp,
                             fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
                             maxLines = 1,
-                            softWrap = false,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            softWrap = false
                         )
                     }
                 }
@@ -2092,7 +2398,7 @@ private fun ReverbPanel(reverb: ReverbSettings, onReverbChange: (ReverbSettings)
                 }
             }
 
-            HorizontalDivider(color = ShyntaxBorder.copy(alpha = 0.6f))
+            HorizontalDivider(color = ShyntaxBorder.copy(alpha = 0.55f))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),

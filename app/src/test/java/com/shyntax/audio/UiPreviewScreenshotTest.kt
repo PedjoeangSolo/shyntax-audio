@@ -12,9 +12,12 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTextClearance
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
 import androidx.test.core.app.ActivityScenario
@@ -122,7 +125,7 @@ class UiPreviewScreenshotTest {
         composeRule.onNodeWithTag(ShyntaxTestTags.NOW_PLAYING_SCREEN).assertIsDisplayed()
         captureActivityView(activity, "phone_411dp_now_playing.png")
 
-        // 2. Full-screen Equalizer (Graphic + Parametric tabs)
+        // 2. Full-screen Equalizer (Graphic + per-bar numeric input + Parametric tabs)
         composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_AUDIO).performClick()
         PendingFrame.await(composeRule, activity) {
             composeRule.onAllNodesWithTag(ShyntaxTestTags.EQUALIZER_SCREEN)
@@ -131,7 +134,25 @@ class UiPreviewScreenshotTest {
         PendingFrame.settle(composeRule, activity)
         composeRule.onNodeWithTag(ShyntaxTestTags.EQUALIZER_SCREEN).assertIsDisplayed()
         composeRule.onNodeWithText("Kontrol nada, tempo & efek DSP").assertIsDisplayed()
+
+        // Tap preset "Bass" so the glowing frequency curve & fader dots are visibly shaped
+        composeRule.onNodeWithText("Bass").performClick()
+        PendingFrame.settle(composeRule, activity)
         captureActivityView(activity, "phone_411dp_equalizer.png")
+
+        // Verify per-bar numeric typing: tap band 0 numeric pill, type 7.3, apply
+        PendingFrame.scrollTo(
+            composeRule, activity,
+            composeRule.onNodeWithTag("eq_band_number_0")
+        ).performClick()
+        PendingFrame.await(composeRule, activity) {
+            composeRule.onAllNodesWithText("Terapkan").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNode(hasSetTextAction()).performTextClearance()
+        composeRule.onNode(hasSetTextAction()).performTextInput("7.3")
+        composeRule.onNodeWithText("Terapkan").performClick()
+        PendingFrame.settle(composeRule, activity)
+        composeRule.onNodeWithText("+7.3").assertIsDisplayed()
 
         composeRule.onNodeWithText("Parametrik").performClick()
         PendingFrame.settle(composeRule, activity)
@@ -170,7 +191,7 @@ class UiPreviewScreenshotTest {
         composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_PANEL_DIAGNOSTICS).assertIsDisplayed()
         captureActivityView(activity, "phone_411dp_sound_engine_diagnostik.png")
 
-        // 5. Library (seeded)
+        // 5. Library Home (seeded) + Semua Lagu track list
         composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_LIBRARY).performClick()
         PendingFrame.settle(composeRule, activity)
         PendingFrame.await(composeRule, launched!!) {
@@ -178,6 +199,11 @@ class UiPreviewScreenshotTest {
         }
         composeRule.onNodeWithTag(ShyntaxTestTags.LIBRARY_SCREEN).assertIsDisplayed()
         captureActivityView(activity, "phone_411dp_library.png")
+
+        composeRule.onNodeWithText("Semua Lagu").performClick()
+        PendingFrame.settle(composeRule, activity)
+        composeRule.onNodeWithText("SEMUA LAGU").assertIsDisplayed()
+        captureActivityView(activity, "phone_411dp_library_tracks.png")
     }
 
     @Test
