@@ -45,6 +45,11 @@ android {
             // Robolectric Compose tests need the merged Android resources.
             isIncludeAndroidResources = true
             all {
+                // Avoid Maven Central HTTP 429 when Robolectric fetches android-all jars (run 52029579402).
+                it.systemProperty(
+                    "robolectric.dependency.repo.url",
+                    "https://maven-central.storage-download.googleapis.com/maven2"
+                )
                 // CI is the only place these tests can run, so a failure
                 // there has to carry its full stack trace in the log
                 // instead of just the test's own line.
