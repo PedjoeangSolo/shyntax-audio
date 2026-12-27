@@ -64,12 +64,14 @@ pub struct Track {
     pub path: PathBuf,
     pub title: String,
     pub ext: String,
+    pub folder: String,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct TrackMeta {
     pub artist: String,
     pub album: String,
+    pub artwork: Option<Arc<[u8]>>,
 }
 
 pub fn list_output_devices() -> Vec<String> {
@@ -107,6 +109,8 @@ pub struct PlaybackInfo {
     pub is_exclusive_active: bool,
     pub artist: String,
     pub album: String,
+    pub peak_l: f32,
+    pub peak_r: f32,
 }
 
 pub const VIS_SAMPLES: usize = 256;
@@ -129,6 +133,8 @@ struct AudioState {
     dsp_params: DspParams,
     vis_ring: [f32; VIS_SAMPLES],
     vis_write: usize,
+    peak_l: f32,
+    peak_r: f32,
 }
 
 impl Default for AudioState {
@@ -148,6 +154,8 @@ impl Default for AudioState {
             dsp_params: DspParams::default(),
             vis_ring: [0.0; VIS_SAMPLES],
             vis_write: 0,
+            peak_l: 0.0,
+            peak_r: 0.0,
         }
     }
 }
@@ -180,6 +188,24 @@ impl Player {
             stream: Mutex::new(stream),
             has_output,
             output_error,
+            selected_device: Mutex::new(None),
+            bit_perfect: Mutex::new(false),
+            raw_pcm: Mutex::new(None),
+            exclusive_error: Arc::new(Mutex::new(None)),
+            #[cfg(windows)]
+            exclusive: Mutex::new(None),
+            #[cfg(windows)]
+            exclusive_vis: Arc::new(Mutex::new([0.0; VIS_SAMPLES])),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn new_headless() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(AudioState::default())),
+            stream: Mutex::new(None),
+            has_output: AtomicBool::new(false),
+            output_error: None,
             selected_device: Mutex::new(None),
             bit_perfect: Mutex::new(false),
             raw_pcm: Mutex::new(None),
@@ -467,12 +493,19 @@ impl Player {
         let mut output_mode = "Shared mode (cpal)".to_string();
         let mut is_exclusive_active = false;
 
+        let mut peak_l = st.peak_l;
+        let mut peak_r = st.peak_r;
+
         #[cfg(windows)]
         if let Some(ex) = self.exclusive.lock().unwrap().as_ref() {
             position_secs = (ex.position_frame() as f64 / sr).min(total_frames as f64 / sr);
             finished = ex.is_finished();
             output_mode = ex.active_format.clone();
             is_exclusive_active = true;
+            let vis = *self.exclusive_vis.lock().unwrap();
+            let mono_peak = vis.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+            peak_l = mono_peak;
+            peak_r = mono_peak;
         }
 
         if let Some(err) = self.exclusive_error.lock().unwrap().as_ref() {
@@ -490,7 +523,13 @@ impl Player {
             is_exclusive_active,
             artist: st.meta.artist.clone(),
             album: st.meta.album.clone(),
+            peak_l,
+            peak_r,
         }
+    }
+
+    pub fn current_artwork(&self) -> Option<Arc<[u8]>> {
+        self.state.lock().unwrap().meta.artwork.clone()
     }
 
     pub fn visualizer_samples(&self) -> [f32; VIS_SAMPLES] {
@@ -559,6 +598,8 @@ fn fill_buffer(
         dsp.reset();
         shifter.reset();
         st.vis_ring.fill(0.0);
+        st.peak_l = 0.0;
+        st.peak_r = 0.0;
         return;
     }
 
@@ -571,6 +612,8 @@ fn fill_buffer(
     let volume = st.volume;
     let mut pos = st.frame_pos;
     let mut vis_write = st.vis_write;
+    let mut block_peak_l = 0.0_f32;
+    let mut block_peak_r = 0.0_f32;
     let mut ended = false;
 
     for frame in output.chunks_mut(out_channels) {
@@ -582,6 +625,8 @@ fn fill_buffer(
         };
 
         let (dl, dr) = dsp.process_frame(raw_l * volume, raw_r * volume);
+        block_peak_l = block_peak_l.max(dl.abs());
+        block_peak_r = block_peak_r.max(dr.abs());
         let mono = (dl + dr) * 0.5;
         st.vis_ring[vis_write] = mono;
         vis_write = (vis_write + 1) % VIS_SAMPLES;
@@ -599,12 +644,66 @@ fn fill_buffer(
 
     st.frame_pos = pos;
     st.vis_write = vis_write;
+    st.peak_l = block_peak_l;
+    st.peak_r = block_peak_r;
     if ended {
         st.playing = false;
         st.finished = true;
         st.vis_ring.fill(0.0);
+        st.peak_l = 0.0;
+        st.peak_r = 0.0;
         shifter.reset();
     }
+}
+
+/// Look for common album cover image files beside an audio file.
+pub fn find_sidecar_artwork(audio_path: &Path) -> Option<Vec<u8>> {
+    let parent = audio_path.parent()?;
+    const NAMES: [&str; 6] = ["cover", "folder", "front", "album", "artwork", "thumb"];
+    const EXTS: [&str; 4] = ["jpg", "jpeg", "png", "webp"];
+    const MAX_ART_BYTES: u64 = 12 * 1024 * 1024;
+
+    // Fast path: check canonical filenames directly first.
+    for name in NAMES {
+        for ext in EXTS {
+            let candidate = parent.join(format!("{name}.{ext}"));
+            if let Ok(meta) = fs::metadata(&candidate) {
+                if meta.is_file() && meta.len() > 0 && meta.len() <= MAX_ART_BYTES {
+                    if let Ok(bytes) = fs::read(&candidate) {
+                        return Some(bytes);
+                    }
+                }
+            }
+        }
+    }
+    // Case-insensitive fallback scan in the immediate directory (e.g. Cover.JPG).
+    let entries = fs::read_dir(parent).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let stem = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let ext = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        if NAMES.contains(&stem.as_str()) && EXTS.contains(&ext.as_str()) {
+            if let Ok(meta) = fs::metadata(&p) {
+                if meta.len() > 0 && meta.len() <= MAX_ART_BYTES {
+                    if let Ok(bytes) = fs::read(&p) {
+                        return Some(bytes);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 pub fn decode_track(path: &Path) -> Result<(RawPcm, u32, usize, TrackMeta), String> {
@@ -633,6 +732,11 @@ pub fn decode_track(path: &Path) -> Result<(RawPcm, u32, usize, TrackMeta), Stri
                 _ => {}
             }
         }
+        if meta.artwork.is_none() {
+            if let Some(vis) = rev.visuals().iter().find(|v| !v.data.is_empty()) {
+                meta.artwork = Some(Arc::from(vis.data.as_ref()));
+            }
+        }
     };
     if let Some(m) = probed.metadata.get() {
         if let Some(rev) = m.current() {
@@ -641,6 +745,11 @@ pub fn decode_track(path: &Path) -> Result<(RawPcm, u32, usize, TrackMeta), Stri
     }
     if let Some(rev) = probed.format.metadata().current() {
         apply_rev(rev);
+    }
+    if meta.artwork.is_none() {
+        if let Some(sidecar) = find_sidecar_artwork(path) {
+            meta.artwork = Some(Arc::from(sidecar));
+        }
     }
     let mut format = probed.format;
     let track = format
@@ -767,6 +876,31 @@ pub fn is_supported_audio(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+pub fn track_from_path(path: PathBuf) -> Track {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_uppercase();
+    let title = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Unknown")
+        .to_string();
+    let folder = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("Musik")
+        .to_string();
+    Track {
+        path,
+        title,
+        ext,
+        folder,
+    }
+}
+
 fn scan_dir(dir: &Path, depth: usize, out: &mut Vec<Track>) {
     if depth > 6 {
         return;
@@ -783,17 +917,7 @@ fn scan_dir(dir: &Path, depth: usize, out: &mut Vec<Track>) {
         if !is_supported_audio(&path) {
             continue;
         }
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_uppercase();
-        let title = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Unknown")
-            .to_string();
-        out.push(Track { path, title, ext });
+        out.push(track_from_path(path));
     }
 }
 
@@ -801,13 +925,39 @@ fn scan_dir(dir: &Path, depth: usize, out: &mut Vec<Track>) {
 mod tests {
     use super::*;
 
+    fn write_test_wav_16bit_stereo(path: &Path, sample_rate: u32, frames: &[(i16, i16)]) {
+        let data_bytes = (frames.len() * 4) as u32;
+        let riff_size = 36 + data_bytes;
+        let byte_rate = sample_rate * 4;
+        let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&riff_size.to_le_bytes());
+        buf.extend_from_slice(b"WAVE");
+        buf.extend_from_slice(b"fmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+        buf.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+        buf.extend_from_slice(&2u16.to_le_bytes()); // Stereo
+        buf.extend_from_slice(&sample_rate.to_le_bytes());
+        buf.extend_from_slice(&byte_rate.to_le_bytes());
+        buf.extend_from_slice(&4u16.to_le_bytes()); // Block align
+        buf.extend_from_slice(&16u16.to_le_bytes()); // Bits per sample
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes.to_le_bytes());
+        for &(l, r) in frames {
+            buf.extend_from_slice(&l.to_le_bytes());
+            buf.extend_from_slice(&r.to_le_bytes());
+        }
+        fs::write(path, buf).unwrap();
+    }
+
     #[test]
     fn scan_folder_filters_supported_audio_extensions() {
         let tmp = std::env::temp_dir().join(format!("shyntax_scan_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).unwrap();
-        fs::write(tmp.join("song.flac"), b"").unwrap();
-        fs::write(tmp.join("notes.txt"), b"").unwrap();
+        let sub = tmp.join("AlbumA");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("song.flac"), b"").unwrap();
+        fs::write(sub.join("notes.txt"), b"").unwrap();
         fs::write(tmp.join("track.MP3"), b"").unwrap();
 
         let found = scan_folder(&tmp);
@@ -816,6 +966,7 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].title, "song");
         assert_eq!(found[0].ext, "FLAC");
+        assert_eq!(found[0].folder, "AlbumA");
         assert_eq!(found[1].title, "track");
         assert_eq!(found[1].ext, "MP3");
     }
@@ -836,5 +987,79 @@ mod tests {
         let peak = bars.iter().copied().fold(0.0_f32, f32::max);
         assert!(peak > 0.5, "expected visible peak, got {peak}");
         assert!(bars.iter().all(|&v| v.is_finite() && (0.0..=1.0).contains(&v)));
+    }
+
+    #[test]
+    fn find_sidecar_artwork_discovers_cover_images() {
+        let tmp = std::env::temp_dir().join(format!("shyntax_art_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let audio_file = tmp.join("demo.wav");
+        fs::write(&audio_file, b"stub").unwrap();
+        assert!(find_sidecar_artwork(&audio_file).is_none());
+
+        let fake_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        fs::write(tmp.join("Cover.PNG"), &fake_png).unwrap();
+        let found = find_sidecar_artwork(&audio_file);
+        let _ = fs::remove_dir_all(&tmp);
+
+        assert_eq!(found.as_deref(), Some(fake_png.as_slice()));
+    }
+
+    #[test]
+    fn decode_track_decodes_valid_pcm_wav_and_sidecar_artwork() {
+        let tmp = std::env::temp_dir().join(format!("shyntax_wav_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let wav_path = tmp.join("sine.wav");
+        let frames: Vec<(i16, i16)> = (0..1024)
+            .map(|i| {
+                let s = ((2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin() * 16_000.0)
+                    as i16;
+                (s, s / 2)
+            })
+            .collect();
+        write_test_wav_16bit_stereo(&wav_path, 48_000, &frames);
+        let art_stub = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        fs::write(tmp.join("folder.jpg"), &art_stub).unwrap();
+
+        let (pcm, sr, ch, meta) = decode_track(&wav_path).expect("WAV should decode");
+        let _ = fs::remove_dir_all(&tmp);
+
+        assert_eq!(sr, 48_000);
+        assert_eq!(ch, 2);
+        assert_eq!(pcm.bit_depth(), 16);
+        assert_eq!(pcm.total_frames(), 1024);
+        assert_eq!(meta.artwork.as_deref(), Some(art_stub.as_slice()));
+    }
+
+    #[test]
+    fn fill_buffer_updates_stereo_peaks_and_detects_asymmetry() {
+        let mut st = AudioState::default();
+        st.sample_rate = 48_000;
+        st.playing = true;
+        st.volume = 1.0;
+        st.dsp_params.eq_enabled = false;
+        st.dsp_params.limiter_enabled = false;
+        // Left channel loud (0.8), right channel quieter (0.25)
+        st.samples = Vec::with_capacity(512 * 2);
+        for _ in 0..512 {
+            st.samples.push(0.8);
+            st.samples.push(0.25);
+        }
+        let state = Arc::new(Mutex::new(st));
+        let mut dsp = DspEngine::new(48_000);
+        let mut shifter = TimePitchShifter::new();
+        let mut out = vec![0.0_f32; 256 * 2];
+
+        fill_buffer(&mut out, 2, 48_000, &state, &mut dsp, &mut shifter);
+        let guard = state.lock().unwrap();
+        assert!(guard.peak_l > 0.7, "expected high left peak, got {}", guard.peak_l);
+        assert!(
+            guard.peak_r > 0.2 && guard.peak_r < 0.35,
+            "expected moderate right peak, got {}",
+            guard.peak_r
+        );
+        assert!(guard.peak_l > guard.peak_r * 2.0);
     }
 }

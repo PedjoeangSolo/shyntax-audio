@@ -78,6 +78,95 @@ pub fn expand_10_to_31(curve: &[f32; 10]) -> [f32; BAND_COUNT] {
     out
 }
 
+/// Export the 31-band EQ curve into standard Equalizer APO / AutoEQ `GraphicEQ:` format.
+pub fn export_graphic_eq(bands: &[f32; BAND_COUNT]) -> String {
+    let pairs: Vec<String> = EQ_FREQS
+        .iter()
+        .zip(bands.iter())
+        .map(|(&freq, &db)| {
+            let f_str = if (freq - freq.round()).abs() < 1e-3 {
+                format!("{}", freq.round() as i32)
+            } else {
+                format!("{freq:.1}")
+            };
+            let db_clean = if db.abs() < 0.05 { 0.0 } else { db };
+            format!("{f_str} {db_clean:.1}")
+        })
+        .collect();
+    format!("GraphicEQ: {}", pairs.join("; "))
+}
+
+/// Parse an AutoEQ / Equalizer APO `GraphicEQ:` string (or `freq gain; ...` / `freq:gain` pairs)
+/// and log-frequency interpolate it onto the 31 ISO graphic EQ bands.
+pub fn parse_graphic_eq(raw: &str) -> Option<[f32; BAND_COUNT]> {
+    let body = raw
+        .trim()
+        .strip_prefix("GraphicEQ:")
+        .or_else(|| raw.trim().strip_prefix("graphiceq:"))
+        .unwrap_or(raw.trim());
+
+    let mut points: Vec<(f32, f32)> = Vec::new();
+    for entry in body.split([';', '\n', ',']) {
+        let cleaned = entry.trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        let tokens: Vec<&str> = cleaned
+            .split(|c: char| c.is_whitespace() || c == ':')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if tokens.len() < 2 {
+            continue;
+        }
+        let freq_raw = tokens[0].trim_end_matches("Hz").trim_end_matches("hz");
+        let freq = if let Some(khz) = freq_raw
+            .strip_suffix('k')
+            .or_else(|| freq_raw.strip_suffix('K'))
+        {
+            khz.replace(',', ".").parse::<f32>().ok().map(|v| v * 1000.0)
+        } else {
+            freq_raw.replace(',', ".").parse::<f32>().ok()
+        };
+        let gain = parse_db_input(tokens[1]);
+        if let (Some(f), Some(g)) = (freq, gain) {
+            if f.is_finite() && f >= 5.0 && f <= 40_000.0 {
+                points.push((f, g));
+            }
+        }
+    }
+
+    if points.is_empty() {
+        return None;
+    }
+    points.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut out = [0.0_f32; BAND_COUNT];
+    for (i, &target_f) in EQ_FREQS.iter().enumerate() {
+        let log_t = target_f.ln();
+        let val = if target_f <= points[0].0 {
+            points[0].1
+        } else if target_f >= points[points.len() - 1].0 {
+            points[points.len() - 1].1
+        } else {
+            let mut interp = 0.0_f32;
+            for win in points.windows(2) {
+                let (f0, g0) = win[0];
+                let (f1, g1) = win[1];
+                if target_f >= f0 && target_f <= f1 {
+                    let denom = (f1.ln() - f0.ln()).max(1e-6);
+                    let alpha = ((log_t - f0.ln()) / denom).clamp(0.0, 1.0);
+                    interp = g0 + (g1 - g0) * alpha;
+                    break;
+                }
+            }
+            interp
+        };
+        let rounded = (val.clamp(-12.0, 12.0) * 10.0).round() / 10.0;
+        out[i] = if rounded.abs() < 0.05 { 0.0 } else { rounded };
+    }
+    Some(out)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DspParams {
     pub eq_enabled: bool,
@@ -505,5 +594,33 @@ mod tests {
         assert!((recommended_auto_preamp_db(&bands, true) - (-6.0)).abs() < 1e-4);
         assert!((recommended_auto_preamp_db(&bands, false) - (-6.0)).abs() < 1e-4);
         assert_eq!(recommended_auto_preamp_db(&[0.0; BAND_COUNT], true), 0.0);
+    }
+
+    #[test]
+    fn graphic_eq_roundtrip_and_autoeq_interpolation() {
+        let mut original = [0.0_f32; BAND_COUNT];
+        original[0] = 3.5;
+        original[15] = -2.4;
+        original[30] = 4.2;
+
+        let exported = export_graphic_eq(&original);
+        assert!(exported.starts_with("GraphicEQ: 20 3.5;"));
+        let reparsed = parse_graphic_eq(&exported).expect("exported GraphicEQ should parse");
+        for i in 0..BAND_COUNT {
+            assert!(
+                (reparsed[i] - original[i]).abs() < 0.11,
+                "band {i} mismatch: got {} vs {}",
+                reparsed[i],
+                original[i]
+            );
+        }
+
+        // Test sparse AutoEQ string with kHz suffix and colon pairs
+        let sparse = "GraphicEQ: 20 6.0; 1k 0.0; 20k -6.0";
+        let curve = parse_graphic_eq(sparse).expect("sparse GraphicEQ should parse");
+        assert_eq!(curve[0], 6.0);
+        assert!(curve[17].abs() < 0.5, "1 kHz band should be near 0 dB, got {}", curve[17]);
+        assert_eq!(curve[30], -6.0);
+        assert!(parse_graphic_eq("not valid eq text").is_none());
     }
 }
