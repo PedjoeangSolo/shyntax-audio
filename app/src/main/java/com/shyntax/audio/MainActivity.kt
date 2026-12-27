@@ -3941,11 +3941,12 @@ private fun AudioHome(
                     Spacer(Modifier.height(8.dp))
 
                     // Lossless / Audio Quality + Diagnostic Output Row (tapping opens Sound Engine Diagnostics)
-                    val isLosslessSource = diagnostics.source.codecLabel.contains("FLAC", ignoreCase = true) ||
-                        diagnostics.source.codecLabel.contains("ALAC", ignoreCase = true) ||
-                        diagnostics.source.codecLabel.contains("WAV", ignoreCase = true) ||
-                        diagnostics.source.codecLabel.contains("AIFF", ignoreCase = true) ||
-                        diagnostics.source.codecLabel.contains("PCM", ignoreCase = true)
+                    val sourceSummaryText = compactSourceSummary(diagnostics.source)
+                    val isLosslessSource = sourceSummaryText.contains("FLAC", ignoreCase = true) ||
+                        sourceSummaryText.contains("ALAC", ignoreCase = true) ||
+                        sourceSummaryText.contains("WAV", ignoreCase = true) ||
+                        sourceSummaryText.contains("AIFF", ignoreCase = true) ||
+                        sourceSummaryText.contains("PCM", ignoreCase = true)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
