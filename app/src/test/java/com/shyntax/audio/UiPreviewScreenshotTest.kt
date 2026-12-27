@@ -122,23 +122,23 @@ class UiPreviewScreenshotTest {
         composeRule.onNodeWithTag(ShyntaxTestTags.NOW_PLAYING_SCREEN).assertIsDisplayed()
         captureActivityView(activity, "phone_411dp_now_playing.png")
 
-        // 2. Equalizer dialog (best-effort top window capture)
+        // 2. Full-screen Equalizer (Graphic + Parametric tabs)
         composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_AUDIO).performClick()
         PendingFrame.await(composeRule, activity) {
-            composeRule.onAllNodesWithText("Kontrol nada, tempo & efek DSP")
+            composeRule.onAllNodesWithTag(ShyntaxTestTags.EQUALIZER_SCREEN)
                 .fetchSemanticsNodes().isNotEmpty()
         }
-        runCatching { composeRule.mainClock.advanceTimeBy(1_000) }
         PendingFrame.settle(composeRule, activity)
-        composeRule.onNodeWithText("Kontrol nada, tempo & efek DSP").performTouchInput {
-            swipeUp(endY = -600f)
-        }
-        runCatching { composeRule.mainClock.advanceTimeBy(1_000) }
-        PendingFrame.settle(composeRule, activity)
+        composeRule.onNodeWithTag(ShyntaxTestTags.EQUALIZER_SCREEN).assertIsDisplayed()
         composeRule.onNodeWithText("Kontrol nada, tempo & efek DSP").assertIsDisplayed()
-        captureTopDialogWindowOrLog("phone_411dp_equalizer.png")
-        composeRule.onNodeWithText("SELESAI").performClick()
-        runCatching { composeRule.mainClock.advanceTimeBy(1_000) }
+        captureActivityView(activity, "phone_411dp_equalizer.png")
+
+        composeRule.onNodeWithText("Parametrik").performClick()
+        PendingFrame.settle(composeRule, activity)
+        composeRule.onNodeWithText("FREKUENSI (LOG)").assertIsDisplayed()
+        captureActivityView(activity, "phone_411dp_equalizer_parametric.png")
+
+        composeRule.onNodeWithTag(ShyntaxTestTags.EQUALIZER_BACK).performClick()
         PendingFrame.settle(composeRule, activity)
         composeRule.onNodeWithTag(ShyntaxTestTags.NOW_PLAYING_SCREEN).assertIsDisplayed()
     }
@@ -213,6 +213,16 @@ class UiPreviewScreenshotTest {
         }
         composeRule.onNodeWithTag(ShyntaxTestTags.LIBRARY_SCREEN).assertIsDisplayed()
         captureActivityView(activity, "compact_360dp_library.png")
+
+        // 4. Full-screen Equalizer on compact 360x640dp screen
+        composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_AUDIO).performClick()
+        PendingFrame.await(composeRule, activity) {
+            composeRule.onAllNodesWithTag(ShyntaxTestTags.EQUALIZER_SCREEN)
+                .fetchSemanticsNodes().isNotEmpty()
+        }
+        PendingFrame.settle(composeRule, activity)
+        composeRule.onNodeWithTag(ShyntaxTestTags.EQUALIZER_SCREEN).assertIsDisplayed()
+        captureActivityView(activity, "compact_360dp_equalizer.png")
     }
 
     private fun captureActivityView(activity: Activity, fileName: String) {

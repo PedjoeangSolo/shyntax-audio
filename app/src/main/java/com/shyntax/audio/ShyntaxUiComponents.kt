@@ -73,6 +73,8 @@ internal object ShyntaxTestTags {
     const val BOTTOM_NAV_LIBRARY = "bottom_nav_library"
     const val BOTTOM_NAV_LYRICS = "bottom_nav_lyrics"
     const val BOTTOM_NAV_AUDIO = "bottom_nav_audio"
+    const val EQUALIZER_SCREEN = "equalizer_screen"
+    const val EQUALIZER_BACK = "equalizer_back"
     const val SOUND_ENGINE_SCREEN = "sound_engine_screen"
     const val SOUND_ENGINE_BACK = "sound_engine_back"
     const val SOUND_ENGINE_TAB_ENGINE = "sound_engine_tab_engine"

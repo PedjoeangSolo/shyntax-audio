@@ -646,6 +646,8 @@ class MainActivity : ComponentActivity() {
                             "Jazz" -> listOf(3f,2f,1f,2f,-1f,-1f,0f,1f,2f,3f)
                             "Pop" -> listOf(-1f,1f,3f,2f,0f,1f,2f,2f,1f,0f)
                             "Classical" -> listOf(4f,3f,2f,1f,-1f,-1f,0f,2f,3f,4f)
+                            "Electronic" -> listOf(5f,4f,1f,-1f,-2f,0f,2f,4f,5f,4f)
+                            "Acoustic" -> listOf(3f,2f,1f,1f,2f,2f,3f,3f,2f,1f)
                             else -> List(10) { 0f }
                         }
                         for (i in 0 until 31) {
@@ -2480,8 +2482,8 @@ private fun AudioHome(
     }
     // Back moves up one library level at a time instead of leaving the app:
     // picking songs -> playlist -> playlist list -> category -> library home
-    // -> Now Playing. Sound Engine and dialogs handle their own Back press.
-    BackHandler(enabled = showLibrary && !showSoundEngine) {
+    // -> Now Playing. Full-screen Equalizer, Sound Engine, and dialogs handle their own Back press.
+    BackHandler(enabled = showLibrary && !showSoundEngine && !showEqualizer) {
         when {
             pickingForPlaylist -> pickingForPlaylist = false
             openPlaylist != null -> openPlaylist = null
@@ -2502,8 +2504,11 @@ private fun AudioHome(
             else -> showLibraryChoice = false
         }
     }
-    BackHandler(enabled = showSoundEngine) {
+    BackHandler(enabled = showSoundEngine && !showEqualizer) {
         showSoundEngine = false
+    }
+    BackHandler(enabled = showEqualizer) {
+        onShowEqualizer(false)
     }
     var showSettings by remember { mutableStateOf(false) }
     var miniSeeking by remember { mutableStateOf(false) }
@@ -2605,42 +2610,6 @@ private fun AudioHome(
     if (showAudioOutputSettings) {
         AudioOutputSettingsDialog(onDismiss = { onShowAudioOutputSettings(false) })
     }
-    if (showEqualizer) {
-        EqualizerDialog(
-            levels = eqLevels, enabled = eqEnabled, bandCount = eqBandCount,
-            onDismiss = { onShowEqualizer(false) }, onEnabledChange = onEqToggle,
-            onBandCountChange = onEqBandCount, onBandChange = onEqChange,
-            preamp = eqPreamp, bassBoost = dspBass, limiterEnabled = limiterEnabled, onLimiterChange = onLimiterChange,
-            onPreampChange = onEqPreampChange, onBassBoostChange = onEqBassBoostChange,
-            onPreset = onEqPreset, onCustomPresetApply = onEqCustomPresetApply, onParametricApply = onParametricApply,
-            initialTab = eqInitialTab,
-            speed = playbackSpeed, pitchSemitones = pitchSemitones,
-            onSpeedChange = onSpeedChange, onPitchChange = onPitchChange, onResetPlayback = onResetPlayback,
-            dspBass = dspBass, dspTreble = dspTreble, dspWidth = dspWidth, dspLoudness = dspLoudness, reverb = reverb,
-            onDspChange = onDspChange, onReverbChange = onReverbChange,
-            eqParametricActive = eqParametricActive,
-            parametricFrequencies = parametricFrequencies,
-            parametricGains = parametricGains,
-            parametricQs = parametricQs,
-            bottomBar = { MainBottomBar(
-                selected = "Equalizer",
-                showMiniPlayer = true,
-                artwork = artwork,
-                title = title,
-                artist = tracks.getOrNull(playingTrackIndex)?.artist ?: "",
-                playing = playing,
-                position = position,
-                duration = duration,
-                onMiniClick = { onShowEqualizer(false); showSettings = false; showSoundEngine = false; showLibraryChoice = false },
-                onPlayPause = onPlayPause,
-                onSeek = onSeek,
-                onLibrary = { onShowEqualizer(false); showSettings = false; showSoundEngine = false; if (searchMode) { searchMode = false; tab = "Beranda"; groupFilter = null }; showLibraryChoice = true },
-                onEqualizer = { showSettings = false; eqInitialTab = 0; onShowEqualizer(true) },
-                onSearch = { onShowEqualizer(false); showSettings = false; showSoundEngine = false; searchMode = true; tab = "Lagu"; showLibraryChoice = true },
-                onMoreSettings = { onShowEqualizer(false); showSettings = true }
-            ) }
-        )
-    }
     if (metadataDialogTrack != null) {
         TrackMetadataDialog(
             track = metadataDialogTrack,
@@ -2734,7 +2703,42 @@ private fun AudioHome(
             }
         )
     }
-    if (showSoundEngine) {
+    if (showEqualizer) {
+        EqualizerScreen(
+            levels = eqLevels, enabled = eqEnabled, bandCount = eqBandCount,
+            onDismiss = { onShowEqualizer(false) }, onEnabledChange = onEqToggle,
+            onBandCountChange = onEqBandCount, onBandChange = onEqChange,
+            preamp = eqPreamp, bassBoost = dspBass, limiterEnabled = limiterEnabled, onLimiterChange = onLimiterChange,
+            onPreampChange = onEqPreampChange, onBassBoostChange = onEqBassBoostChange,
+            onPreset = onEqPreset, onCustomPresetApply = onEqCustomPresetApply, onParametricApply = onParametricApply,
+            initialTab = eqInitialTab,
+            speed = playbackSpeed, pitchSemitones = pitchSemitones,
+            onSpeedChange = onSpeedChange, onPitchChange = onPitchChange, onResetPlayback = onResetPlayback,
+            dspBass = dspBass, dspTreble = dspTreble, dspWidth = dspWidth, dspLoudness = dspLoudness, reverb = reverb,
+            onDspChange = onDspChange, onReverbChange = onReverbChange,
+            eqParametricActive = eqParametricActive,
+            parametricFrequencies = parametricFrequencies,
+            parametricGains = parametricGains,
+            parametricQs = parametricQs,
+            bottomBar = { MainBottomBar(
+                selected = "Equalizer",
+                showMiniPlayer = true,
+                artwork = artwork,
+                title = title,
+                artist = tracks.getOrNull(playingTrackIndex)?.artist ?: "",
+                playing = playing,
+                position = position,
+                duration = duration,
+                onMiniClick = { onShowEqualizer(false); showSettings = false; showSoundEngine = false; showLibraryChoice = false },
+                onPlayPause = onPlayPause,
+                onSeek = onSeek,
+                onLibrary = { onShowEqualizer(false); showSettings = false; showSoundEngine = false; if (searchMode) { searchMode = false; tab = "Beranda"; groupFilter = null }; showLibraryChoice = true },
+                onEqualizer = { showSettings = false; onShowEqualizer(true) },
+                onSearch = { onShowEqualizer(false); showSettings = false; showSoundEngine = false; searchMode = true; tab = "Lagu"; showLibraryChoice = true },
+                onMoreSettings = { onShowEqualizer(false); showSettings = true }
+            ) }
+        )
+    } else if (showSoundEngine) {
         SoundEngineScreen(
             diagnostics = diagnostics,
             selectedTab = soundEngineTab,
