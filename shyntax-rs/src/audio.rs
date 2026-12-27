@@ -8,12 +8,12 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use symphonia::core::audio::{AudioBufferRef, SampleBuffer};
-use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
+use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::FormatOptions;
+use symphonia::core::formats::{FormatOptions, FormatReader};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::{MetadataOptions, StandardTagKey};
 use symphonia::core::probe::Hint;
@@ -142,9 +142,12 @@ pub struct PlaybackInfo {
 pub const VIS_SAMPLES: usize = 256;
 
 struct AudioState {
-    /// Interleaved stereo f32 PCM for shared mode (cpal + DSP).
-    /// shortcut: decodes whole track into memory, stream via ring buffer when playing huge lossless files.
+    /// Interleaved stereo f32 PCM for shared mode (cpal + DSP), filled progressively by streaming decoder.
     samples: Vec<f32>,
+    /// Hint for total track frames while progressive streaming decoder is still appending packets.
+    total_frames_hint: usize,
+    /// True while a background streaming decoder thread is still appending samples for the active track.
+    decoding_stream: bool,
     sample_rate: u32,
     bit_depth: u16,
     source_channels: usize,
@@ -173,6 +176,8 @@ impl Default for AudioState {
     fn default() -> Self {
         Self {
             samples: Vec::new(),
+            total_frames_hint: 0,
+            decoding_stream: false,
             sample_rate: 44_100,
             bit_depth: 16,
             source_channels: 2,
@@ -198,6 +203,8 @@ impl Default for AudioState {
     }
 }
 
+type DecodedTrackCache = (PathBuf, RawPcm, u32, usize, TrackMeta);
+
 pub struct Player {
     state: Arc<Mutex<AudioState>>,
     stream: Mutex<Option<Stream>>,
@@ -206,6 +213,10 @@ pub struct Player {
     selected_device: Mutex<Option<String>>,
     bit_perfect: Mutex<bool>,
     raw_pcm: Mutex<Option<Arc<RawPcm>>>,
+    current_path: Mutex<Option<PathBuf>>,
+    track_gen: Arc<AtomicU64>,
+    predecoded_next: Arc<Mutex<Option<DecodedTrackCache>>>,
+    predecoding_path: Arc<Mutex<Option<PathBuf>>>,
     exclusive_error: Arc<Mutex<Option<String>>>,
     #[cfg(windows)]
     exclusive: Mutex<Option<ExclusiveHandle>>,
@@ -229,6 +240,10 @@ impl Player {
             selected_device: Mutex::new(None),
             bit_perfect: Mutex::new(false),
             raw_pcm: Mutex::new(None),
+            current_path: Mutex::new(None),
+            track_gen: Arc::new(AtomicU64::new(0)),
+            predecoded_next: Arc::new(Mutex::new(None)),
+            predecoding_path: Arc::new(Mutex::new(None)),
             exclusive_error: Arc::new(Mutex::new(None)),
             #[cfg(windows)]
             exclusive: Mutex::new(None),
@@ -247,6 +262,10 @@ impl Player {
             selected_device: Mutex::new(None),
             bit_perfect: Mutex::new(false),
             raw_pcm: Mutex::new(None),
+            current_path: Mutex::new(None),
+            track_gen: Arc::new(AtomicU64::new(0)),
+            predecoded_next: Arc::new(Mutex::new(None)),
+            predecoding_path: Arc::new(Mutex::new(None)),
             exclusive_error: Arc::new(Mutex::new(None)),
             #[cfg(windows)]
             exclusive: Mutex::new(None),
@@ -358,7 +377,16 @@ impl Player {
         #[cfg(windows)]
         {
             if enabled {
-                let raw = self.raw_pcm.lock().unwrap().clone();
+                let mut raw = self.raw_pcm.lock().unwrap().clone();
+                if raw.is_none() {
+                    if let Some(path) = self.current_path.lock().unwrap().clone() {
+                        if let Ok((pcm, _, _, _)) = decode_track(&path) {
+                            let arc = Arc::new(pcm);
+                            *self.raw_pcm.lock().unwrap() = Some(Arc::clone(&arc));
+                            raw = Some(arc);
+                        }
+                    }
+                }
                 if let Some(pcm) = raw {
                     let (sr, pos_frame, was_playing) = {
                         let mut st = self.state.lock().unwrap();
@@ -408,22 +436,187 @@ impl Player {
         }
     }
 
+    /// Background pre-decoder for the upcoming track so transitions are instant (0 ms gapless).
+    pub fn predecode_next(&self, path: PathBuf) {
+        if let Some((cached, ..)) = self.predecoded_next.lock().unwrap().as_ref() {
+            if cached == &path {
+                return;
+            }
+        }
+        {
+            let mut in_flight = self.predecoding_path.lock().unwrap();
+            if in_flight.as_ref() == Some(&path) {
+                return;
+            }
+            *in_flight = Some(path.clone());
+        }
+        let cache = Arc::clone(&self.predecoded_next);
+        let in_flight = Arc::clone(&self.predecoding_path);
+        std::thread::spawn(move || {
+            let res = decode_track(&path);
+            if let Ok((raw, sr, ch, meta)) = res {
+                let still_wanted = in_flight.lock().unwrap().as_ref() == Some(&path);
+                if still_wanted {
+                    *cache.lock().unwrap() = Some((path.clone(), raw, sr, ch, meta));
+                }
+            }
+            let mut guard = in_flight.lock().unwrap();
+            if guard.as_ref() == Some(&path) {
+                *guard = None;
+            }
+        });
+    }
+
+    /// Returns true if `path` is already pre-decoded in memory for 0 ms gapless switch.
+    pub fn is_predecoded(&self, path: &Path) -> bool {
+        self.predecoded_next
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(p, ..)| p == path)
+    }
+
+    /// Reload artwork for the currently loaded track (e.g. after user replaces cover art).
+    pub fn set_current_artwork(&self, bytes: Option<Arc<[u8]>>) {
+        self.state.lock().unwrap().meta.artwork = bytes;
+    }
+
+    fn apply_loaded_shared_state(
+        st: &mut AudioState,
+        f32_samples: Vec<f32>,
+        total_frames_hint: usize,
+        decoding_stream: bool,
+        sample_rate: u32,
+        bit_depth: u16,
+        source_channels: usize,
+        meta: TrackMeta,
+    ) {
+        // Capture smooth crossfade tail from outgoing track when crossfade is enabled
+        st.fade_out_tail.clear();
+        st.fade_out_pos = 0;
+        st.fade_in_total = 0;
+        st.fade_in_pos = 0;
+        let expected_frames = (f32_samples.len() / 2).max(total_frames_hint);
+        if st.crossfade_secs > 0.05 && st.playing && !st.samples.is_empty() {
+            let fade_frames = ((st.crossfade_secs * st.sample_rate as f32) as usize)
+                .min(st.sample_rate as usize * 8);
+            let cur_frame = (st.frame_pos.max(0.0) as usize).min(st.samples.len() / 2);
+            let avail = (st.samples.len() / 2).saturating_sub(cur_frame);
+            let take_frames = fade_frames.min(avail);
+            if take_frames > 64 {
+                let (old_rg, _) = effective_replay_gain(&st.meta, st.replay_gain_mode);
+                let old_vol = st.volume * old_rg;
+                st.fade_out_tail.reserve(take_frames * 2);
+                for f in 0..take_frames {
+                    let idx = (cur_frame + f) * 2;
+                    let t = f as f32 / take_frames as f32;
+                    let gain = (1.0 - t).sqrt() * old_vol; // Equal-power fade-out
+                    let sl = st.samples[idx] * gain;
+                    let sr = st.samples[idx + 1] * gain;
+                    st.fade_out_tail.push(sl);
+                    st.fade_out_tail.push(sr);
+                }
+                st.fade_in_total =
+                    ((st.crossfade_secs * sample_rate as f32) as usize).min(expected_frames);
+            }
+        }
+
+        st.samples = f32_samples;
+        st.total_frames_hint = total_frames_hint;
+        st.decoding_stream = decoding_stream;
+        st.sample_rate = sample_rate;
+        st.bit_depth = bit_depth;
+        st.source_channels = source_channels;
+        st.meta = meta;
+        st.frame_pos = 0.0;
+        st.finished = false;
+        st.playing = true;
+    }
+
     pub fn load_file(&self, path: &Path) -> Result<(), String> {
-        let (raw, sample_rate, source_channels, meta) = decode_track(path)?;
-        let bit_depth = raw.bit_depth();
-        let f32_samples = raw.to_stereo_f32();
-        let raw_arc = Arc::new(raw);
-        *self.raw_pcm.lock().unwrap() = Some(Arc::clone(&raw_arc));
+        let my_gen = self.track_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        *self.current_path.lock().unwrap() = Some(path.to_path_buf());
         *self.exclusive_error.lock().unwrap() = None;
+
+        // 1. Check 0 ms True Gapless pre-decoded cache first
+        let cached = {
+            let mut guard = self.predecoded_next.lock().unwrap();
+            if guard.as_ref().is_some_and(|(p, ..)| p == path) {
+                guard.take()
+            } else {
+                None
+            }
+        };
 
         let want_exclusive = *self.bit_perfect.lock().unwrap();
 
-        #[cfg(windows)]
-        {
-            *self.exclusive.lock().unwrap() = None;
-            if want_exclusive {
+        if let Some((_, raw, sample_rate, source_channels, meta)) = cached {
+            let bit_depth = raw.bit_depth();
+            let f32_samples = raw.to_stereo_f32();
+            let total_frames = f32_samples.len() / 2;
+            let raw_arc = Arc::new(raw);
+            *self.raw_pcm.lock().unwrap() = Some(Arc::clone(&raw_arc));
+
+            #[cfg(windows)]
+            {
+                *self.exclusive.lock().unwrap() = None;
+                if want_exclusive {
+                    let mut st = self.state.lock().unwrap();
+                    st.samples = f32_samples;
+                    st.total_frames_hint = total_frames;
+                    st.decoding_stream = false;
+                    st.sample_rate = sample_rate;
+                    st.bit_depth = bit_depth;
+                    st.source_channels = source_channels;
+                    st.meta = meta;
+                    st.frame_pos = 0.0;
+                    st.finished = false;
+                    st.playing = false;
+                    drop(st);
+
+                    let dev_name = self.selected_device.lock().unwrap().clone();
+                    let handle = ExclusiveHandle::start(
+                        raw_arc,
+                        sample_rate,
+                        dev_name,
+                        Arc::clone(&self.exclusive_vis),
+                        Arc::clone(&self.exclusive_error),
+                    )?;
+                    *self.exclusive.lock().unwrap() = Some(handle);
+                    return Ok(());
+                }
+            }
+
+            let mut st = self.state.lock().unwrap();
+            Self::apply_loaded_shared_state(
+                &mut st,
+                f32_samples,
+                total_frames,
+                false,
+                sample_rate,
+                bit_depth,
+                source_channels,
+                meta,
+            );
+            return Ok(());
+        }
+
+        // 2. Exclusive Bit-Perfect mode requires full intact integer PCM buffer upfront
+        if want_exclusive {
+            let (raw, sample_rate, source_channels, meta) = decode_track(path)?;
+            let bit_depth = raw.bit_depth();
+            let f32_samples = raw.to_stereo_f32();
+            let total_frames = f32_samples.len() / 2;
+            let raw_arc = Arc::new(raw);
+            *self.raw_pcm.lock().unwrap() = Some(Arc::clone(&raw_arc));
+
+            #[cfg(windows)]
+            {
+                *self.exclusive.lock().unwrap() = None;
                 let mut st = self.state.lock().unwrap();
                 st.samples = f32_samples;
+                st.total_frames_hint = total_frames;
+                st.decoding_stream = false;
                 st.sample_rate = sample_rate;
                 st.bit_depth = bit_depth;
                 st.source_channels = source_channels;
@@ -444,49 +637,128 @@ impl Player {
                 *self.exclusive.lock().unwrap() = Some(handle);
                 return Ok(());
             }
-        }
 
-        #[cfg(not(windows))]
-        let _ = want_exclusive;
-
-        let mut st = self.state.lock().unwrap();
-        // Capture smooth crossfade tail from outgoing track when crossfade is enabled
-        st.fade_out_tail.clear();
-        st.fade_out_pos = 0;
-        st.fade_in_total = 0;
-        st.fade_in_pos = 0;
-        if st.crossfade_secs > 0.05 && st.playing && !st.samples.is_empty() {
-            let fade_frames = ((st.crossfade_secs * st.sample_rate as f32) as usize)
-                .min(st.sample_rate as usize * 8);
-            let cur_frame = (st.frame_pos.max(0.0) as usize).min(st.samples.len() / 2);
-            let avail = (st.samples.len() / 2).saturating_sub(cur_frame);
-            let take_frames = fade_frames.min(avail);
-            if take_frames > 64 {
-                let (old_rg, _) = effective_replay_gain(&st.meta, st.replay_gain_mode);
-                let old_vol = st.volume * old_rg;
-                st.fade_out_tail.reserve(take_frames * 2);
-                for f in 0..take_frames {
-                    let idx = (cur_frame + f) * 2;
-                    let t = f as f32 / take_frames as f32;
-                    let gain = (1.0 - t).sqrt() * old_vol; // Equal-power fade-out
-                    let sl = st.samples[idx] * gain;
-                    let sr = st.samples[idx + 1] * gain;
-                    st.fade_out_tail.push(sl);
-                    st.fade_out_tail.push(sr);
-                }
-                st.fade_in_total = ((st.crossfade_secs * sample_rate as f32) as usize)
-                    .min(f32_samples.len() / 2);
+            #[cfg(not(windows))]
+            {
+                let mut st = self.state.lock().unwrap();
+                Self::apply_loaded_shared_state(
+                    &mut st,
+                    f32_samples,
+                    total_frames,
+                    false,
+                    sample_rate,
+                    bit_depth,
+                    source_channels,
+                    meta,
+                );
+                return Ok(());
             }
         }
 
-        st.samples = f32_samples;
-        st.sample_rate = sample_rate;
-        st.bit_depth = bit_depth;
-        st.source_channels = source_channels;
-        st.meta = meta;
-        st.frame_pos = 0.0;
-        st.finished = false;
-        st.playing = true;
+        // 3. Shared mode: Progressive Streaming Decode (first ~1.5s instant, remainder streams in background)
+        #[cfg(windows)]
+        {
+            *self.exclusive.lock().unwrap() = None;
+        }
+        *self.raw_pcm.lock().unwrap() = None;
+
+        let mut opened = open_track_stream(path)?;
+        let initial_target_frames = (opened.sample_rate as usize * 3 / 2).max(16_384);
+        let mut initial_f32 = Vec::with_capacity(initial_target_frames * 2);
+        let mut buf_f32: Option<SampleBuffer<f32>> = None;
+        let mut bit_depth = opened.bits_hint.unwrap_or(16).clamp(16, 32) as u16;
+        let mut eof_reached = false;
+
+        while initial_f32.len() / 2 < initial_target_frames {
+            match decode_next_f32_packet(
+                &mut *opened.format,
+                &mut *opened.decoder,
+                opened.track_id,
+                opened.bits_hint,
+                &mut buf_f32,
+                &mut initial_f32,
+            )? {
+                PacketStep::Decoded(bits) => bit_depth = bits,
+                PacketStep::Eof => {
+                    eof_reached = true;
+                    break;
+                }
+            }
+        }
+        if initial_f32.is_empty() {
+            return Err("File decoded to zero audio samples".to_string());
+        }
+
+        let total_hint = opened
+            .n_frames
+            .map(|n| n as usize)
+            .unwrap_or(initial_f32.len() / 2)
+            .max(initial_f32.len() / 2);
+
+        {
+            let mut st = self.state.lock().unwrap();
+            Self::apply_loaded_shared_state(
+                &mut st,
+                initial_f32,
+                total_hint,
+                !eof_reached,
+                opened.sample_rate,
+                bit_depth,
+                opened.source_channels,
+                opened.meta,
+            );
+        }
+
+        if !eof_reached {
+            let state_bg = Arc::clone(&self.state);
+            let gen_bg = Arc::clone(&self.track_gen);
+            let track_id = opened.track_id;
+            let bits_hint = opened.bits_hint;
+            let batch_target = (opened.sample_rate as usize / 2).max(16_384) * 2;
+            std::thread::spawn(move || {
+                let mut format = opened.format;
+                let mut decoder = opened.decoder;
+                let mut batch = Vec::with_capacity(batch_target);
+                loop {
+                    if gen_bg.load(Ordering::SeqCst) != my_gen {
+                        return;
+                    }
+                    match decode_next_f32_packet(
+                        &mut *format,
+                        &mut *decoder,
+                        track_id,
+                        bits_hint,
+                        &mut buf_f32,
+                        &mut batch,
+                    ) {
+                        Ok(PacketStep::Decoded(_)) => {
+                            if batch.len() >= batch_target {
+                                if gen_bg.load(Ordering::SeqCst) != my_gen {
+                                    return;
+                                }
+                                let mut st = state_bg.lock().unwrap();
+                                if gen_bg.load(Ordering::SeqCst) != my_gen {
+                                    return;
+                                }
+                                st.samples.extend_from_slice(&batch);
+                                batch.clear();
+                            }
+                        }
+                        Ok(PacketStep::Eof) | Err(_) => {
+                            let mut st = state_bg.lock().unwrap();
+                            if gen_bg.load(Ordering::SeqCst) == my_gen {
+                                if !batch.is_empty() {
+                                    st.samples.extend_from_slice(&batch);
+                                }
+                                st.decoding_stream = false;
+                                st.total_frames_hint = st.samples.len() / 2;
+                            }
+                            return;
+                        }
+                    }
+                }
+            });
+        }
         Ok(())
     }
 
@@ -545,11 +817,11 @@ impl Player {
 
     pub fn seek_secs(&self, secs: f64) {
         let mut st = self.state.lock().unwrap();
-        let total_frames = st.samples.len() / 2;
-        if total_frames == 0 || st.sample_rate == 0 {
+        let avail_frames = st.samples.len() / 2;
+        if avail_frames == 0 || st.sample_rate == 0 {
             return;
         }
-        let target = (secs * st.sample_rate as f64).clamp(0.0, total_frames.saturating_sub(1) as f64);
+        let target = (secs * st.sample_rate as f64).clamp(0.0, avail_frames.saturating_sub(1) as f64);
         st.frame_pos = target;
         st.fade_out_tail.clear();
         st.fade_out_pos = 0;
@@ -565,7 +837,7 @@ impl Player {
 
     pub fn info(&self) -> PlaybackInfo {
         let st = self.state.lock().unwrap();
-        let total_frames = st.samples.len() / 2;
+        let total_frames = (st.samples.len() / 2).max(st.total_frames_hint);
         let sr = st.sample_rate.max(1) as f64;
         let mut position_secs = (st.frame_pos / sr).min(total_frames as f64 / sr);
         let mut finished = st.finished;
@@ -752,7 +1024,7 @@ fn fill_buffer(
     }
     st.peak_l = block_peak_l;
     st.peak_r = block_peak_r;
-    if ended {
+    if ended && !st.decoding_stream {
         st.playing = false;
         st.finished = true;
         st.vis_ring.fill(0.0);
@@ -824,7 +1096,23 @@ pub fn find_sidecar_artwork(audio_path: &Path) -> Option<Vec<u8>> {
     None
 }
 
-pub fn decode_track(path: &Path) -> Result<(RawPcm, u32, usize, TrackMeta), String> {
+struct OpenedTrackStream {
+    format: Box<dyn FormatReader>,
+    decoder: Box<dyn Decoder>,
+    track_id: u32,
+    sample_rate: u32,
+    source_channels: usize,
+    bits_hint: Option<u32>,
+    n_frames: Option<u64>,
+    meta: TrackMeta,
+}
+
+enum PacketStep {
+    Decoded(u16),
+    Eof,
+}
+
+fn open_track_stream(path: &Path) -> Result<OpenedTrackStream, String> {
     let file = File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
@@ -878,7 +1166,7 @@ pub fn decode_track(path: &Path) -> Result<(RawPcm, u32, usize, TrackMeta), Stri
             meta.artwork = Some(Arc::from(sidecar));
         }
     }
-    let mut format = probed.format;
+    let format = probed.format;
     let track = format
         .tracks()
         .iter()
@@ -892,10 +1180,86 @@ pub fn decode_track(path: &Path) -> Result<(RawPcm, u32, usize, TrackMeta), Stri
         .map(|c| c.count())
         .unwrap_or(2);
     let bits_hint = track.codec_params.bits_per_sample;
+    let n_frames = track.codec_params.n_frames;
 
-    let mut decoder = symphonia::default::get_codecs()
+    let decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| format!("Failed to create decoder: {e}"))?;
+
+    Ok(OpenedTrackStream {
+        format,
+        decoder,
+        track_id,
+        sample_rate,
+        source_channels,
+        bits_hint,
+        n_frames,
+        meta,
+    })
+}
+
+fn decode_next_f32_packet(
+    format: &mut dyn FormatReader,
+    decoder: &mut dyn Decoder,
+    track_id: u32,
+    bits_hint: Option<u32>,
+    buf_f32: &mut Option<SampleBuffer<f32>>,
+    out: &mut Vec<f32>,
+) -> Result<PacketStep, String> {
+    loop {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(SymphoniaError::IoError(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Ok(PacketStep::Eof);
+            }
+            Err(SymphoniaError::ResetRequired) => return Ok(PacketStep::Eof),
+            Err(e) => return Err(format!("Read error: {e}")),
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        let decoded = match decoder.decode(&packet) {
+            Ok(d) => d,
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(e) => return Err(format!("Decode error: {e}")),
+        };
+        let bits = match &decoded {
+            AudioBufferRef::S16(_) | AudioBufferRef::U8(_) | AudioBufferRef::S8(_) => 16,
+            AudioBufferRef::S24(_) | AudioBufferRef::U24(_) => 24,
+            AudioBufferRef::S32(_) | AudioBufferRef::U32(_) => {
+                if bits_hint == Some(24) {
+                    24
+                } else {
+                    32
+                }
+            }
+            AudioBufferRef::F32(_) | AudioBufferRef::F64(_) | AudioBufferRef::U16(_) => 32,
+        };
+        let spec = *decoded.spec();
+        let ch_count = spec.channels.count().max(1);
+        let buf = buf_f32.get_or_insert_with(|| {
+            SampleBuffer::<f32>::new(decoded.capacity() as u64, spec)
+        });
+        buf.copy_interleaved_ref(decoded);
+        for frame in buf.samples().chunks_exact(ch_count) {
+            let l = frame[0];
+            let r = if ch_count > 1 { frame[1] } else { l };
+            out.push(l);
+            out.push(r);
+        }
+        return Ok(PacketStep::Decoded(bits));
+    }
+}
+
+pub fn decode_track(path: &Path) -> Result<(RawPcm, u32, usize, TrackMeta), String> {
+    let opened = open_track_stream(path)?;
+    let mut format = opened.format;
+    let mut decoder = opened.decoder;
+    let track_id = opened.track_id;
+    let sample_rate = opened.sample_rate;
+    let source_channels = opened.source_channels;
+    let bits_hint = opened.bits_hint;
+    let meta = opened.meta;
 
     let mut out_pcm: Option<RawPcm> = None;
     let mut buf_i16: Option<SampleBuffer<i16>> = None;
@@ -1234,5 +1598,63 @@ mod tests {
         // Midpoint blends both incoming and outgoing cleanly
         assert!(out[128] > 0.45 && out[128] <= 0.75, "got {}", out[128]);
         assert!(state.lock().unwrap().fade_out_tail.is_empty());
+    }
+
+    #[test]
+    fn predecode_next_caches_track_for_instant_gapless_load() {
+        let tmp = std::env::temp_dir().join(format!("shyntax_predec_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let wav = tmp.join("next_gapless.wav");
+        let frames: Vec<(i16, i16)> = (0..2048).map(|i| ((i as i16) * 4, (i as i16) * 2)).collect();
+        write_test_wav_16bit_stereo(&wav, 44_100, &frames);
+
+        let player = Player::new_headless();
+        player.predecode_next(wav.clone());
+        for _ in 0..40 {
+            if player.is_predecoded(&wav) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(player.is_predecoded(&wav), "track should be predecoded in cache");
+
+        // Remove file from disk to prove load_file consumes the in-memory predecoded cache!
+        let _ = fs::remove_file(&wav);
+        player.load_file(&wav).expect("load from gapless cache");
+        let info = player.info();
+        assert_eq!(info.sample_rate, 44_100);
+        assert!(info.duration_secs > 0.04);
+        assert!(!player.is_predecoded(&wav), "cache should be consumed after load");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn streaming_load_file_decodes_long_wav_progressively_to_completion() {
+        let tmp = std::env::temp_dir().join(format!("shyntax_stream_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let wav = tmp.join("long_3s.wav");
+        // 3 seconds at 48 kHz (> 1.5s initial synchronous chunk)
+        let total_frames = 48_000 * 3;
+        let frames: Vec<(i16, i16)> = (0..total_frames).map(|_| (1200, -1200)).collect();
+        write_test_wav_16bit_stereo(&wav, 48_000, &frames);
+
+        let player = Player::new_headless();
+        player.load_file(&wav).expect("streaming load should start immediately");
+        let info_initial = player.info();
+        assert!((info_initial.duration_secs - 3.0).abs() < 0.05);
+
+        // Wait for background streaming decoder to finish appending remaining samples
+        for _ in 0..60 {
+            if !player.state.lock().unwrap().decoding_stream {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let st = player.state.lock().unwrap();
+        assert!(!st.decoding_stream, "background stream should finish cleanly");
+        assert_eq!(st.samples.len() / 2, total_frames);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -490,6 +490,94 @@ pub fn parse(text: &str) -> AppSettings {
     s
 }
 
+/// Export complete settings (`config.ini`) + all named playlists into a single portable text bundle.
+pub fn export_full_backup(settings: &AppSettings, playlists_dir: &Path) -> String {
+    let mut out = String::from("# SHYNTAX-AUDIO-BACKUP-V1\n[CONFIG]\n");
+    out.push_str(&serialize(settings));
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    for name in crate::playlist::list_named_playlists_in(playlists_dir) {
+        let clean = crate::playlist::sanitize_playlist_name(&name);
+        let m3u8 = playlists_dir.join(format!("{clean}.m3u8"));
+        let m3u = playlists_dir.join(format!("{clean}.m3u"));
+        let src = if m3u8.is_file() {
+            m3u8
+        } else if m3u.is_file() {
+            m3u
+        } else {
+            continue;
+        };
+        if let Ok(content) = fs::read_to_string(&src) {
+            out.push_str(&format!("[PLAYLIST:{clean}]\n"));
+            for line in content.lines() {
+                let t = line.trim();
+                if !t.is_empty() && !t.starts_with('#') {
+                    out.push_str(t);
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Restore settings and named playlists from a `.shyntax-backup` bundle.
+/// Returns `(restored_settings, restored_playlist_count)`.
+pub fn import_full_backup(
+    raw: &str,
+    playlists_dir: &Path,
+) -> Result<(AppSettings, usize), String> {
+    if !raw.contains("[CONFIG]") && !raw.contains("folder=") && !raw.contains("bands_db=") {
+        return Err("Format file backup SHYNTAX AUDIO tidak valid".to_string());
+    }
+    let mut config_buf = String::new();
+    let mut playlists: Vec<(String, Vec<PathBuf>)> = Vec::new();
+    enum Section {
+        Config,
+        Playlist(usize),
+    }
+    let mut section = Section::Config;
+
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if line == "[CONFIG]" {
+            section = Section::Config;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("[PLAYLIST:") {
+            if let Some(name) = rest.strip_suffix(']') {
+                let clean = crate::playlist::sanitize_playlist_name(name);
+                if !clean.is_empty() {
+                    let idx = playlists.len();
+                    playlists.push((clean, Vec::new()));
+                    section = Section::Playlist(idx);
+                    continue;
+                }
+            }
+        }
+        match section {
+            Section::Config => {
+                config_buf.push_str(raw_line);
+                config_buf.push('\n');
+            }
+            Section::Playlist(idx) => {
+                if !line.is_empty() && !line.starts_with('#') {
+                    playlists[idx].1.push(PathBuf::from(line));
+                }
+            }
+        }
+    }
+
+    let restored = parse(&config_buf);
+    let mut pl_count = 0usize;
+    for (name, paths) in playlists {
+        crate::playlist::save_named_playlist_in(playlists_dir, &name, &paths)?;
+        pl_count += 1;
+    }
+    Ok((restored, pl_count))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -604,5 +692,35 @@ mod tests {
         let _ = fs::remove_file(&path);
         assert_eq!(loaded.folder, "/tmp/music");
         assert!((loaded.volume - 0.42).abs() < 1e-3);
+    }
+
+    #[test]
+    fn full_backup_roundtrips_config_and_named_playlists() {
+        let tmp = std::env::temp_dir().join(format!("shyntax_backup_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let pl_src = tmp.join("src_pl");
+        let pl_dst = tmp.join("dst_pl");
+        let song = tmp.join("demo.flac");
+        fs::create_dir_all(&pl_src).unwrap();
+        fs::write(&song, b"").unwrap();
+        crate::playlist::save_named_playlist_in(&pl_src, "Audiophile Mix", &[song.clone()])
+            .unwrap();
+
+        let mut cfg = AppSettings::default();
+        cfg.selected_preset = "Custom Pro".to_string();
+        cfg.dsp.crossfeed_pct = 45.0;
+        cfg.dsp.dither_bits = 24;
+
+        let bundle = export_full_backup(&cfg, &pl_src);
+        let (restored, pl_count) = import_full_backup(&bundle, &pl_dst).expect("restore backup");
+        let restored_tracks =
+            crate::playlist::load_named_playlist_in(&pl_dst, "Audiophile Mix").unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+
+        assert_eq!(restored.selected_preset, "Custom Pro");
+        assert!((restored.dsp.crossfeed_pct - 45.0).abs() < 1e-2);
+        assert_eq!(restored.dsp.dither_bits, 24);
+        assert_eq!(pl_count, 1);
+        assert_eq!(restored_tracks, vec![song]);
     }
 }

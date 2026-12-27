@@ -136,6 +136,150 @@ pub fn pick_profile_file() -> Option<PathBuf> {
     }
 }
 
+/// Native open dialog for replacing album cover art image.
+pub fn pick_cover_image_file() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        rfd::FileDialog::new()
+            .set_title("Pilih Gambar Cover Album — SHYNTAX AUDIO")
+            .add_filter("Gambar", &["jpg", "jpeg", "png", "webp"])
+            .pick_file()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Default loopback port for single-instance CLI "Open With" forwarding.
+pub const SINGLE_INSTANCE_PORT: u16 = 47891;
+
+/// If another SHYNTAX AUDIO instance is already listening on loopback, forward CLI paths
+/// (or a RAISE wake-up command) to it and return `true` so the new process can exit cleanly.
+pub fn try_forward_args_to_existing(paths: &[PathBuf]) -> bool {
+    try_forward_args_on_port(SINGLE_INSTANCE_PORT, paths)
+}
+
+pub fn try_forward_args_on_port(port: u16, paths: &[PathBuf]) -> bool {
+    use std::io::Write;
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(180)) else {
+        return false;
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+    let mut payload = String::from("SHYNTAX-IPC-V1\n");
+    if paths.is_empty() {
+        payload.push_str("RAISE\n");
+    } else {
+        for p in paths {
+            let clean = p.to_string_lossy().replace(['\r', '\n'], "");
+            if !clean.is_empty() {
+                payload.push_str("OPEN:");
+                payload.push_str(&clean);
+                payload.push('\n');
+            }
+        }
+    }
+    stream.write_all(payload.as_bytes()).is_ok()
+}
+
+/// Background loopback listener that receives forwarded CLI audio/playlist paths
+/// when the user double-clicks a file in Windows Explorer while SHYNTAX AUDIO is running.
+pub struct SingleInstanceServer {
+    rx: std::sync::mpsc::Receiver<Vec<PathBuf>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl SingleInstanceServer {
+    pub fn start() -> Option<Self> {
+        Self::start_on_port(SINGLE_INSTANCE_PORT).ok().map(|(srv, _)| srv)
+    }
+
+    pub fn start_on_port(port: u16) -> Result<(Self, u16), String> {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc, Arc,
+        };
+        use std::time::Duration;
+
+        let listener = TcpListener::bind(("127.0.0.1", port))
+            .map_err(|e| format!("SingleInstance bind failed: {e}"))?;
+        let bound_port = listener
+            .local_addr()
+            .map(|a| a.port())
+            .unwrap_or(port);
+        let _ = listener.set_nonblocking(true);
+
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+                        let mut buf = String::new();
+                        let _ = stream.read_to_string(&mut buf);
+                        let mut lines = buf.lines();
+                        if lines.next().map(str::trim) != Some("SHYNTAX-IPC-V1") {
+                            continue;
+                        }
+                        let mut batch = Vec::new();
+                        let mut saw_raise = false;
+                        for line in lines {
+                            if let Some(p) = line.strip_prefix("OPEN:") {
+                                let trimmed = p.trim();
+                                if !trimmed.is_empty() {
+                                    batch.push(PathBuf::from(trimmed));
+                                }
+                            } else if line.trim() == "RAISE" {
+                                saw_raise = true;
+                            }
+                        }
+                        if !batch.is_empty() || saw_raise {
+                            let _ = tx.send(batch);
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(45));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok((Self { rx, stop }, bound_port))
+    }
+
+    /// Returns `Some(paths)` when another instance sent a wake-up or open request.
+    /// An empty `Vec` indicates a plain RAISE request.
+    pub fn poll(&self) -> Option<Vec<PathBuf>> {
+        let mut combined = Vec::new();
+        let mut received_any = false;
+        while let Ok(batch) = self.rx.try_recv() {
+            received_any = true;
+            combined.extend(batch);
+        }
+        if received_any {
+            Some(combined)
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for SingleInstanceServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 #[cfg(windows)]
 mod platform {
     use super::{build_app_icon_rgba, OsEvent};
@@ -458,5 +602,22 @@ mod tests {
             .chunks_exact(4)
             .any(|px| px[0] == 0xB8 && px[1] == 0xF2 && px[2] == 0xFF && px[3] == 0xFF);
         assert!(has_ice_pixel, "expected bright ice-blue 'S' pixels in tray icon");
+    }
+
+    #[test]
+    fn single_instance_ipc_forwards_cli_paths_over_loopback() {
+        let (srv, port) = SingleInstanceServer::start_on_port(0).expect("bind ephemeral port");
+        let sent = vec![PathBuf::from("/music/track1.flac"), PathBuf::from("/music/track2.wav")];
+        assert!(try_forward_args_on_port(port, &sent));
+
+        let mut got = None;
+        for _ in 0..30 {
+            if let Some(paths) = srv.poll() {
+                got = Some(paths);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert_eq!(got, Some(sent));
     }
 }

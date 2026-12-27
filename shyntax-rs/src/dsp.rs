@@ -708,6 +708,80 @@ impl Biquad {
         self.z1 = [0.0; 2];
         self.z2 = [0.0; 2];
     }
+
+    /// Analytical magnitude response in dB at frequency `freq_hz` for this biquad transfer function:
+    /// H(z) = (b0 + b1*z^-1 + b2*z^-2) / (1 + a1*z^-1 + a2*z^-2).
+    fn magnitude_db(&self, freq_hz: f32, sample_rate: f32) -> f32 {
+        let w = 2.0 * PI * (freq_hz / sample_rate.max(8000.0));
+        let cos1 = w.cos();
+        let sin1 = w.sin();
+        let cos2 = (2.0 * w).cos();
+        let sin2 = (2.0 * w).sin();
+        let num_re = self.b0 + self.b1 * cos1 + self.b2 * cos2;
+        let num_im = -self.b1 * sin1 - self.b2 * sin2;
+        let den_re = 1.0 + self.a1 * cos1 + self.a2 * cos2;
+        let den_im = -self.a1 * sin1 - self.a2 * sin2;
+        let mag_sq = (num_re * num_re + num_im * num_im) / (den_re * den_re + den_im * den_im).max(1e-12);
+        10.0 * mag_sq.max(1e-12).log10()
+    }
+}
+
+/// Evaluate the exact combined frequency response (dB) of 31-band GraphicEQ + active Parametric EQ
+/// + Bass/Treble shelves across `freqs` (without preamp offset, so curves stay centered on 0 dB).
+pub fn combined_response_db_curve(params: &DspParams, freqs: &[f32], sample_rate: f32) -> Vec<f32> {
+    let sr = sample_rate.max(8000.0);
+    let mut active_filters: Vec<Biquad> = Vec::new();
+
+    for i in 0..BAND_COUNT {
+        let g = params.bands_db[i].clamp(-12.0, 12.0);
+        if g.abs() >= 0.05 {
+            let mut b = Biquad::default();
+            b.set_peaking(EQ_FREQS[i], sr, 4.32, g);
+            active_filters.push(b);
+        }
+    }
+    if params.peq_enabled {
+        for band in params.peq_bands.iter().take(PEQ_MAX_BANDS) {
+            if band.enabled && band.gain_db.abs() >= 0.05 {
+                let mut b = Biquad::default();
+                match band.filter_type {
+                    PeqFilterType::Peaking => {
+                        b.set_peaking(band.freq_hz.clamp(20.0, 20_000.0), sr, band.q.clamp(0.1, 18.0), band.gain_db.clamp(-12.0, 12.0));
+                    }
+                    PeqFilterType::LowShelf => {
+                        b.set_low_shelf_q(band.freq_hz.clamp(20.0, 20_000.0), sr, band.q.clamp(0.1, 18.0), band.gain_db.clamp(-12.0, 12.0));
+                    }
+                    PeqFilterType::HighShelf => {
+                        b.set_high_shelf_q(band.freq_hz.clamp(20.0, 20_000.0), sr, band.q.clamp(0.1, 18.0), band.gain_db.clamp(-12.0, 12.0));
+                    }
+                }
+                active_filters.push(b);
+            }
+        }
+    }
+    let bass_db = (params.bass_boost_pct.clamp(0.0, 100.0) / 100.0) * 12.0;
+    if bass_db >= 0.05 {
+        let mut b = Biquad::default();
+        b.set_low_shelf(80.0, sr, bass_db);
+        active_filters.push(b);
+    }
+    let treble_db = (params.treble_pct.clamp(0.0, 100.0) / 100.0) * 10.0;
+    if treble_db >= 0.05 {
+        let mut b = Biquad::default();
+        b.set_high_shelf(4000.0, sr, treble_db);
+        active_filters.push(b);
+    }
+
+    freqs
+        .iter()
+        .map(|&f| {
+            let mut sum = 0.0_f32;
+            for flt in &active_filters {
+                sum += flt.magnitude_db(f, sr);
+            }
+            sum.clamp(-18.0, 18.0)
+        })
+        .collect()
 }
 
 pub struct DspEngine {
@@ -1260,5 +1334,23 @@ Filter 3: OFF HSC Fc 8000 Hz Gain -2.0 dB Q 0.70
         assert_eq!(loaded.bands_db[0], 4.0);
         assert_eq!(loaded.peq_bands.len(), 1);
         assert!((loaded.peq_bands[0].freq_hz - 2500.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn combined_response_db_curve_matches_geq_and_peq_filters() {
+        let mut p = DspParams::default();
+        p.bands_db[17] = 3.0; // 1000 Hz +3 dB
+        p.peq_enabled = true;
+        p.peq_bands = vec![PeqBand {
+            enabled: true,
+            filter_type: PeqFilterType::Peaking,
+            freq_hz: 1000.0,
+            gain_db: 4.0,
+            q: 1.5,
+        }];
+        let curve = combined_response_db_curve(&p, &[30.0, 1000.0, 18_000.0], 48_000.0);
+        assert!(curve[0].abs() < 0.3, "30 Hz should stay near 0 dB, got {}", curve[0]);
+        assert!((curve[1] - 7.0).abs() < 0.25, "1 kHz should sum to ~+7 dB, got {}", curve[1]);
+        assert!(curve[2].abs() < 0.3, "18 kHz should stay near 0 dB, got {}", curve[2]);
     }
 }

@@ -6,6 +6,7 @@ mod lan_remote;
 mod lyrics;
 mod os_integration;
 mod playlist;
+mod qr;
 mod settings;
 mod stretch;
 #[cfg(windows)]
@@ -16,10 +17,10 @@ use audio::{
     VIS_SAMPLES,
 };
 use dsp::{
-    expand_10_to_31, export_graphic_eq, export_parametric_eq, export_profile_json,
-    import_profile_json, parse_db_input, parse_graphic_eq, parse_parametric_eq,
-    recommended_auto_preamp_db, DspParams, PeqBand, BAND_COUNT, EQ_LABELS, PEQ_MAX_BANDS, PRESETS,
-    TEN_BAND_INDICES, TEN_BAND_LABELS,
+    combined_response_db_curve, expand_10_to_31, export_graphic_eq, export_parametric_eq,
+    export_profile_json, import_profile_json, parse_db_input, parse_graphic_eq,
+    parse_parametric_eq, recommended_auto_preamp_db, DspParams, PeqBand, BAND_COUNT, EQ_LABELS,
+    PEQ_MAX_BANDS, PRESETS, TEN_BAND_INDICES, TEN_BAND_LABELS,
 };
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Layout, Pos2, Rect, RichText, ScrollArea, Sense, Slider,
@@ -27,7 +28,7 @@ use eframe::egui::{
 };
 use lan_remote::{LanRemoteServer, RemoteCommand, RemoteSnapshot};
 use lyrics::LyricLine;
-use os_integration::{OsBridge, OsEvent};
+use os_integration::{OsBridge, OsEvent, SingleInstanceServer};
 use settings::{sanitize_preset_name, AppSettings};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -136,6 +137,16 @@ fn glass_card_frame(highlighted: bool, margin: f32) -> egui::Frame {
 }
 
 fn main() -> eframe::Result<()> {
+    let cli_paths: Vec<PathBuf> = std::env::args_os()
+        .skip(1)
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    // Single-instance check: if an instance is already running, forward CLI paths (or RAISE) and exit.
+    if os_integration::try_forward_args_to_existing(&cli_paths) {
+        return Ok(());
+    }
+
     let icon = egui::IconData {
         rgba: os_integration::build_app_icon_rgba(64),
         width: 64,
@@ -152,9 +163,9 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "SHYNTAX AUDIO",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             apply_theme(&cc.egui_ctx);
-            Ok(Box::new(ShyntaxApp::new_with_cc(cc)))
+            Ok(Box::new(ShyntaxApp::new_with_cc(cc, cli_paths)))
         }),
     )
 }
@@ -247,19 +258,26 @@ struct ShyntaxApp {
     show_peq_editor: bool,
     show_graphic_eq_io: bool,
     graphic_eq_text: String,
-    // Windows OS integration & LAN Remote Control server
+    // Windows OS integration, Single-Instance IPC, Gapless pre-decode, & LAN Remote Control server
     minimize_to_tray: bool,
     allow_close: bool,
     lan_remote_enabled: bool,
     lan_remote_port: u16,
     lan_remote: Option<LanRemoteServer>,
+    single_instance: Option<SingleInstanceServer>,
+    predecoded_for_path: Option<PathBuf>,
     os_bridge: OsBridge,
 }
 
 impl ShyntaxApp {
-    fn new_with_cc(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new_with_cc(cc: &eframe::CreationContext<'_>, cli_paths: Vec<PathBuf>) -> Self {
         let os_bridge = OsBridge::new(cc);
-        Self::build(os_bridge)
+        let mut app = Self::build(os_bridge);
+        app.single_instance = SingleInstanceServer::start();
+        if !cli_paths.is_empty() {
+            app.open_paths_or_playlists(cli_paths);
+        }
+        app
     }
 
     fn build(os_bridge: OsBridge) -> Self {
@@ -385,6 +403,8 @@ impl ShyntaxApp {
             lan_remote_enabled,
             lan_remote_port: loaded.lan_remote_port,
             lan_remote,
+            single_instance: None,
+            predecoded_for_path: None,
             os_bridge,
         }
     }
@@ -964,6 +984,88 @@ impl ShyntaxApp {
             None => Some(0),
             Some(_) => None,
         }
+    }
+
+    /// Deterministically peeks the upcoming track for background 0 ms gapless pre-decode.
+    fn peek_deterministic_next_index(&self) -> Option<usize> {
+        for &queued in &self.queue {
+            if queued < self.tracks.len() {
+                return Some(queued);
+            }
+        }
+        if self.shuffle || self.repeat_mode == 2 {
+            return None;
+        }
+        let len = self.tracks.len();
+        match self.current_index {
+            Some(i) if i + 1 < len => Some(i + 1),
+            Some(_) if self.repeat_mode == 1 && len > 1 => Some(0),
+            _ => None,
+        }
+    }
+
+    /// Save a user-selected image as sidecar `cover.<ext>` beside the current track and reload artwork.
+    fn replace_cover_art_from_path(&mut self, img_path: &std::path::Path) {
+        let Some(track_path) = self
+            .current_index
+            .and_then(|i| self.tracks.get(i))
+            .map(|t| t.path.clone())
+        else {
+            return;
+        };
+        let Ok(bytes) = std::fs::read(img_path) else {
+            self.status = "Gagal membaca file gambar cover.".to_string();
+            return;
+        };
+        let ext = img_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .filter(|s| matches!(s.as_str(), "jpg" | "jpeg" | "png" | "webp"))
+            .unwrap_or_else(|| "jpg".to_string());
+        if let Some(parent) = track_path.parent() {
+            let dest = parent.join(format!("cover.{ext}"));
+            if let Err(err) = std::fs::write(&dest, &bytes) {
+                self.status = format!("Cover dimuat sementara (gagal simpan ke folder): {err}");
+            } else {
+                self.status = format!("Cover album disimpan ke {}", dest.display());
+            }
+        }
+        self.player
+            .set_current_artwork(Some(std::sync::Arc::from(bytes)));
+        self.cover_track_path = None; // Force immediate texture refresh on next frame
+    }
+
+    fn apply_restored_settings(&mut self, restored: AppSettings, pl_count: usize) {
+        self.folder_input = restored.folder;
+        self.volume = restored.volume;
+        self.speed = restored.speed;
+        self.pitch_semitones = restored.pitch_semitones;
+        self.band_view_31 = restored.band_view_31;
+        self.shuffle = restored.shuffle;
+        self.repeat_mode = restored.repeat_mode;
+        self.replay_gain_mode = restored.replay_gain_mode;
+        self.crossfade_secs = restored.crossfade_secs;
+        self.minimize_to_tray = restored.minimize_to_tray;
+        self.favorites = restored.favorites;
+        self.recent_paths = restored.recent_paths;
+        self.play_counts = restored.play_counts;
+        self.selected_preset = restored.selected_preset;
+        self.dsp = restored.dsp;
+        self.custom_presets = restored.custom_presets;
+
+        self.player.set_volume(self.volume);
+        self.player.set_speed(self.speed);
+        self.player.set_pitch_semitones(self.pitch_semitones);
+        self.player.set_replay_gain_mode(self.replay_gain_mode);
+        self.player.set_crossfade_secs(self.crossfade_secs);
+        self.sync_dsp();
+        self.named_playlists = playlist::list_named_playlists_in(&playlist::playlists_dir());
+        self.persist_settings();
+        self.status = format!(
+            "Backup dipulihkan (konfigurasi, preset EQ, & {} playlist)",
+            pl_count
+        );
     }
 
     fn play_next(&mut self) {
@@ -2234,6 +2336,26 @@ impl ShyntaxApp {
                                         );
                                     });
                             }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("🖼 Ganti Cover")
+                                            .color(ICE_GLOW)
+                                            .size(10.0),
+                                    )
+                                    .fill(CARD_RAISED)
+                                    .stroke(border_glass())
+                                    .corner_radius(CornerRadius::same(8)),
+                                )
+                                .on_hover_text("Pilih gambar (.jpg/.png/.webp) untuk mengganti cover album di folder lagu")
+                                .clicked()
+                            {
+                                if let Some(img) = os_integration::pick_cover_image_file() {
+                                    self.replace_cover_art_from_path(&img);
+                                } else {
+                                    self.status = "Pemilihan gambar cover dibatalkan.".to_string();
+                                }
+                            }
                         }
                     });
 
@@ -3291,13 +3413,8 @@ impl ShyntaxApp {
             });
 
             ui.add_space(8.0);
-            draw_eq_curve(
-                ui,
-                &self.dsp.bands_db,
-                self.band_view_31,
-                self.dsp.eq_enabled,
-                self.dsp.preamp_db,
-            );
+            let sr = self.player.info().sample_rate.max(44_100) as f32;
+            draw_eq_curve(ui, &self.dsp, sr);
         });
 
         ui.add_space(10.0);
@@ -4226,21 +4343,122 @@ impl ShyntaxApp {
 
             if let Some(srv) = &self.lan_remote {
                 let url = srv.local_url.clone();
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("Buka di HP (Wi-Fi yang sama): {url}"))
-                            .monospace()
-                            .color(ICE_BLUE)
-                            .strong()
-                            .size(12.0),
-                    );
-                    if ui.small_button("📋 Salin URL").clicked() {
-                        ui.ctx().copy_text(url.clone());
-                        self.status = format!("URL Remote LAN disalin: {url}");
+                    if let Some(code) = qr::encode_qr(&url) {
+                        draw_qr_code(ui, &code, 108.0);
+                        ui.add_space(10.0);
                     }
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("Scan QR ini dengan kamera HP Android (Wi-Fi yang sama)")
+                                .color(Color32::WHITE)
+                                .strong()
+                                .size(12.0),
+                        );
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(&url)
+                                .monospace()
+                                .color(ICE_BLUE)
+                                .strong()
+                                .size(13.0),
+                        );
+                        ui.add_space(6.0);
+                        if ui.small_button("📋 Salin URL").clicked() {
+                            ui.ctx().copy_text(url.clone());
+                            self.status = format!("URL Remote LAN disalin: {url}");
+                        }
+                    });
                 });
             }
+        });
+
+        ui.add_space(10.0);
+
+        // Card 4b: Cadangan & Pemulihan Penuh (Konfigurasi + Preset EQ + Semua Playlist)
+        glass_card_frame(false, 16.0).show(ui, |ui| {
+            ui.label(
+                RichText::new("BACKUP & RESTORE PENUH")
+                    .color(ICE_BLUE)
+                    .strong()
+                    .size(11.0),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Ekspor atau pulihkan seluruh pengaturan, preset EQ kustom, riwayat, favorit, & seluruh playlist bernama dalam 1 file portabel.")
+                    .color(MUTED)
+                    .size(11.5),
+            );
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("💾 Ekspor Backup Penuh (.shyntax-backup)").clicked() {
+                    let current = AppSettings {
+                        folder: self.folder_input.clone(),
+                        volume: self.volume,
+                        speed: self.speed,
+                        pitch_semitones: self.pitch_semitones,
+                        band_view_31: self.band_view_31,
+                        bit_perfect: self.bit_perfect,
+                        output_device: self.output_device.clone(),
+                        shuffle: self.shuffle,
+                        repeat_mode: self.repeat_mode,
+                        replay_gain_mode: self.replay_gain_mode,
+                        crossfade_secs: self.crossfade_secs,
+                        minimize_to_tray: self.minimize_to_tray,
+                        lan_remote_enabled: self.lan_remote_enabled,
+                        lan_remote_port: self.lan_remote_port,
+                        favorites: self.favorites.clone(),
+                        recent_paths: self.recent_paths.clone(),
+                        play_counts: self.play_counts.clone(),
+                        selected_preset: self.selected_preset.clone(),
+                        dsp: self.dsp.clone(),
+                        custom_presets: self.custom_presets.clone(),
+                    };
+                    let bundle = settings::export_full_backup(&current, &playlist::playlists_dir());
+                    if let Some(dest) = os_integration::pick_save_file(
+                        "Simpan Backup Penuh SHYNTAX AUDIO",
+                        "shyntax-audio.shyntax-backup",
+                        "SHYNTAX Backup",
+                        "shyntax-backup",
+                    ) {
+                        match std::fs::write(&dest, bundle) {
+                            Ok(()) => self.status = format!("Backup tersimpan: {}", dest.display()),
+                            Err(e) => self.status = format!("Gagal menulis backup: {e}"),
+                        }
+                    } else {
+                        ui.ctx().copy_text(bundle);
+                        self.status = "Backup penuh disalin ke clipboard.".to_string();
+                    }
+                }
+                if ui.button("📂 Pulihkan Backup").clicked() {
+                    let picked = {
+                        #[cfg(windows)]
+                        {
+                            rfd::FileDialog::new()
+                                .set_title("Pulihkan Backup SHYNTAX AUDIO")
+                                .add_filter("SHYNTAX Backup", &["shyntax-backup", "txt", "ini"])
+                                .pick_file()
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            None::<PathBuf>
+                        }
+                    };
+                    if let Some(src) = picked {
+                        match std::fs::read_to_string(&src)
+                            .map_err(|e| format!("Gagal membaca file: {e}"))
+                            .and_then(|raw| {
+                                settings::import_full_backup(&raw, &playlist::playlists_dir())
+                            }) {
+                            Ok((restored, pl_count)) => {
+                                self.apply_restored_settings(restored, pl_count);
+                            }
+                            Err(err) => self.status = err,
+                        }
+                    }
+                }
+            });
         });
 
         ui.add_space(10.0);
@@ -4305,6 +4523,17 @@ impl ShyntaxApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
 
+        // Poll Single-Instance IPC (CLI "Open With" from Windows Explorer)
+        if let Some(ipc) = &self.single_instance {
+            if let Some(paths) = ipc.poll() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                if !paths.is_empty() {
+                    self.open_paths_or_playlists(paths);
+                }
+            }
+        }
+
         // Poll Windows SMTC, System Tray, and Global Media Hotkey events
         let os_events = self.os_bridge.poll_events();
         for ev in os_events {
@@ -4321,6 +4550,21 @@ impl ShyntaxApp {
 
         let info = self.player.info();
         self.sync_cover_texture(ctx);
+
+        // True Gapless Pre-Decode: warm up upcoming track in background when <= 10s remain
+        if self.player.is_playing()
+            && info.duration_secs > 1.0
+            && (info.duration_secs - info.position_secs) <= 10.0
+        {
+            if let Some(next_idx) = self.peek_deterministic_next_index() {
+                if let Some(next_track) = self.tracks.get(next_idx) {
+                    if self.predecoded_for_path.as_ref() != Some(&next_track.path) {
+                        self.predecoded_for_path = Some(next_track.path.clone());
+                        self.player.predecode_next(next_track.path.clone());
+                    }
+                }
+            }
+        }
 
         // Push Now Playing state to Windows SMTC & LAN Remote snapshot
         let (cur_title, cur_ext) = self
@@ -4848,13 +5092,7 @@ fn draw_eq_fader(
     changed
 }
 
-fn draw_eq_curve(
-    ui: &mut egui::Ui,
-    bands: &[f32; BAND_COUNT],
-    view_31: bool,
-    eq_enabled: bool,
-    preamp_db: f32,
-) {
+fn draw_eq_curve(ui: &mut egui::Ui, dsp: &DspParams, sample_rate: f32) {
     let desired = Vec2::new(ui.available_width().max(240.0), 132.0);
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter_at(rect);
@@ -4896,12 +5134,23 @@ fn draw_eq_curve(
         }
     }
 
-    // Frequency ticks along bottom
-    let freq_ticks = ["20", "62", "250", "1k", "4k", "16k Hz"];
-    for (idx, tick) in freq_ticks.iter().enumerate() {
-        let frac = idx as f32 / (freq_ticks.len() - 1) as f32;
+    // Logarithmic frequency ticks from 20 Hz to 20 kHz
+    const F_MIN: f32 = 20.0;
+    const F_MAX: f32 = 20_000.0;
+    let log_min = F_MIN.ln();
+    let log_span = (F_MAX / F_MIN).ln();
+    let freq_ticks: [(f32, &str); 6] = [
+        (20.0, "20"),
+        (63.0, "63"),
+        (250.0, "250"),
+        (1_000.0, "1k"),
+        (4_000.0, "4k"),
+        (16_000.0, "16k Hz"),
+    ];
+    for (idx, (hz, tick)) in freq_ticks.iter().enumerate() {
+        let frac = ((hz.ln() - log_min) / log_span).clamp(0.0, 1.0);
         let x = inner.left() + inner.width() * frac;
-        if idx > 0 && idx + 1 < freq_ticks.len() {
+        if idx > 0 {
             painter.line_segment(
                 [Pos2::new(x, inner.top()), Pos2::new(x, inner.bottom())],
                 Stroke::new(1.0_f32, Color32::from_white_alpha(14)),
@@ -4916,23 +5165,29 @@ fn draw_eq_curve(
         );
     }
 
-    let values: Vec<f32> = if view_31 {
-        bands.to_vec()
+    // Evaluate true analytical combined biquad response (31-band GEQ + active PEQ + Bass/Treble)
+    const SAMPLES: usize = 96;
+    let freqs: Vec<f32> = (0..SAMPLES)
+        .map(|i| {
+            let t = i as f32 / (SAMPLES - 1) as f32;
+            (log_min + t * log_span).exp()
+        })
+        .collect();
+    let eq_enabled = dsp.eq_enabled;
+    let responses = if eq_enabled {
+        combined_response_db_curve(dsp, &freqs, sample_rate)
     } else {
-        TEN_BAND_INDICES.iter().map(|&i| bands[i]).collect()
+        vec![0.0; SAMPLES]
     };
-    if values.len() < 2 {
-        return;
-    }
 
     let mut peak_pt = Pos2::new(inner.center().x, inner.center().y);
     let mut peak_abs = 0.0_f32;
-    let pts: Vec<Pos2> = values
+    let pts: Vec<Pos2> = responses
         .iter()
         .enumerate()
         .map(|(i, &db)| {
-            let total_db = if eq_enabled { db + preamp_db } else { 0.0 };
-            let x = inner.left() + inner.width() * (i as f32 / (values.len() - 1) as f32);
+            let total_db = if eq_enabled { db + dsp.preamp_db } else { 0.0 };
+            let x = inner.left() + inner.width() * (i as f32 / (SAMPLES - 1) as f32);
             let norm = total_db.clamp(-12.0, 12.0) / 12.0;
             let y = inner.center().y - norm * (inner.height() * 0.5);
             let pt = Pos2::new(x, y);
@@ -4983,6 +5238,47 @@ fn draw_eq_curve(
             Color32::from_rgba_unmultiplied(0x62, 0xD9, 0xFF, 75),
         );
         painter.circle_filled(peak_pt, 3.2, Color32::WHITE);
+    }
+
+    // Subtle analytical mode badge in top-right corner
+    let badge = if eq_enabled && dsp.peq_enabled && dsp.peq_bands.iter().any(|b| b.enabled) {
+        "ANALITIK: GEQ + PEQ"
+    } else if eq_enabled {
+        "ANALITIK: GEQ"
+    } else {
+        "BYPASS"
+    };
+    painter.text(
+        Pos2::new(inner.right() - 4.0, inner.top() + 2.0),
+        egui::Align2::RIGHT_TOP,
+        badge,
+        egui::FontId::proportional(9.0),
+        if eq_enabled { ICE_BLUE } else { MUTED },
+    );
+}
+
+fn draw_qr_code(ui: &mut egui::Ui, qr: &qr::QrMatrix, size_px: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size_px), Sense::hover());
+    let painter = ui.painter_at(rect);
+    // Bright white quiet zone for reliable phone camera scanning
+    painter.rect_filled(rect, CornerRadius::same(8), Color32::WHITE);
+    painter.rect_stroke(rect, CornerRadius::same(8), border_highlight(), StrokeKind::Inside);
+
+    let quiet = 2usize;
+    let total_modules = qr.size + quiet * 2;
+    let cell = rect.width() / total_modules as f32;
+    let dark = Color32::from_rgb(0x04, 0x0A, 0x14);
+    for y in 0..qr.size {
+        for x in 0..qr.size {
+            if qr.get(x, y) {
+                let min = Pos2::new(
+                    rect.left() + (x + quiet) as f32 * cell,
+                    rect.top() + (y + quiet) as f32 * cell,
+                );
+                let max = Pos2::new(min.x + cell + 0.25, min.y + cell + 0.25);
+                painter.rect_filled(Rect::from_min_max(min, max), CornerRadius::ZERO, dark);
+            }
+        }
     }
 }
 
@@ -5181,6 +5477,8 @@ mod tests {
             lan_remote_enabled: false,
             lan_remote_port: 8765,
             lan_remote: None,
+            single_instance: None,
+            predecoded_for_path: None,
             os_bridge: OsBridge::headless(),
         }
     }
@@ -5416,10 +5714,14 @@ mod tests {
                 a.band_view_31 = true;
                 a.begin_numeric_edit(NumericEditTarget::Preamp);
             })),
-            ("settings_tab_full", Box::new(|a| {
+            ("settings_tab_full_with_lan_qr", Box::new(|a| {
                 a.active_tab = DesktopTab::Settings;
                 a.replay_gain_mode = 1;
                 a.crossfade_secs = 2.5;
+                if let Ok(srv) = LanRemoteServer::start(0) {
+                    a.lan_remote_enabled = true;
+                    a.lan_remote = Some(srv);
+                }
             })),
         ];
 
@@ -5437,5 +5739,32 @@ mod tests {
                 "scenario '{name}' should emit rendered shapes"
             );
         }
+    }
+
+    #[test]
+    fn gapless_peek_and_cover_art_replacement_work_cleanly() {
+        let tmp = std::env::temp_dir().join(format!("shyntax_cover_ui_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let song_path = tmp.join("demo.flac");
+        let img_src = tmp.join("custom_art.png");
+        let fake_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        std::fs::write(&song_path, b"").unwrap();
+        std::fs::write(&img_src, &fake_png).unwrap();
+
+        let mut app = make_test_app();
+        app.tracks[0].path = song_path;
+        app.current_index = Some(0);
+        assert_eq!(app.peek_deterministic_next_index(), Some(1));
+        app.enqueue_track(2);
+        assert_eq!(app.peek_deterministic_next_index(), Some(2));
+
+        app.replace_cover_art_from_path(&img_src);
+        assert_eq!(
+            app.player.current_artwork().as_deref(),
+            Some(fake_png.as_slice())
+        );
+        assert!(tmp.join("cover.png").is_file());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
