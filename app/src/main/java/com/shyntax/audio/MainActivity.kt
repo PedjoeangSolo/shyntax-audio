@@ -2786,7 +2786,7 @@ private fun AudioHome(
                 .fillMaxWidth()
                 .padding(start = 14.dp, end = 14.dp, top = 8.dp)
         ) {
-        // Compact brand + library header: brand badge, title, version pill, Scan & Settings
+        // Compact brand + library header: brand badge, title, Scan & Settings
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)
@@ -2802,35 +2802,17 @@ private fun AudioHome(
             }
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = buildAnnotatedString {
-                            withStyle(SpanStyle(color = ShyntaxText)) { append("SHYNTAX") }
-                            withStyle(SpanStyle(color = Ice)) { append(" AUDIO") }
-                        },
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Black,
-                        letterSpacing = 1.sp,
-                        maxLines = 1,
-                        softWrap = false
-                    )
-                    Spacer(Modifier.width(7.dp))
-                    Surface(
-                        color = PanelRaised,
-                        shape = RoundedCornerShape(999.dp),
-                        border = BorderStroke(1.dp, ShyntaxBorder)
-                    ) {
-                        Text(
-                            text = "v${BuildConfig.VERSION_NAME}",
-                            color = Ice,
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                            fontSize = 9.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
-                }
+                Text(
+                    text = buildAnnotatedString {
+                        withStyle(SpanStyle(color = ShyntaxText)) { append("SHYNTAX") }
+                        withStyle(SpanStyle(color = Ice)) { append(" AUDIO") }
+                    },
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Black,
+                    letterSpacing = 1.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -2856,7 +2838,7 @@ private fun AudioHome(
                     }
                 }
             }
-            Spacer(Modifier.width(6.dp))
+            Spacer(Modifier.width(8.dp))
             Surface(
                 onClick = onScan,
                 color = PanelRaised,
@@ -2864,7 +2846,7 @@ private fun AudioHome(
                 border = BorderStroke(1.dp, ShyntaxBorder)
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(Icons.Default.Refresh, null, tint = Ice, modifier = Modifier.size(15.dp))
@@ -2872,31 +2854,52 @@ private fun AudioHome(
                     Text("Pindai", color = ShyntaxText, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                 }
             }
-            Spacer(Modifier.width(4.dp))
-            IconButton(
-                onClick = { showSettings = true },
-                modifier = Modifier.size(44.dp).testTag(ShyntaxTestTags.SETTINGS_BUTTON)
+            Spacer(Modifier.width(6.dp))
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(PanelRaised)
+                    .border(1.dp, ShyntaxBorder, RoundedCornerShape(10.dp))
+                    .clickable { showSettings = true }
+                    .testTag(ShyntaxTestTags.SETTINGS_BUTTON),
+                contentAlignment = Alignment.Center
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(34.dp)
-                        .background(PanelRaised, RoundedCornerShape(10.dp))
-                        .border(1.dp, ShyntaxBorder, RoundedCornerShape(10.dp)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(Icons.Default.Settings, "Pengaturan", tint = Ice, modifier = Modifier.size(18.dp))
-                }
+                Icon(Icons.Default.Settings, "Pengaturan", tint = Ice, modifier = Modifier.size(18.dp))
             }
         }
-        if (scanStatus.isNotBlank()) {
-            Text(
-                text = scanStatus,
-                color = MutedText,
-                fontSize = 11.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
-            )
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (scanStatus.isNotBlank()) {
+                Text(
+                    text = scanStatus,
+                    color = MutedText,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+            } else {
+                Spacer(Modifier.weight(1f))
+            }
+            Spacer(Modifier.width(8.dp))
+            Surface(
+                color = PanelRaised,
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(1.dp, ShyntaxBorder)
+            ) {
+                Text(
+                    text = "v${BuildConfig.VERSION_NAME}",
+                    color = Ice,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
         }
         OutlinedTextField(
             value = query, onValueChange = { query = it; groupFilter = null },
