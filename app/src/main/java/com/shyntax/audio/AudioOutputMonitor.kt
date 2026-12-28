@@ -355,12 +355,18 @@ object AudioOutputMonitor {
         )
         val routedCaps = route.device?.let { AudioCapabilityFormatter.summarize(it) }
 
+        if (BitPerfectUsbController.isEnabled) {
+            appContext?.let { ctx ->
+                runCatching { BitPerfectUsbController.refreshIdleStatus(ctx) }
+            }
+        }
         outputLayer = AudioOutputLayer(
             route = route,
             routedDeviceCapabilities = routedCaps,
             connectedDevices = connectedDevices,
             audioTrack = trackSnapshot,
-            unknownOutputFactsNote = AudioOutputLayer.UNKNOWN_OUTPUT_FACTS_NOTE
+            unknownOutputFactsNote = AudioOutputLayer.UNKNOWN_OUTPUT_FACTS_NOTE,
+            bitPerfect = BitPerfectUsbController.runtimeSnapshot
         )
         val bucket = AudioRouteBucket.fromRoute(route)
         val prevBucket = lastNotifiedBucket
@@ -540,7 +546,8 @@ object AudioOutputMonitor {
 @UnstableApi
 internal class ObservingAudioTrackProvider(
     private val delegate: DefaultAudioSink.AudioTrackProvider = DefaultAudioSink.AudioTrackProvider.DEFAULT,
-    private val onAudioTrackCreated: (AudioTrack) -> Unit = AudioOutputMonitor::observeAudioTrack
+    private val onAudioTrackCreated: (AudioTrack) -> Unit = AudioOutputMonitor::observeAudioTrack,
+    private val prepareAudioTrack: ((AudioSink.AudioTrackConfig, Media3AudioAttributes) -> AudioDeviceInfo?)? = null
 ) : DefaultAudioSink.AudioTrackProvider {
 
     override fun getAudioTrack(
@@ -548,7 +555,13 @@ internal class ObservingAudioTrackProvider(
         audioAttributes: Media3AudioAttributes,
         audioSessionId: Int
     ): AudioTrack {
+        val preferredUsbDevice = runCatching {
+            prepareAudioTrack?.invoke(audioTrackConfig, audioAttributes)
+        }.getOrNull()
         val track = delegate.getAudioTrack(audioTrackConfig, audioAttributes, audioSessionId)
+        if (preferredUsbDevice != null) {
+            runCatching { track.preferredDevice = preferredUsbDevice }
+        }
         runCatching { onAudioTrackCreated(track) }
         return track
     }

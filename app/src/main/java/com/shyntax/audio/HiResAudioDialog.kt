@@ -253,6 +253,31 @@ fun AudioDiagnosticsContent(
                 valueColor = if (output.audioTrack.hasObservedUnderruns) ShyntaxWarning else ShyntaxText
             )
 
+            val bitPerfect = if (output.bitPerfect != BitPerfectRuntimeSnapshot.INITIAL) {
+                output.bitPerfect
+            } else {
+                BitPerfectUsbController.runtimeSnapshot
+            }
+            HorizontalDivider(color = ShyntaxBorder)
+            ShyntaxSectionHeader("USB Bit-Perfect (Android 14+)")
+            ShyntaxInfoRow(
+                label = "Status Bit-Perfect",
+                value = bitPerfect.state.label,
+                valueColor = when {
+                    bitPerfect.isActivelyBitPerfect -> ShyntaxIce
+                    bitPerfect.enabled -> ShyntaxWarning
+                    else -> ShyntaxMuted
+                }
+            )
+            bitPerfect.formatSummary?.let { fmt ->
+                ShyntaxInfoRow("Format terverifikasi", fmt, valueColor = ShyntaxIce)
+            }
+            Text(
+                text = bitPerfect.detailNote,
+                fontSize = 12.sp,
+                color = if (bitPerfect.enabled && !bitPerfect.isActivelyBitPerfect) ShyntaxWarning else ShyntaxMuted
+            )
+
             output.routedDeviceCapabilities?.let { caps ->
                 HorizontalDivider(color = ShyntaxBorder)
                 ShyntaxSectionHeader("Kemampuan Perangkat Rute")

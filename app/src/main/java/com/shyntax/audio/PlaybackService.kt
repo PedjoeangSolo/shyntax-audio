@@ -29,6 +29,7 @@ class PlaybackService : MediaSessionService() {
     override fun onCreate() {
         super.onCreate()
         AudioOutputMonitor.start(this)
+        BitPerfectUsbController.initialize(this)
         val initialSettings = AudioEffectSettingsStore.load(this)
         val initialLimiter = AudioEffectSettingsStore.loadLimiterEnabled(this)
         val initialMode = AudioEffectSettingsStore.loadDspMode(this)
@@ -67,7 +68,13 @@ class PlaybackService : MediaSessionService() {
             ): AudioSink {
                 return DefaultAudioSink.Builder(context)
                     .setEnableFloatOutput(enableFloatOutput)
-                    .setAudioTrackProvider(ObservingAudioTrackProvider())
+                    .setAudioTrackProvider(
+                        ObservingAudioTrackProvider(
+                            prepareAudioTrack = { cfg, attrs ->
+                                BitPerfectUsbController.prepareBeforeAudioTrack(this@PlaybackService, cfg, attrs)
+                            }
+                        )
+                    )
                     // setAudioProcessors() would wrap these in DefaultAudioProcessorChain, whose
                     // raw Sonic/SilenceSkipping throw on Float32. The app chain guards them so the
                     // patched DefaultAudioSink can run this chain for high-res float streams too.
@@ -77,7 +84,8 @@ class PlaybackService : MediaSessionService() {
                                 resampler,
                                 rustProcessor,
                                 ShyntaxLimiterProcessor(context) { coordinator.shouldRunLegacyLimiter() },
-                                ShyntaxAnalyzerProcessor()
+                                ShyntaxAnalyzerProcessor(),
+                                BitPerfectOutputFormatProcessor()
                             )
                         )
                     )
@@ -197,6 +205,7 @@ class PlaybackService : MediaSessionService() {
 
     override fun onDestroy() {
         PlaybackWidgetBridge.onWidgetAction = null
+        BitPerfectUsbController.clearActivePreferredMixer(this)
         AudioOutputMonitor.detachServiceResources()
         AudioOutputMonitor.stop()
         dspCoordinator?.let { coordinator ->

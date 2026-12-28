@@ -116,7 +116,10 @@ fun ResamplerControlsSection(
 }
 
 @Composable
-fun AudioOutputSettingsDialog(onDismiss: () -> Unit) {
+fun AudioOutputSettingsDialog(
+    onDismiss: () -> Unit,
+    onBitPerfectToggle: ((Boolean) -> Unit)? = null
+) {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences(ResamplerSettingsStore.OUTPUT_PREFS, Context.MODE_PRIVATE) }
     var sampleRate by remember { mutableStateOf(prefs.getString("sample_rate", "Otomatis") ?: "Otomatis") }
@@ -129,6 +132,8 @@ fun AudioOutputSettingsDialog(onDismiss: () -> Unit) {
     var noEq by remember { mutableStateOf(prefs.getBoolean("no_eq", false)) }
     var gapless by remember { mutableStateOf(prefs.getBoolean("gapless", false)) }
     var resamplerSettings by remember { mutableStateOf(ResamplerSettingsStore.load(context)) }
+    var bitPerfectEnabled by remember { mutableStateOf(BitPerfectSettingsStore.isEnabled(context)) }
+    val bitPerfectSnapshot = BitPerfectUsbController.runtimeSnapshot
 
     fun savePreferencesOnly() {
         prefs.edit()
@@ -157,7 +162,7 @@ fun AudioOutputSettingsDialog(onDismiss: () -> Unit) {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text("SHYNTAX", color = ShyntaxIce, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
                 Text("Pengaturan Output Audio", color = ShyntaxText, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                Text("Driver, resampler & preferensi keluaran", color = ShyntaxMuted, fontSize = 12.sp)
+                Text("Driver, bit-perfect USB & resampler", color = ShyntaxMuted, fontSize = 12.sp)
             }
         },
         text = {
@@ -171,9 +176,37 @@ fun AudioOutputSettingsDialog(onDismiss: () -> Unit) {
                 ShyntaxSectionHeader("Driver Output")
                 Text("Android AudioTrack / Media3", color = ShyntaxIce, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 Text(
-                    "Driver yang aktif saat ini adalah AudioTrack melalui Media3. AAudio dan OpenSL ES belum tersedia sebagai pilihan driver.",
+                    "Driver yang aktif saat ini adalah AudioTrack melalui Media3. Pada Android 14+ (API 34+) dengan USB DAC yang mendukung, mode Bit-Perfect USB menggunakan API resmi MIXER_BEHAVIOR_BIT_PERFECT.",
                     color = ShyntaxMuted,
                     fontSize = 12.sp
+                )
+
+                HorizontalDivider(color = ShyntaxBorder)
+                ShyntaxSectionHeader("Mode Bit-Perfect USB (Android 14+)")
+                SettingSwitch(
+                    title = "USB DAC Bit-Perfect (API 34+)",
+                    subtitle = "Melewati mixer AudioFlinger, EQ/DSP, resampler, ReplayGain, dan tempo/pitch saat USB DAC mendukung MIXER_BEHAVIOR_BIT_PERFECT.",
+                    checked = bitPerfectEnabled
+                ) { next ->
+                    bitPerfectEnabled = next
+                    if (onBitPerfectToggle != null) {
+                        onBitPerfectToggle(next)
+                    } else {
+                        BitPerfectUsbController.setEnabled(context, next)
+                    }
+                    if (next) {
+                        resamplerSettings = resamplerSettings.copy(mode = ResamplerMode.OFF)
+                    }
+                }
+                ShyntaxNoticeBanner(
+                    title = bitPerfectSnapshot.state.label,
+                    message = buildString {
+                        append(bitPerfectSnapshot.detailNote)
+                        if (bitPerfectEnabled && !bitPerfectSnapshot.isActivelyBitPerfect) {
+                            append(" Catatan volume: saat Bit-Perfect aktif, kontrol volume software dilewati — gunakan kontrol volume fisik USB DAC.")
+                        }
+                    },
+                    isWarning = bitPerfectEnabled && !bitPerfectSnapshot.isActivelyBitPerfect
                 )
 
                 HorizontalDivider(color = ShyntaxBorder)

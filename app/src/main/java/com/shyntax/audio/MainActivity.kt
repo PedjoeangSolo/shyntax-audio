@@ -180,6 +180,7 @@ class MainActivity : ComponentActivity() {
     private var parametricGains by mutableStateOf(AudioEffectSettings.DEFAULT_PARAMETRIC_GAINS)
     private var parametricQs by mutableStateOf(AudioEffectSettings.DEFAULT_PARAMETRIC_QS)
     private var parametricFilterTypes by mutableStateOf(AudioEffectSettings.DEFAULT_PARAMETRIC_FILTER_TYPES)
+    private var bitPerfectUsbEnabled by mutableStateOf(false)
     private var deviceAutoProfileEnabled by mutableStateOf(false)
     private var savedDeviceBuckets by mutableStateOf<Set<AudioRouteBucket>>(emptySet())
     private var manualCoverVersion by mutableIntStateOf(0)
@@ -380,6 +381,8 @@ class MainActivity : ComponentActivity() {
             ResamplerSettingsStore.load(this)
         )
         loadAudioEffectSettings()
+        bitPerfectUsbEnabled = BitPerfectSettingsStore.isEnabled(this)
+        BitPerfectUsbController.initialize(this)
         deviceAutoProfileEnabled = DeviceAudioProfileStore.isAutoSwitchEnabled(this)
         savedDeviceBuckets = DeviceAudioProfileStore.savedBuckets(this)
         AudioOutputMonitor.addRouteChangeListener(routeProfileListener)
@@ -445,16 +448,20 @@ class MainActivity : ComponentActivity() {
                     if (newPosition != position) position = newPosition
                     val newDuration = player.duration.takeIf { it > 0 } ?: 0L
                     if (newDuration != duration) duration = newDuration
-                    // Pudarsilang + replay gain diterapkan ke volume pemutar.
-                    val fadeVolume = ShyntaxFeatureLogic.crossfadeVolume(
-                        position, duration, featureSettings.crossfadeSeconds
-                    )
-                    val gainVolume = if (featureSettings.replayGainEnabled) {
-                        ShyntaxFeatureLogic.replayGainVolume(currentReplayGainDb)
-                    } else {
+                    // Pudarsilang + replay gain dilewati saat Mode Bit-Perfect USB aktif agar bit PCM utuh.
+                    val targetVolume = if (bitPerfectUsbEnabled) {
                         1f
+                    } else {
+                        val fadeVolume = ShyntaxFeatureLogic.crossfadeVolume(
+                            position, duration, featureSettings.crossfadeSeconds
+                        )
+                        val gainVolume = if (featureSettings.replayGainEnabled) {
+                            ShyntaxFeatureLogic.replayGainVolume(currentReplayGainDb)
+                        } else {
+                            1f
+                        }
+                        (fadeVolume * gainVolume).coerceIn(0f, 1f)
                     }
-                    val targetVolume = (fadeVolume * gainVolume).coerceIn(0f, 1f)
                     if (kotlin.math.abs(player.volume - targetVolume) > 0.001f) {
                         player.volume = targetVolume
                     }
@@ -820,6 +827,10 @@ class MainActivity : ComponentActivity() {
                         },
                         onClearManualCover = { uriKey ->
                             clearManualCoverForTrack(uriKey)
+                        },
+                        bitPerfectUsbEnabled = bitPerfectUsbEnabled,
+                        onToggleBitPerfectUsb = { enabled ->
+                            setBitPerfectUsbEnabled(enabled)
                         }
                     )
                 )
@@ -1438,8 +1449,42 @@ class MainActivity : ComponentActivity() {
     private fun applyPlaybackParameters() {
         val pitch = Math.pow(2.0, pitchSemitones / 12.0).toFloat()
         controller?.playbackParameters = PlaybackParameters(playbackSpeed, pitch)
+        BitPerfectUsbController.updatePlaybackParameters(playbackSpeed, pitchSemitones)
         getSharedPreferences("shyntax_playback", MODE_PRIVATE).edit()
             .putFloat("speed", playbackSpeed).putInt("pitch", pitchSemitones).apply()
+    }
+
+    private fun setBitPerfectUsbEnabled(enabled: Boolean) {
+        bitPerfectUsbEnabled = enabled
+        if (enabled) {
+            val currentMode = AudioEffectSettingsStore.loadDspMode(this)
+            if (currentMode != DspProcessingMode.BYPASS) {
+                BitPerfectSettingsStore.savePreviousDspMode(this, currentMode)
+                AudioEffectSettingsStore.saveDspMode(this, DspProcessingMode.BYPASS)
+                AudioEffectsBridge.dispatchDspMode(DspProcessingMode.BYPASS)
+            }
+            val currentResampler = ResamplerSettingsStore.load(this)
+            if (currentResampler.mode != ResamplerMode.OFF) {
+                saveAndDispatchResamplerSettings(this, currentResampler.copy(mode = ResamplerMode.OFF))
+            }
+            if (kotlin.math.abs(playbackSpeed - 1f) > 0.001f || pitchSemitones != 0) {
+                playbackSpeed = 1f
+                pitchSemitones = 0
+                applyPlaybackParameters()
+            } else {
+                BitPerfectUsbController.updatePlaybackParameters(playbackSpeed, pitchSemitones)
+            }
+            controller?.volume = 1f
+            BitPerfectUsbController.setEnabled(this, true)
+        } else {
+            BitPerfectUsbController.setEnabled(this, false)
+            val previousMode = BitPerfectSettingsStore.loadPreviousDspMode(this)
+            if (AudioEffectSettingsStore.loadDspMode(this) == DspProcessingMode.BYPASS) {
+                AudioEffectSettingsStore.saveDspMode(this, previousMode)
+                AudioEffectsBridge.dispatchDspMode(previousMode)
+            }
+        }
+        AudioOutputMonitor.refreshOutputNow()
     }
 
     // --- Visualizer background + Milkdrop ---
@@ -2631,7 +2676,9 @@ private data class AudioProFeatures(
     val onExportDiagnostics: (String) -> Unit,
     val hasManualCover: (String) -> Boolean,
     val onPickManualCover: (String) -> Unit,
-    val onClearManualCover: (String) -> Unit
+    val onClearManualCover: (String) -> Unit,
+    val bitPerfectUsbEnabled: Boolean,
+    val onToggleBitPerfectUsb: (Boolean) -> Unit
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -2940,7 +2987,10 @@ private fun AudioHome(
             onDismiss = { onShowBackupDialog(false) })
     }
     if (showAudioOutputSettings) {
-        AudioOutputSettingsDialog(onDismiss = { onShowAudioOutputSettings(false) })
+        AudioOutputSettingsDialog(
+            onDismiss = { onShowAudioOutputSettings(false) },
+            onBitPerfectToggle = proFeatures.onToggleBitPerfectUsb
+        )
     }
     if (metadataDialogTrack != null) {
         val trackUriKey = metadataDialogTrack.uri.toString()
@@ -3092,6 +3142,7 @@ private fun AudioHome(
             onSelectDspMode = { mode ->
                 AudioEffectSettingsStore.saveDspMode(homeContext, mode)
                 AudioEffectsBridge.dispatchDspMode(mode)
+                BitPerfectUsbController.refreshIdleStatus(homeContext)
             },
             onLimiterChange = onLimiterChange,
             onRefreshDiagnostics = onRefreshSourceMetadata,
@@ -3107,6 +3158,8 @@ private fun AudioHome(
             onApplyDeviceProfile = proFeatures.onApplyDeviceProfile,
             onDeleteDeviceProfile = proFeatures.onDeleteDeviceProfile,
             onExportDiagnostics = proFeatures.onExportDiagnostics,
+            bitPerfectUsbEnabled = proFeatures.bitPerfectUsbEnabled,
+            onToggleBitPerfectUsb = proFeatures.onToggleBitPerfectUsb,
             bottomBar = {
                 MainBottomBar(
             selected = "Lainnya",

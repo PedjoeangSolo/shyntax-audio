@@ -838,7 +838,8 @@ data class AudioOutputLayer(
     val routedDeviceCapabilities: DeviceCapabilitySummary?,
     val connectedDevices: List<AudioOutputDeviceSnapshot>,
     val audioTrack: AudioTrackRuntimeSnapshot,
-    val unknownOutputFactsNote: String
+    val unknownOutputFactsNote: String,
+    val bitPerfect: BitPerfectRuntimeSnapshot = BitPerfectRuntimeSnapshot.INITIAL
 ) {
     companion object {
         const val UNKNOWN_OUTPUT_FACTS_NOTE: String =
@@ -849,7 +850,8 @@ data class AudioOutputLayer(
             routedDeviceCapabilities = null,
             connectedDevices = emptyList(),
             audioTrack = AudioTrackRuntimeSnapshot.INACTIVE,
-            unknownOutputFactsNote = UNKNOWN_OUTPUT_FACTS_NOTE
+            unknownOutputFactsNote = UNKNOWN_OUTPUT_FACTS_NOTE,
+            bitPerfect = BitPerfectRuntimeSnapshot.INITIAL
         )
     }
 }
@@ -1109,6 +1111,10 @@ fun AudioDiagnosticSnapshot.toDiagnosticReportText(
     appendLine("AudioTrack      : ${output.audioTrack.stateLabel} | ${output.audioTrack.formatLabel}")
     appendLine("Buffer Track    : ${output.audioTrack.bufferLabel}")
     appendLine("Underrun        : ${output.audioTrack.underrunLabel}")
+    appendLine("USB Bit-Perfect : ${output.bitPerfect.state.label}${output.bitPerfect.formatSummary?.let { " ($it)" } ?: ""}")
+    if (output.bitPerfect.enabled) {
+        appendLine("Catatan BitPerf.: ${output.bitPerfect.detailNote}")
+    }
     output.routedDeviceCapabilities?.let { caps ->
         appendLine("Rate Perangkat  : ${caps.sampleRatesLabel}")
         appendLine("Encoding Perangk: ${caps.encodingsLabel}")
