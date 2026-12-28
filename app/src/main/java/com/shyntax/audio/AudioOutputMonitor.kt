@@ -366,7 +366,7 @@ object AudioOutputMonitor {
             connectedDevices = connectedDevices,
             audioTrack = trackSnapshot,
             unknownOutputFactsNote = AudioOutputLayer.UNKNOWN_OUTPUT_FACTS_NOTE,
-            bitPerfect = BitPerfectUsbController.runtimeSnapshot
+            bitPerfect = BitPerfectUsbController.currentSnapshot()
         )
         val bucket = AudioRouteBucket.fromRoute(route)
         val prevBucket = lastNotifiedBucket
