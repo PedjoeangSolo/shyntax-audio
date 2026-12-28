@@ -831,7 +831,7 @@ class MainActivity : ComponentActivity() {
                         },
                         bitPerfectUsbEnabled = bitPerfectUsbEnabled,
                         onToggleBitPerfectUsb = { enabled ->
-                            setBitPerfectUsbEnabled(enabled)
+                            updateBitPerfectUsbEnabled(enabled)
                         }
                     )
                 )
@@ -1455,7 +1455,7 @@ class MainActivity : ComponentActivity() {
             .putFloat("speed", playbackSpeed).putInt("pitch", pitchSemitones).apply()
     }
 
-    private fun setBitPerfectUsbEnabled(enabled: Boolean) {
+    private fun updateBitPerfectUsbEnabled(enabled: Boolean) {
         bitPerfectUsbEnabled = enabled
         if (enabled) {
             val currentMode = AudioEffectSettingsStore.loadDspMode(this)
