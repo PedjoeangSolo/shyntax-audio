@@ -179,6 +179,19 @@ class MainActivity : ComponentActivity() {
     private var parametricFrequencies by mutableStateOf(AudioEffectSettings.DEFAULT_PARAMETRIC_FREQUENCIES)
     private var parametricGains by mutableStateOf(AudioEffectSettings.DEFAULT_PARAMETRIC_GAINS)
     private var parametricQs by mutableStateOf(AudioEffectSettings.DEFAULT_PARAMETRIC_QS)
+    private var parametricFilterTypes by mutableStateOf(AudioEffectSettings.DEFAULT_PARAMETRIC_FILTER_TYPES)
+    private var deviceAutoProfileEnabled by mutableStateOf(false)
+    private var savedDeviceBuckets by mutableStateOf<Set<AudioRouteBucket>>(emptySet())
+    private var manualCoverVersion by mutableIntStateOf(0)
+    private var pendingDiagnosticReportText: String? = null
+    private var pendingManualCoverTrackUri: String? = null
+    private val routeProfileListener: (AudioRouteBucket, AudioRouteResolution) -> Unit = { bucket, _ ->
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed && deviceAutoProfileEnabled) {
+                applySavedDeviceProfile(bucket)
+            }
+        }
+    }
     private var showDsp by mutableStateOf(false)
     private var showLyricsControls by mutableStateOf(false)
     private var currentTrackIndex by mutableIntStateOf(0)
@@ -301,6 +314,28 @@ class MainActivity : ComponentActivity() {
         if (uri != null) importMilkdropPreset(uri)
     }
 
+    private val diagnosticsExportPicker = registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        val report = pendingDiagnosticReportText
+        pendingDiagnosticReportText = null
+        if (uri != null && !report.isNullOrBlank()) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                runCatching {
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(report.toByteArray(Charsets.UTF_8))
+                    }
+                }
+            }
+        }
+    }
+
+    private val manualCoverPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val targetUriKey = pendingManualCoverTrackUri
+        pendingManualCoverTrackUri = null
+        if (uri != null && !targetUriKey.isNullOrBlank()) {
+            applyManualCover(targetUriKey, uri)
+        }
+    }
+
     private val picker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isEmpty()) return@registerForActivityResult
         uris.forEach { uri ->
@@ -345,6 +380,9 @@ class MainActivity : ComponentActivity() {
             ResamplerSettingsStore.load(this)
         )
         loadAudioEffectSettings()
+        deviceAutoProfileEnabled = DeviceAudioProfileStore.isAutoSwitchEnabled(this)
+        savedDeviceBuckets = DeviceAudioProfileStore.savedBuckets(this)
+        AudioOutputMonitor.addRouteChangeListener(routeProfileListener)
         AudioOutputMonitor.start(this)
         refreshSourceMetadata()
         val visualPrefs = getSharedPreferences("shyntax_visualizer", MODE_PRIVATE)
@@ -621,29 +659,7 @@ class MainActivity : ComponentActivity() {
                         persistAndDispatchAudioEffects(saveDsp = true)
                     },
                     onApplyImportedProfile = { imported ->
-                        val s = imported.settings.normalized()
-                        dspBass = s.bass
-                        dspTreble = s.treble
-                        dspWidth = s.width
-                        dspLoudness = s.loudness
-                        dspCrossfeed = s.crossfeed
-                        dspBalance = s.balance
-                        dspMono = s.mono
-                        dspDitherBits = s.ditherBits
-                        eqEnabled = s.eqEnabled
-                        eqBandCount = s.eqBandCount
-                        eqPreamp = s.eqPreamp
-                        s.eqLevels.forEachIndexed { i, v -> if (i in eqLevels.indices) eqLevels[i] = v }
-                        eqParametricActive = s.eqParametricActive
-                        parametricFrequencies = s.parametricFrequencies
-                        parametricGains = s.parametricGains
-                        parametricQs = s.parametricQs
-                        imported.limiterEnabled?.let { lim ->
-                            limiterEnabled = lim
-                            AudioEffectSettingsStore.saveLimiterEnabled(this, lim)
-                            AudioEffectsBridge.dispatchLimiterEnabled(lim)
-                        }
-                        persistAndDispatchAudioEffects(saveDsp = true, saveEq = true)
+                        applyAudioEffectSettingsSnapshot(imported.settings, imported.limiterEnabled)
                     },
                     onReverbChange = { settings ->
                         reverbSettings = settings
@@ -738,7 +754,74 @@ class MainActivity : ComponentActivity() {
                     },
                     onForceOnlineLookupForTrack = { uriKey ->
                         forceOnlineLookupForTrack(uriKey)
-                    }
+                    },
+                    proFeatures = AudioProFeatures(
+                        parametricFilterTypes = parametricFilterTypes,
+                        onParametricApplyWithTypes = { frequencies, gains, qs, types ->
+                            eqParametricActive = true
+                            parametricFrequencies = frequencies.toList()
+                            parametricGains = gains.toList()
+                            parametricQs = qs.toList()
+                            parametricFilterTypes = types.toList()
+                            eqEnabled = true
+                            persistAndDispatchAudioEffects(saveEq = true)
+                        },
+                        onAbSnapshotApply = { snap ->
+                            snap.graphicLevels.take(31).forEachIndexed { i, v ->
+                                if (i in eqLevels.indices) eqLevels[i] = v.coerceIn(-12f, 12f)
+                            }
+                            eqPreamp = snap.preampDb.coerceIn(-12f, 12f)
+                            eqParametricActive = snap.parametricActive
+                            parametricFrequencies = snap.parametricFrequencies.toList()
+                            parametricGains = snap.parametricGains.toList()
+                            parametricQs = snap.parametricQs.toList()
+                            parametricFilterTypes = snap.parametricFilterTypes.toList()
+                            eqEnabled = true
+                            persistAndDispatchAudioEffects(saveEq = true)
+                        },
+                        deviceAutoProfileEnabled = deviceAutoProfileEnabled,
+                        savedDeviceBuckets = savedDeviceBuckets,
+                        onToggleDeviceAutoProfile = { enabled ->
+                            deviceAutoProfileEnabled = enabled
+                            DeviceAudioProfileStore.setAutoSwitchEnabled(this, enabled)
+                            if (enabled) {
+                                val currentBucket = AudioRouteBucket.fromRoute(AudioOutputMonitor.outputLayer.route)
+                                applySavedDeviceProfile(currentBucket)
+                            }
+                        },
+                        onSaveDeviceProfile = { bucket ->
+                            DeviceAudioProfileStore.saveProfile(
+                                this,
+                                bucket,
+                                currentAudioEffectSettings(),
+                                limiterEnabled
+                            )
+                            savedDeviceBuckets = DeviceAudioProfileStore.savedBuckets(this)
+                        },
+                        onApplyDeviceProfile = { bucket ->
+                            applySavedDeviceProfile(bucket)
+                        },
+                        onDeleteDeviceProfile = { bucket ->
+                            DeviceAudioProfileStore.deleteProfile(this, bucket)
+                            savedDeviceBuckets = DeviceAudioProfileStore.savedBuckets(this)
+                        },
+                        onExportDiagnostics = { reportText ->
+                            pendingDiagnosticReportText = reportText
+                            diagnosticsExportPicker.launch("shyntax-audio-diagnostics.txt")
+                        },
+                        hasManualCover = { uriKey ->
+                            @Suppress("UNUSED_VARIABLE")
+                            val ver = manualCoverVersion
+                            ManualCoverStore.hasManualCover(this, uriKey)
+                        },
+                        onPickManualCover = { uriKey ->
+                            pendingManualCoverTrackUri = uriKey
+                            manualCoverPicker.launch(arrayOf("image/*"))
+                        },
+                        onClearManualCover = { uriKey ->
+                            clearManualCoverForTrack(uriKey)
+                        }
+                    )
                 )
             }
         }
@@ -1057,7 +1140,14 @@ class MainActivity : ComponentActivity() {
     private fun persistLastPlayback(player: Player) {
         val uri = player.currentMediaItem?.localConfiguration?.uri?.toString() ?: return
         val meta = player.currentMediaItem?.mediaMetadata
-        getSharedPreferences("shyntax_playback_state", MODE_PRIVATE).edit()
+        val queueUris = if (playbackQueue.isNotEmpty()) {
+            playbackQueue.map { it.uri.toString() }
+        } else {
+            (0 until player.mediaItemCount).mapNotNull { idx ->
+                player.getMediaItemAt(idx).localConfiguration?.uri?.toString()
+            }
+        }
+        val editor = getSharedPreferences("shyntax_playback_state", MODE_PRIVATE).edit()
             .putString("last_uri", uri)
             .putLong("last_position", player.currentPosition.coerceAtLeast(0L))
             .putBoolean("was_playing", player.playWhenReady && player.playbackState != Player.STATE_ENDED)
@@ -1065,7 +1155,13 @@ class MainActivity : ComponentActivity() {
             .putString("last_title", meta?.title?.toString() ?: "")
             .putString("last_artist", meta?.artist?.toString() ?: "")
             .putString("last_album", meta?.albumTitle?.toString() ?: "")
-            .apply()
+        if (queueUris.size > 1 || fastRestoredUri == null || fastQueueExpanded) {
+            editor.putString(
+                PlaybackQueuePersistence.KEY_QUEUE_URIS,
+                PlaybackQueuePersistence.serializeQueueUris(queueUris)
+            )
+        }
+        editor.apply()
     }
 
     private var controllerConnecting = false
@@ -1226,6 +1322,41 @@ class MainActivity : ComponentActivity() {
         val player = controller ?: return
         val uriText = fastRestoredUri ?: return
         val activeIndex = tracks.indexOfFirst { it.uri.toString() == uriText }
+        fun itemOf(track: Track) = MediaItem.Builder().setUri(track.uri)
+            .setMediaMetadata(
+                MediaMetadata.Builder().setTitle(track.title)
+                    .setArtist(track.artist).setAlbumTitle(track.album).build()
+            ).build()
+
+        if (!fastQueueExpanded && player.mediaItemCount == 1 && playbackQueue.size <= 1) {
+            val savedQueueUris = PlaybackQueuePersistence.parseQueueUris(
+                getSharedPreferences("shyntax_playback_state", MODE_PRIVATE)
+                    .getString(PlaybackQueuePersistence.KEY_QUEUE_URIS, null)
+            )
+            val resolvedCustom = PlaybackQueuePersistence.resolveSavedQueue(
+                savedUris = savedQueueUris,
+                libraryTracks = tracks,
+                activeUri = uriText
+            )
+            if (resolvedCustom != null) {
+                val (customQueue, customIndex) = resolvedCustom
+                fastQueueExpanded = true
+                val before = customQueue.subList(0, customIndex).map(::itemOf)
+                val after = customQueue.subList(customIndex + 1, customQueue.size).map(::itemOf)
+                if (before.isNotEmpty()) player.addMediaItems(0, before)
+                if (after.isNotEmpty()) player.addMediaItems(after)
+                playbackQueue.clear()
+                playbackQueue.addAll(customQueue)
+                if (activeIndex >= 0) {
+                    currentTrackIndex = activeIndex
+                    tracks.getOrNull(activeIndex)?.let {
+                        loadArtwork(it); loadLyricsForCurrentTrack(); refreshSourceMetadata(it.uri)
+                    }
+                }
+                return
+            }
+        }
+
         val expansion = FastRestorePolicy.queueExpansion(
             playerItemCount = player.mediaItemCount,
             playbackQueueSize = playbackQueue.size,
@@ -1243,11 +1374,6 @@ class MainActivity : ComponentActivity() {
             return
         }
         fastQueueExpanded = true
-        fun itemOf(track: Track) = MediaItem.Builder().setUri(track.uri)
-            .setMediaMetadata(
-                MediaMetadata.Builder().setTitle(track.title)
-                    .setArtist(track.artist).setAlbumTitle(track.album).build()
-            ).build()
         val before = tracks.subList(0, expansion.first).map(::itemOf)
         val after = tracks.subList(activeIndex + 1, tracks.size).map(::itemOf)
         if (before.isNotEmpty()) player.addMediaItems(0, before)
@@ -1300,6 +1426,9 @@ class MainActivity : ComponentActivity() {
             loadLyricsForCurrentTrack()
             loadArtwork(it)
             refreshSourceMetadata(it.uri)
+        }
+        if (libraryRestoreFinished && tracks.isNotEmpty()) {
+            expandFastRestoredQueue()
         }
         player.prepare()
         if (forcePlay || shouldResume) player.play() else player.pause()
@@ -1562,6 +1691,7 @@ class MainActivity : ComponentActivity() {
         parametricFrequencies = loaded.parametricFrequencies
         parametricGains = loaded.parametricGains
         parametricQs = loaded.parametricQs
+        parametricFilterTypes = loaded.parametricFilterTypes
     }
 
     private fun currentAudioEffectSettings(): AudioEffectSettings {
@@ -1582,8 +1712,104 @@ class MainActivity : ComponentActivity() {
             eqParametricActive = eqParametricActive,
             parametricFrequencies = parametricFrequencies,
             parametricGains = parametricGains,
-            parametricQs = parametricQs
+            parametricQs = parametricQs,
+            parametricFilterTypes = parametricFilterTypes
         ).normalized()
+    }
+
+    private fun applyAudioEffectSettingsSnapshot(
+        settings: AudioEffectSettings,
+        limiter: Boolean? = null
+    ) {
+        val s = settings.normalized()
+        dspBass = s.bass
+        dspTreble = s.treble
+        dspWidth = s.width
+        dspLoudness = s.loudness
+        dspCrossfeed = s.crossfeed
+        dspBalance = s.balance
+        dspMono = s.mono
+        dspDitherBits = s.ditherBits
+        reverbSettings = s.reverb
+        eqEnabled = s.eqEnabled
+        eqBandCount = s.eqBandCount
+        eqPreamp = s.eqPreamp
+        s.eqLevels.forEachIndexed { i, v -> if (i in eqLevels.indices) eqLevels[i] = v }
+        eqParametricActive = s.eqParametricActive
+        parametricFrequencies = s.parametricFrequencies
+        parametricGains = s.parametricGains
+        parametricQs = s.parametricQs
+        parametricFilterTypes = s.parametricFilterTypes
+        limiter?.let { lim ->
+            limiterEnabled = lim
+            AudioEffectSettingsStore.saveLimiterEnabled(this, lim)
+            AudioEffectsBridge.dispatchLimiterEnabled(lim)
+        }
+        persistAndDispatchAudioEffects(saveDsp = true, saveEq = true)
+    }
+
+    private fun applySavedDeviceProfile(bucket: AudioRouteBucket): Boolean {
+        val profile = DeviceAudioProfileStore.loadProfile(this, bucket) ?: return false
+        applyAudioEffectSettingsSnapshot(profile.settings, profile.limiterEnabled)
+        return true
+    }
+
+    private fun applyManualCover(trackUriKey: String, imageUri: Uri) {
+        lifecycleScope.launch {
+            val decoded = withContext(Dispatchers.IO) {
+                val raw = runCatching {
+                    contentResolver.openInputStream(imageUri)?.use { it.readBytes() }
+                }.getOrNull() ?: return@withContext null
+                val scaled = decodeScaledBitmap(raw) ?: return@withContext null
+                val out = java.io.ByteArrayOutputStream()
+                if (!scaled.compress(Bitmap.CompressFormat.JPEG, 92, out)) return@withContext null
+                val saved = ManualCoverStore.saveCoverBytes(this@MainActivity, trackUriKey, out.toByteArray())
+                if (!saved) return@withContext null
+                artworkBitmapCache.put(trackUriKey, scaled)
+                runCatching {
+                    File(File(cacheDir, "album_art"), "${trackUriKey.hashCode()}.jpg").delete()
+                }
+                scaled
+            } ?: return@launch
+            val idx = tracks.indexOfFirst { it.uri.toString() == trackUriKey }
+            if (idx in tracks.indices) {
+                tracks[idx] = tracks[idx].copy(artworkSource = MetadataSource.MANUAL)
+                saveLibrary()
+            }
+            manualCoverVersion++
+            if (tracks.getOrNull(currentTrackIndex)?.uri?.toString() == trackUriKey) {
+                currentArtwork = decoded
+                tracks.getOrNull(currentTrackIndex)?.let { active ->
+                    ShyntaxWidgetProvider.updateAllWidgets(
+                        context = this@MainActivity,
+                        state = ShyntaxWidgetState(active.title, active.artist, playing),
+                        artwork = decoded
+                    )
+                }
+            }
+        }
+    }
+
+    private fun clearManualCoverForTrack(trackUriKey: String) {
+        lifecycleScope.launch {
+            withContext(Dispatchers.IO) {
+                ManualCoverStore.clearManualCover(this@MainActivity, trackUriKey)
+                artworkBitmapCache.remove(trackUriKey)
+                runCatching {
+                    File(File(cacheDir, "album_art"), "${trackUriKey.hashCode()}.jpg").delete()
+                }
+            }
+            val idx = tracks.indexOfFirst { it.uri.toString() == trackUriKey }
+            if (idx in tracks.indices) {
+                val updated = tracks[idx].copy(artworkSource = MetadataSource.NONE)
+                tracks[idx] = updated
+                saveLibrary()
+                if (idx == currentTrackIndex) {
+                    loadArtwork(updated)
+                }
+            }
+            manualCoverVersion++
+        }
     }
 
     private fun persistAndDispatchAudioEffects(saveDsp: Boolean = false, saveEq: Boolean = false) {
@@ -1620,6 +1846,15 @@ class MainActivity : ComponentActivity() {
             val bitmap = withContext(Dispatchers.IO) {
                 val key = uri.toString()
                 artworkBitmapCache.get(key)?.let { return@withContext it }
+
+                // 0. User-picked manual cover art (highest precedence, app-private filesDir)
+                ManualCoverStore.readCoverBytes(this@MainActivity, key)?.let { manualBytes ->
+                    decodeScaledBitmap(manualBytes)?.let { decoded ->
+                        artworkBitmapCache.put(key, decoded)
+                        return@withContext decoded
+                    }
+                }
+
                 val folder = File(cacheDir, "album_art").apply { mkdirs() }
                 val cached = File(folder, "${key.hashCode()}.jpg")
                 if (cached.isFile) {
@@ -1705,7 +1940,14 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
-            if (tracks.getOrNull(currentTrackIndex)?.uri == uri) currentArtwork = bitmap
+            if (tracks.getOrNull(currentTrackIndex)?.uri == uri) {
+                currentArtwork = bitmap
+                ShyntaxWidgetProvider.updateAllWidgets(
+                    context = this@MainActivity,
+                    state = ShyntaxWidgetState(track.title, track.artist, playing),
+                    artwork = bitmap
+                )
+            }
         }
     }
 
@@ -2237,6 +2479,7 @@ class MainActivity : ComponentActivity() {
         refreshSourceMetadata(startTrack.uri)
         c.prepare()
         c.play()
+        persistLastPlayback(c)
         }
     }
 
@@ -2310,6 +2553,7 @@ class MainActivity : ComponentActivity() {
         controller?.let { persistLastPlayback(it) }
         onlineEnrichmentJob?.cancel()
         sourceProbeJob?.cancel()
+        AudioOutputMonitor.removeRouteChangeListener(routeProfileListener)
         AudioOutputMonitor.stop()
         headsetReceiver?.let { runCatching { unregisterReceiver(it) } }
         headsetDeviceCallback?.let {
@@ -2373,6 +2617,22 @@ private fun LoadingLibrary() {
         )
     }
 }
+
+private data class AudioProFeatures(
+    val parametricFilterTypes: List<RustFilterType>,
+    val onParametricApplyWithTypes: (List<Float>, List<Float>, List<Float>, List<RustFilterType>) -> Unit,
+    val onAbSnapshotApply: (EqAbSnapshot) -> Unit,
+    val deviceAutoProfileEnabled: Boolean,
+    val savedDeviceBuckets: Set<AudioRouteBucket>,
+    val onToggleDeviceAutoProfile: (Boolean) -> Unit,
+    val onSaveDeviceProfile: (AudioRouteBucket) -> Unit,
+    val onApplyDeviceProfile: (AudioRouteBucket) -> Unit,
+    val onDeleteDeviceProfile: (AudioRouteBucket) -> Unit,
+    val onExportDiagnostics: (String) -> Unit,
+    val hasManualCover: (String) -> Boolean,
+    val onPickManualCover: (String) -> Unit,
+    val onClearManualCover: (String) -> Unit
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -2441,7 +2701,8 @@ private fun AudioHome(
     onOpenTrackMetadata: (Track) -> Unit,
     onDismissTrackMetadata: () -> Unit,
     onSaveManualTrackMetadata: (String, String, String, String) -> Unit,
-    onForceOnlineLookupForTrack: (String) -> Unit
+    onForceOnlineLookupForTrack: (String) -> Unit,
+    proFeatures: AudioProFeatures
 ) {
     val screenHeightDp = LocalConfiguration.current.screenHeightDp
     val compactLayout = screenHeightDp < 760
@@ -2682,6 +2943,7 @@ private fun AudioHome(
         AudioOutputSettingsDialog(onDismiss = { onShowAudioOutputSettings(false) })
     }
     if (metadataDialogTrack != null) {
+        val trackUriKey = metadataDialogTrack.uri.toString()
         TrackMetadataDialog(
             track = metadataDialogTrack,
             onlineMetadataEnabled = onlineMetadataEnabled,
@@ -2689,16 +2951,19 @@ private fun AudioHome(
             onlineLookupStatusMessage = metadataDialogOnlineStatus,
             onSaveManual = { newTitle, newArtist, newAlbum ->
                 onSaveManualTrackMetadata(
-                    metadataDialogTrack.uri.toString(),
+                    trackUriKey,
                     newTitle,
                     newArtist,
                     newAlbum
                 )
             },
             onForceOnlineLookup = {
-                onForceOnlineLookupForTrack(metadataDialogTrack.uri.toString())
+                onForceOnlineLookupForTrack(trackUriKey)
             },
-            onDismiss = onDismissTrackMetadata
+            onDismiss = onDismissTrackMetadata,
+            hasManualCover = proFeatures.hasManualCover(trackUriKey),
+            onPickManualCover = { proFeatures.onPickManualCover(trackUriKey) },
+            onClearManualCover = { proFeatures.onClearManualCover(trackUriKey) }
         )
     }
     if (showSettings) {
@@ -2791,6 +3056,9 @@ private fun AudioHome(
             parametricFrequencies = parametricFrequencies,
             parametricGains = parametricGains,
             parametricQs = parametricQs,
+            parametricFilterTypes = proFeatures.parametricFilterTypes,
+            onParametricApplyWithTypes = proFeatures.onParametricApplyWithTypes,
+            onAbSnapshotApply = proFeatures.onAbSnapshotApply,
             dspCrossfeed = dspCrossfeed,
             dspBalance = dspBalance,
             dspMono = dspMono,
@@ -2832,6 +3100,13 @@ private fun AudioHome(
             onOpenTempoPitch = { eqInitialTab = 2; onShowEqualizer(true) },
             onOpenVisualizer = { showSoundEngine = false; showLibraryChoice = false; onShowVisualizerSettings(true) },
             onOpenAudioOutputSettings = { onShowAudioOutputSettings(true) },
+            deviceAutoProfileEnabled = proFeatures.deviceAutoProfileEnabled,
+            savedDeviceBuckets = proFeatures.savedDeviceBuckets,
+            onToggleDeviceAutoProfile = proFeatures.onToggleDeviceAutoProfile,
+            onSaveDeviceProfile = proFeatures.onSaveDeviceProfile,
+            onApplyDeviceProfile = proFeatures.onApplyDeviceProfile,
+            onDeleteDeviceProfile = proFeatures.onDeleteDeviceProfile,
+            onExportDiagnostics = proFeatures.onExportDiagnostics,
             bottomBar = {
                 MainBottomBar(
             selected = "Lainnya",
@@ -5253,6 +5528,12 @@ private fun TrackArtwork(uri: Uri, modifier: Modifier = Modifier, releaseMbid: S
         value = withContext(Dispatchers.IO) {
             val key = uri.toString()
             artworkBitmapCache.get(key)?.let { return@withContext it }
+            ManualCoverStore.readCoverBytes(context, key)?.let { bytes ->
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.let { decoded ->
+                    artworkBitmapCache.put(key, decoded)
+                    return@withContext decoded
+                }
+            }
             val fromRetriever = runCatching {
                 val retriever = MediaMetadataRetriever()
                 try {

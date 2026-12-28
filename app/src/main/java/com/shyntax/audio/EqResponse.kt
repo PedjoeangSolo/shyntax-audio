@@ -338,7 +338,8 @@ object EqResponse {
         parametricQs: List<Float> = AudioEffectSettings.DEFAULT_PARAMETRIC_QS,
         bassBoostPercent: Int = 0,
         trebleDb: Int = 0,
-        sampleRateHz: Int = DEFAULT_SAMPLE_RATE_HZ
+        sampleRateHz: Int = DEFAULT_SAMPLE_RATE_HZ,
+        parametricFilterTypes: List<RustFilterType> = AudioEffectSettings.DEFAULT_PARAMETRIC_FILTER_TYPES
     ): List<EqBiquadCoeffs> {
         val fs = normalizeSampleRate(sampleRateHz)
         val filters = ArrayList<EqBiquadCoeffs>(33)
@@ -375,11 +376,14 @@ object EqResponse {
                         parametricQs.size
                     )
                     for (i in 0 until count) {
+                        val filterType = parametricFilterTypes.getOrElse(i) { RustFilterType.PEAKING }
+                        if (filterType == RustFilterType.BYPASS) continue
                         val freq = parametricFrequenciesHz[i].toDouble()
                         val gain = sanitizeGainDb(parametricGainsDb[i])
                         val q = parametricQs[i].toDouble()
-                        if (!freq.isFinite() || !q.isFinite() || abs(gain) < 1.0e-5) continue
-                        val c = EqBiquadCoeffs.design(RustFilterType.PEAKING, fs, freq, q, gain)
+                        val isPassFilter = filterType == RustFilterType.LOW_PASS || filterType == RustFilterType.HIGH_PASS
+                        if (!freq.isFinite() || !q.isFinite() || (!isPassFilter && abs(gain) < 1.0e-5)) continue
+                        val c = EqBiquadCoeffs.design(filterType, fs, freq, q, gain)
                         if (!c.isIdentity()) filters.add(c)
                     }
                 }
@@ -416,7 +420,8 @@ object EqResponse {
         parametricQs: List<Float> = AudioEffectSettings.DEFAULT_PARAMETRIC_QS,
         bassBoostPercent: Int = 0,
         trebleDb: Int = 0,
-        sampleRateHz: Int = DEFAULT_SAMPLE_RATE_HZ
+        sampleRateHz: Int = DEFAULT_SAMPLE_RATE_HZ,
+        parametricFilterTypes: List<RustFilterType> = AudioEffectSettings.DEFAULT_PARAMETRIC_FILTER_TYPES
     ): Double {
         val fs = normalizeSampleRate(sampleRateHz)
         val safePreamp = sanitizeGainDb(preampDb)
@@ -429,7 +434,8 @@ object EqResponse {
             parametricQs = parametricQs,
             bassBoostPercent = bassBoostPercent,
             trebleDb = trebleDb,
-            sampleRateHz = fs
+            sampleRateHz = fs,
+            parametricFilterTypes = parametricFilterTypes
         )
         var totalDb = safePreamp
         for (filter in filters) {
@@ -453,7 +459,8 @@ object EqResponse {
         bassBoostPercent: Int = 0,
         trebleDb: Int = 0,
         sampleRateHz: Int = DEFAULT_SAMPLE_RATE_HZ,
-        pointCount: Int = DEFAULT_POINT_COUNT
+        pointCount: Int = DEFAULT_POINT_COUNT,
+        parametricFilterTypes: List<RustFilterType> = AudioEffectSettings.DEFAULT_PARAMETRIC_FILTER_TYPES
     ): EqResponseCurve {
         val fs = normalizeSampleRate(sampleRateHz)
         val safePreamp = sanitizeGainDb(preampDb)
@@ -466,7 +473,8 @@ object EqResponse {
             parametricQs = parametricQs,
             bassBoostPercent = bassBoostPercent,
             trebleDb = trebleDb,
-            sampleRateHz = fs
+            sampleRateHz = fs,
+            parametricFilterTypes = parametricFilterTypes
         )
 
         val extraCenters = collectActiveCenterFrequencies(

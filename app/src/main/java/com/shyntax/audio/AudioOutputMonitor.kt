@@ -56,6 +56,16 @@ object AudioOutputMonitor {
 
     private var trackedAudioTrack: AudioTrack? = null
     private var routingListener: AudioRouting.OnRoutingChangedListener? = null
+    private var lastNotifiedBucket: AudioRouteBucket? = null
+    private val routeListeners = java.util.concurrent.CopyOnWriteArrayList<(AudioRouteBucket, AudioRouteResolution) -> Unit>()
+
+    fun addRouteChangeListener(listener: (AudioRouteBucket, AudioRouteResolution) -> Unit) {
+        routeListeners.addIfAbsent(listener)
+    }
+
+    fun removeRouteChangeListener(listener: (AudioRouteBucket, AudioRouteResolution) -> Unit) {
+        routeListeners.remove(listener)
+    }
 
     // Single cached main-looper Handler so postDelayed/removeCallbacks always target the same instance.
     private val mainLooperHandler: Handler? by lazy {
@@ -352,6 +362,16 @@ object AudioOutputMonitor {
             audioTrack = trackSnapshot,
             unknownOutputFactsNote = AudioOutputLayer.UNKNOWN_OUTPUT_FACTS_NOTE
         )
+        val bucket = AudioRouteBucket.fromRoute(route)
+        val prevBucket = lastNotifiedBucket
+        if (prevBucket != bucket) {
+            lastNotifiedBucket = bucket
+            if (prevBucket != null) {
+                for (listener in routeListeners) {
+                    runCatching { listener(bucket, route) }
+                }
+            }
+        }
         if (route.evidenceTier == RouteEvidenceTier.ACTUAL_AUDIO_TRACK) {
             followUpScheduler.cancel()
         }

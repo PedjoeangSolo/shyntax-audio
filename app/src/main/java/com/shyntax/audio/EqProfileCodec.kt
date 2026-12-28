@@ -34,6 +34,24 @@ object EqProfileCodec {
         return snapped.coerceIn(-12f, 0f)
     }
 
+    private fun filterTypeCode(type: RustFilterType): String = when (type) {
+        RustFilterType.LOW_SHELF -> "LSC"
+        RustFilterType.HIGH_SHELF -> "HSC"
+        RustFilterType.LOW_PASS -> "LPF"
+        RustFilterType.HIGH_PASS -> "HPF"
+        RustFilterType.BYPASS -> "OFF"
+        RustFilterType.PEAKING -> "PK"
+    }
+
+    private fun parseFilterTypeCode(raw: String?): RustFilterType = when (raw?.trim()?.uppercase(Locale.US)) {
+        "LSC", "LS", "LOW_SHELF", "LOWSHELF" -> RustFilterType.LOW_SHELF
+        "HSC", "HS", "HIGH_SHELF", "HIGHSHELF" -> RustFilterType.HIGH_SHELF
+        "LPF", "LP", "LPQ", "LOW_PASS", "LOWPASS" -> RustFilterType.LOW_PASS
+        "HPF", "HP", "HPQ", "HIGH_PASS", "HIGHPASS" -> RustFilterType.HIGH_PASS
+        "OFF", "BYPASS" -> RustFilterType.BYPASS
+        else -> RustFilterType.PEAKING
+    }
+
     /**
      * Export current Android EQ + DSP state to the exact `shyntax-eq-v2` JSON schema
      * used by SHYNTAX AUDIO Windows for seamless Android <-> Windows profile sync.
@@ -52,11 +70,14 @@ object EqProfileCodec {
         }
         val peqJson = (0 until AudioEffectSettings.PARAMETRIC_BAND_COUNT).joinToString(",") { i ->
             val gain = s.parametricGains[i]
-            val enabled = kotlin.math.abs(gain) >= 0.01f
+            val fType = s.parametricFilterTypes.getOrElse(i) { RustFilterType.PEAKING }
+            val enabled = fType == RustFilterType.LOW_PASS || fType == RustFilterType.HIGH_PASS ||
+                (fType != RustFilterType.BYPASS && kotlin.math.abs(gain) >= 0.01f)
             String.format(
                 Locale.US,
-                "{\"enabled\":%s,\"type\":\"PK\",\"freq_hz\":%.1f,\"gain_db\":%.2f,\"q\":%.2f}",
+                "{\"enabled\":%s,\"type\":\"%s\",\"freq_hz\":%.1f,\"gain_db\":%.2f,\"q\":%.2f}",
                 enabled,
+                filterTypeCode(fType),
                 s.parametricFrequencies[i],
                 gain,
                 s.parametricQs[i]
@@ -80,6 +101,8 @@ object EqProfileCodec {
             append(String.format(Locale.US, "  \"loudness_pct\": %.1f,\n", loudnessPct))
             append("  \"dither_bits\": ${s.ditherBits},\n")
             append("  \"limiter_enabled\": $limiterEnabled,\n")
+            append("  \"eq_enabled\": ${s.eqEnabled},\n")
+            append("  \"eq_band_count\": ${s.eqBandCount},\n")
             append("  \"bands_31_db\": [$bandsJson],\n")
             append("  \"peq_enabled\": ${s.eqParametricActive},\n")
             append("  \"peq_bands\": [$peqJson]\n")
@@ -174,37 +197,56 @@ object EqProfileCodec {
         }
     }
 
+    private data class ParsedPeqBand(
+        val type: RustFilterType,
+        val freqHz: Float,
+        val gainDb: Float,
+        val q: Float
+    )
+
     private fun parseAutoEqParametric(raw: String, base: AudioEffectSettings): ImportedEqProfile? {
         val preampMatch = Regex("""Preamp:\s*([+-]?\d+(?:[.,]\d+)?)\s*dB""", RegexOption.IGNORE_CASE)
             .find(raw)
         val parsedPreamp = preampMatch?.groupValues?.get(1)?.replace(',', '.')?.toFloatOrNull()
         val filterRegex = Regex(
-            """Filter\s+\d+:\s*(ON|OFF)\s+(\w+)\s+Fc\s+(\d+(?:[.,]\d+)?)\s*Hz\s+Gain\s+([+-]?\d+(?:[.,]\d+)?)\s*dB(?:\s+Q\s+(\d+(?:[.,]\d+)?))?""",
+            """Filter\s+\d+:\s*(ON|OFF)\s+(\w+)\s+Fc\s+(\d+(?:[.,]\d+)?)\s*Hz(?:\s+Gain\s+([+-]?\d+(?:[.,]\d+)?)\s*dB)?(?:\s+Q\s+(\d+(?:[.,]\d+)?))?""",
             RegexOption.IGNORE_CASE
         )
-        val parsed = mutableListOf<Triple<Float, Float, Float>>()
+        val parsed = mutableListOf<ParsedPeqBand>()
         for (m in filterRegex.findAll(raw)) {
             if (!m.groupValues[1].equals("ON", ignoreCase = true)) continue
+            val fType = parseFilterTypeCode(m.groupValues[2])
             val fc = m.groupValues[3].replace(',', '.').toFloatOrNull() ?: continue
-            val gain = m.groupValues[4].replace(',', '.').toFloatOrNull() ?: continue
+            val gain = m.groupValues[4].replace(',', '.').toFloatOrNull() ?: 0f
             val q = m.groupValues[5].replace(',', '.').toFloatOrNull() ?: 1.0f
-            parsed.add(Triple(fc.coerceIn(20f, 20000f), gain.coerceIn(-12f, 12f), q.coerceIn(0.3f, 4f)))
+            parsed.add(
+                ParsedPeqBand(
+                    type = fType,
+                    freqHz = fc.coerceIn(20f, 20000f),
+                    gainDb = gain.coerceIn(-12f, 12f),
+                    q = q.coerceIn(0.3f, 4f)
+                )
+            )
         }
         if (parsed.isEmpty()) return null
-        // Pick up to 5 most impactful bands (Android Rust DSP has 5 parametric bands) sorted by frequency
         val selected = parsed
-            .sortedByDescending { kotlin.math.abs(it.second) }
+            .sortedByDescending {
+                if (it.type == RustFilterType.LOW_PASS || it.type == RustFilterType.HIGH_PASS) 100f
+                else kotlin.math.abs(it.gainDb)
+            }
             .take(AudioEffectSettings.PARAMETRIC_BAND_COUNT)
-            .sortedBy { it.first }
+            .sortedBy { it.freqHz }
         val freqs = MutableList(AudioEffectSettings.PARAMETRIC_BAND_COUNT) {
             AudioEffectSettings.DEFAULT_PARAMETRIC_FREQUENCIES[it]
         }
         val gains = MutableList(AudioEffectSettings.PARAMETRIC_BAND_COUNT) { 0f }
         val qs = MutableList(AudioEffectSettings.PARAMETRIC_BAND_COUNT) { 1f }
-        selected.forEachIndexed { i, (f, g, q) ->
-            freqs[i] = f
-            gains[i] = g
-            qs[i] = q
+        val types = MutableList(AudioEffectSettings.PARAMETRIC_BAND_COUNT) { RustFilterType.PEAKING }
+        selected.forEachIndexed { i, b ->
+            freqs[i] = b.freqHz
+            gains[i] = b.gainDb
+            qs[i] = b.q
+            types[i] = b.type
         }
         val finalPreamp = parsedPreamp?.coerceIn(-12f, 12f) ?: recommendedAutoPreampDb(gains)
         return ImportedEqProfile(
@@ -216,7 +258,8 @@ object EqProfileCodec {
                 eqPreamp = finalPreamp,
                 parametricFrequencies = freqs,
                 parametricGains = gains,
-                parametricQs = qs
+                parametricQs = qs,
+                parametricFilterTypes = types
             ).normalized()
         )
     }
@@ -253,41 +296,64 @@ object EqProfileCodec {
         val loudness = numField("loudness_pct")?.let { ((it / 100f) * 1000f).roundToInt() } ?: base.loudness
         val ditherBits = numField("dither_bits")?.roundToInt() ?: base.ditherBits
         val limiterEnabled = boolField("limiter_enabled")
+        val eqEnabled = boolField("eq_enabled") ?: true
+        val eqBandCount = numField("eq_band_count")?.roundToInt()?.takeIf { it == 10 || it == 31 } ?: 31
         val peqEnabled = boolField("peq_enabled") ?: base.eqParametricActive
 
         val peqFreqs = base.parametricFrequencies.toMutableList()
         val peqGains = base.parametricGains.toMutableList()
         val peqQs = base.parametricQs.toMutableList()
+        val peqTypes = base.parametricFilterTypes.toMutableList()
         val peqBlock = Regex(""""peq_bands"\s*:\s*\[(.*?)]""", RegexOption.DOT_MATCHES_ALL).find(json)?.groupValues?.get(1)
         if (peqBlock != null) {
             val objRegex = Regex("""\{([^}]*)}""")
-            val parsedPeq = mutableListOf<Triple<Float, Float, Float>>()
+            val allParsed = mutableListOf<Pair<Boolean, ParsedPeqBand>>()
             for (m in objRegex.findAll(peqBlock)) {
                 val obj = m.groupValues[1]
                 val en = Regex(""""enabled"\s*:\s*(true|false)""").find(obj)?.groupValues?.get(1)?.toBooleanStrictOrNull() ?: true
+                val typeRaw = Regex(""""type"\s*:\s*"([^"]+)"""").find(obj)?.groupValues?.get(1)
                 val f = Regex(""""freq_hz"\s*:\s*([+-]?\d+(?:\.\d+)?)""").find(obj)?.groupValues?.get(1)?.toFloatOrNull() ?: continue
                 val g = Regex(""""gain_db"\s*:\s*([+-]?\d+(?:\.\d+)?)""").find(obj)?.groupValues?.get(1)?.toFloatOrNull() ?: 0f
                 val q = Regex(""""q"\s*:\s*([+-]?\d+(?:\.\d+)?)""").find(obj)?.groupValues?.get(1)?.toFloatOrNull() ?: 1f
-                if (en) parsedPeq.add(Triple(f.coerceIn(20f, 20000f), g.coerceIn(-12f, 12f), q.coerceIn(0.3f, 4f)))
+                allParsed.add(
+                    en to ParsedPeqBand(
+                        type = parseFilterTypeCode(typeRaw),
+                        freqHz = f.coerceIn(20f, 20000f),
+                        gainDb = g.coerceIn(-12f, 12f),
+                        q = q.coerceIn(0.3f, 4f)
+                    )
+                )
             }
-            if (parsedPeq.isNotEmpty()) {
-                parsedPeq.take(AudioEffectSettings.PARAMETRIC_BAND_COUNT).forEachIndexed { i, (f, g, q) ->
-                    peqFreqs[i] = f
-                    peqGains[i] = g
-                    peqQs[i] = q
+            if (allParsed.size == AudioEffectSettings.PARAMETRIC_BAND_COUNT) {
+                allParsed.forEachIndexed { i, (en, b) ->
+                    peqFreqs[i] = b.freqHz
+                    peqGains[i] = if (en) b.gainDb else 0f
+                    peqQs[i] = b.q
+                    peqTypes[i] = if (en) b.type else RustFilterType.PEAKING
+                }
+            } else {
+                val activeOnly = allParsed.filter { it.first }.map { it.second }
+                if (activeOnly.isNotEmpty()) {
+                    activeOnly.take(AudioEffectSettings.PARAMETRIC_BAND_COUNT).forEachIndexed { i, b ->
+                        peqFreqs[i] = b.freqHz
+                        peqGains[i] = b.gainDb
+                        peqQs[i] = b.q
+                        peqTypes[i] = b.type
+                    }
                 }
             }
         }
 
         val updated = base.copy(
-            eqEnabled = true,
-            eqBandCount = 31,
+            eqEnabled = eqEnabled,
+            eqBandCount = eqBandCount,
             eqPreamp = preamp,
             eqLevels = parsedBands ?: base.eqLevels,
             eqParametricActive = peqEnabled,
             parametricFrequencies = peqFreqs,
             parametricGains = peqGains,
             parametricQs = peqQs,
+            parametricFilterTypes = peqTypes,
             bass = bass,
             treble = treble,
             width = width,

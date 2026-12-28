@@ -169,6 +169,9 @@ fun EqualizerScreen(
     parametricFrequencies: List<Float> = AudioEffectSettings.DEFAULT_PARAMETRIC_FREQUENCIES,
     parametricGains: List<Float> = AudioEffectSettings.DEFAULT_PARAMETRIC_GAINS,
     parametricQs: List<Float> = AudioEffectSettings.DEFAULT_PARAMETRIC_QS,
+    parametricFilterTypes: List<RustFilterType> = AudioEffectSettings.DEFAULT_PARAMETRIC_FILTER_TYPES,
+    onParametricApplyWithTypes: ((List<Float>, List<Float>, List<Float>, List<RustFilterType>) -> Unit)? = null,
+    onAbSnapshotApply: ((EqAbSnapshot) -> Unit)? = null,
     dspCrossfeed: Int = 0,
     dspBalance: Float = 0f,
     dspMono: Boolean = false,
@@ -197,9 +200,64 @@ fun EqualizerScreen(
     var freq by remember(parametricFrequencies) { mutableStateOf(parametricFrequencies) }
     var gain by remember(parametricGains) { mutableStateOf(parametricGains) }
     var q by remember(parametricQs) { mutableStateOf(parametricQs) }
+    var filterTypes by remember(parametricFilterTypes) { mutableStateOf(parametricFilterTypes) }
     var activeParamBand by remember { mutableIntStateOf(0) }
     var showCurveInfo by remember { mutableStateOf(false) }
     var numericEdit by remember { mutableStateOf<NumericEditRequest?>(null) }
+
+    // Live A/B EQ comparison slots (Slot A starts with current curve, Slot B starts Flat)
+    var activeAbSlot by remember { mutableIntStateOf(0) } // 0 = A, 1 = B
+    var slotASnapshot by remember {
+        mutableStateOf(
+            EqAbSnapshot(
+                graphicLevels = levels.toList(),
+                preampDb = preamp,
+                parametricActive = eqParametricActive,
+                parametricFrequencies = parametricFrequencies.toList(),
+                parametricGains = parametricGains.toList(),
+                parametricQs = parametricQs.toList(),
+                parametricFilterTypes = parametricFilterTypes.toList()
+            )
+        )
+    }
+    var slotBSnapshot by remember { mutableStateOf(EqAbSnapshot.FLAT) }
+
+    fun captureCurrentAbSnapshot(): EqAbSnapshot = EqAbSnapshot(
+        graphicLevels = levels.toList(),
+        preampDb = preamp,
+        parametricActive = eqParametricActive,
+        parametricFrequencies = freq.toList(),
+        parametricGains = gain.toList(),
+        parametricQs = q.toList(),
+        parametricFilterTypes = filterTypes.toList()
+    )
+
+    fun switchAbSlot(targetSlot: Int) {
+        if (targetSlot == activeAbSlot) return
+        val currentSnap = captureCurrentAbSnapshot()
+        if (activeAbSlot == 0) slotASnapshot = currentSnap else slotBSnapshot = currentSnap
+        activeAbSlot = targetSlot
+        val loaded = if (targetSlot == 0) slotASnapshot else slotBSnapshot
+        freq = loaded.parametricFrequencies
+        gain = loaded.parametricGains
+        q = loaded.parametricQs
+        filterTypes = loaded.parametricFilterTypes
+        if (onAbSnapshotApply != null) {
+            onAbSnapshotApply(loaded)
+        } else {
+            onPreampChange(loaded.preampDb)
+            if (loaded.parametricActive) {
+                onParametricApplyWithTypes?.invoke(
+                    loaded.parametricFrequencies,
+                    loaded.parametricGains,
+                    loaded.parametricQs,
+                    loaded.parametricFilterTypes
+                ) ?: onParametricApply(loaded.parametricFrequencies, loaded.parametricGains, loaded.parametricQs)
+            } else {
+                onCustomPresetApply(loaded.graphicLevels)
+            }
+        }
+    }
 
     val dspStatus = DspRuntimeState.uiStatus
     val activeStreamRate = dspStatus.sampleRate.takeIf { it > 0 }
@@ -220,7 +278,8 @@ fun EqualizerScreen(
         !eqParametricActive ||
             !floatListsClose(freq, parametricFrequencies) ||
             !floatListsClose(gain, parametricGains) ||
-            !floatListsClose(q, parametricQs)
+            !floatListsClose(q, parametricQs) ||
+            filterTypes != parametricFilterTypes
         )
     val curveEqEnabled = if (tab == 1) true else enabled
 
@@ -232,9 +291,11 @@ fun EqualizerScreen(
         freq,
         gain,
         q,
+        filterTypes,
         parametricFrequencies,
         parametricGains,
         parametricQs,
+        parametricFilterTypes,
         bassBoost,
         dspTreble,
         evalSampleRateHz,
@@ -243,6 +304,7 @@ fun EqualizerScreen(
         val paramFreqsForCurve = if (tab == 1) freq else parametricFrequencies
         val paramGainsForCurve = if (tab == 1) gain else parametricGains
         val paramQsForCurve = if (tab == 1) q else parametricQs
+        val paramTypesForCurve = if (tab == 1) filterTypes else parametricFilterTypes
         EqResponse.computeCurve(
             mode = displayedCurveMode,
             eqEnabled = curveEqEnabled,
@@ -253,7 +315,8 @@ fun EqualizerScreen(
             parametricQs = paramQsForCurve,
             bassBoostPercent = bassBoost,
             trebleDb = dspTreble,
-            sampleRateHz = evalSampleRateHz
+            sampleRateHz = evalSampleRateHz,
+            parametricFilterTypes = paramTypesForCurve
         )
     }
 
@@ -519,6 +582,23 @@ fun EqualizerScreen(
                 selectedIndex = tab,
                 onSelect = { tab = it }
             )
+
+            if (tab == 0 || tab == 1) {
+                EqAbCompareStrip(
+                    activeSlot = activeAbSlot,
+                    onSelectSlot = { switchAbSlot(it) },
+                    onCopyToOther = {
+                        val snap = captureCurrentAbSnapshot()
+                        if (activeAbSlot == 0) {
+                            slotASnapshot = snap
+                            slotBSnapshot = snap
+                        } else {
+                            slotBSnapshot = snap
+                            slotASnapshot = snap
+                        }
+                    }
+                )
+            }
 
             if (tab == 0) {
                 // Preset header + "Kustom" quick action
@@ -992,10 +1072,12 @@ fun EqualizerScreen(
                                 verticalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
                                 Text(
-                                    text = "B${i + 1}",
+                                    text = "B${i + 1} • ${peqFilterShortLabel(filterTypes.getOrElse(i) { RustFilterType.PEAKING })}",
                                     color = if (isSel) ShyntaxIce else ShyntaxMuted,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                                 Text(
                                     text = formatFreqShort(freq[i]),
@@ -1028,6 +1110,7 @@ fun EqualizerScreen(
                         .padding(14.dp)
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        val activeType = filterTypes.getOrElse(safeBand) { RustFilterType.PEAKING }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1035,7 +1118,7 @@ fun EqualizerScreen(
                         ) {
                             Column {
                                 Text(
-                                    text = "BAND ${safeBand + 1} • PEAKING FILTER",
+                                    text = "BAND ${safeBand + 1} • ${peqFilterFullLabel(activeType)}",
                                     color = ShyntaxIce,
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold,
@@ -1062,10 +1145,19 @@ fun EqualizerScreen(
                                         freq = freq.toMutableList().also { it[safeBand] = defFreq }
                                         gain = gain.toMutableList().also { it[safeBand] = 0f }
                                         q = q.toMutableList().also { it[safeBand] = defQ }
+                                        filterTypes = filterTypes.toMutableList().also { it[safeBand] = RustFilterType.PEAKING }
                                     }
                                     .padding(horizontal = 8.dp, vertical = 5.dp)
                             )
                         }
+
+                        // Filter topology selector (PK / LSC / HSC / LPF / HPF)
+                        ParametricFilterTypeRow(
+                            selected = activeType,
+                            onSelect = { nextType ->
+                                filterTypes = filterTypes.toMutableList().also { it[safeBand] = nextType }
+                            }
+                        )
 
                         // Logarithmic Frequency slider + tappable numeric pill
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -1250,6 +1342,7 @@ fun EqualizerScreen(
                                 freq = AudioEffectSettings.DEFAULT_PARAMETRIC_FREQUENCIES
                                 gain = AudioEffectSettings.DEFAULT_PARAMETRIC_GAINS
                                 q = AudioEffectSettings.DEFAULT_PARAMETRIC_QS
+                                filterTypes = AudioEffectSettings.DEFAULT_PARAMETRIC_FILTER_TYPES
                             }
                             .padding(horizontal = 16.dp),
                         contentAlignment = Alignment.Center
@@ -1262,7 +1355,14 @@ fun EqualizerScreen(
                             .height(48.dp)
                             .clip(RoundedCornerShape(14.dp))
                             .background(shyntaxIceGlowBrush())
-                            .clickable { onParametricApply(freq, gain, q); onEnabledChange(true) },
+                            .clickable {
+                                if (onParametricApplyWithTypes != null) {
+                                    onParametricApplyWithTypes(freq, gain, q, filterTypes)
+                                } else {
+                                    onParametricApply(freq, gain, q)
+                                }
+                                onEnabledChange(true)
+                            },
                         contentAlignment = Alignment.Center
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1491,7 +1591,8 @@ fun EqualizerScreen(
             eqParametricActive = eqParametricActive,
             parametricFrequencies = parametricFrequencies,
             parametricGains = parametricGains,
-            parametricQs = parametricQs
+            parametricQs = parametricQs,
+            parametricFilterTypes = parametricFilterTypes
         )
         EqProfileSyncDialog(
             profileName = selected,
@@ -1504,6 +1605,156 @@ fun EqualizerScreen(
             },
             onDismiss = { showProfileSyncDialog = false }
         )
+    }
+}
+
+data class EqAbSnapshot(
+    val graphicLevels: List<Float>,
+    val preampDb: Float,
+    val parametricActive: Boolean,
+    val parametricFrequencies: List<Float>,
+    val parametricGains: List<Float>,
+    val parametricQs: List<Float>,
+    val parametricFilterTypes: List<RustFilterType>
+) {
+    companion object {
+        val FLAT = EqAbSnapshot(
+            graphicLevels = AudioEffectSettings.DEFAULT_EQ_LEVELS,
+            preampDb = 0f,
+            parametricActive = false,
+            parametricFrequencies = AudioEffectSettings.DEFAULT_PARAMETRIC_FREQUENCIES,
+            parametricGains = AudioEffectSettings.DEFAULT_PARAMETRIC_GAINS,
+            parametricQs = AudioEffectSettings.DEFAULT_PARAMETRIC_QS,
+            parametricFilterTypes = AudioEffectSettings.DEFAULT_PARAMETRIC_FILTER_TYPES
+        )
+    }
+}
+
+private fun peqFilterShortLabel(type: RustFilterType): String = when (type) {
+    RustFilterType.PEAKING -> "PK"
+    RustFilterType.LOW_SHELF -> "LSC"
+    RustFilterType.HIGH_SHELF -> "HSC"
+    RustFilterType.LOW_PASS -> "LPF"
+    RustFilterType.HIGH_PASS -> "HPF"
+    RustFilterType.BYPASS -> "OFF"
+}
+
+private fun peqFilterFullLabel(type: RustFilterType): String = when (type) {
+    RustFilterType.PEAKING -> "PEAKING FILTER"
+    RustFilterType.LOW_SHELF -> "LOW SHELF"
+    RustFilterType.HIGH_SHELF -> "HIGH SHELF"
+    RustFilterType.LOW_PASS -> "LOW PASS (LPF)"
+    RustFilterType.HIGH_PASS -> "HIGH PASS (HPF)"
+    RustFilterType.BYPASS -> "BYPASS"
+}
+
+@Composable
+private fun EqAbCompareStrip(
+    activeSlot: Int,
+    onSelectSlot: (Int) -> Unit,
+    onCopyToOther: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(shyntaxGlassCardBrush())
+            .border(1.dp, shyntaxGlassBorderBrush(), RoundedCornerShape(12.dp))
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            text = "BANDING A/B",
+            color = ShyntaxMuted,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 1.1.sp
+        )
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            listOf(0 to "Slot A", 1 to "Slot B").forEach { (slot, label) ->
+                val selected = activeSlot == slot
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (selected) shyntaxIceGlowBrush() else shyntaxGlassCardBrush())
+                        .border(1.dp, shyntaxGlassBorderBrush(highlighted = selected), RoundedCornerShape(8.dp))
+                        .clickable { onSelectSlot(slot) }
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = label,
+                        color = if (selected) ShyntaxOnIce else ShyntaxText,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+            Text(
+                text = if (activeSlot == 0) "Salin→B" else "Salin→A",
+                color = ShyntaxIce,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(ShyntaxIce.copy(alpha = 0.14f))
+                    .clickable(onClick = onCopyToOther)
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun ParametricFilterTypeRow(
+    selected: RustFilterType,
+    onSelect: (RustFilterType) -> Unit
+) {
+    val options = listOf(
+        RustFilterType.PEAKING to "PK",
+        RustFilterType.LOW_SHELF to "LSC",
+        RustFilterType.HIGH_SHELF to "HSC",
+        RustFilterType.LOW_PASS to "LPF",
+        RustFilterType.HIGH_PASS to "HPF"
+    )
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            text = "TIPE FILTER",
+            color = ShyntaxMuted,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 1.sp
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            options.forEach { (type, label) ->
+                val isSel = selected == type
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(if (isSel) shyntaxIceGlowBrush() else shyntaxGlassCardBrush())
+                        .border(1.dp, shyntaxGlassBorderBrush(highlighted = isSel), RoundedCornerShape(9.dp))
+                        .clickable { onSelect(type) }
+                        .padding(vertical = 6.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = label,
+                        color = if (isSel) ShyntaxOnIce else ShyntaxText,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+        }
     }
 }
 

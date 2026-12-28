@@ -25,7 +25,8 @@ data class AudioEffectSettings(
     val eqParametricActive: Boolean = false,
     val parametricFrequencies: List<Float> = DEFAULT_PARAMETRIC_FREQUENCIES,
     val parametricGains: List<Float> = DEFAULT_PARAMETRIC_GAINS,
-    val parametricQs: List<Float> = DEFAULT_PARAMETRIC_QS
+    val parametricQs: List<Float> = DEFAULT_PARAMETRIC_QS,
+    val parametricFilterTypes: List<RustFilterType> = DEFAULT_PARAMETRIC_FILTER_TYPES
 ) {
     fun hasActiveDsp(): Boolean {
         return bass > 0 || width > 0 || loudness > 0 || crossfeed > 0 ||
@@ -35,7 +36,13 @@ data class AudioEffectSettings(
     fun hasNonFlatEq(): Boolean {
         if (abs(eqPreamp) >= FLAT_EPSILON || treble != 0) return true
         if (eqParametricActive) {
-            return parametricGains.any { it.isFinite() && abs(it) >= FLAT_EPSILON }
+            for (i in 0 until PARAMETRIC_BAND_COUNT) {
+                val type = parametricFilterTypes.getOrElse(i) { RustFilterType.PEAKING }
+                if (type == RustFilterType.LOW_PASS || type == RustFilterType.HIGH_PASS) return true
+                val g = parametricGains.getOrElse(i) { 0f }
+                if (type != RustFilterType.BYPASS && g.isFinite() && abs(g) >= FLAT_EPSILON) return true
+            }
+            return false
         }
         return if (eqBandCount == 31) {
             eqLevels.take(31).any { it.isFinite() && abs(it) >= FLAT_EPSILON }
@@ -62,6 +69,9 @@ data class AudioEffectSettings(
         val safeQs = List(PARAMETRIC_BAND_COUNT) { index ->
             parametricQs.getOrElse(index) { 1f }.sanitizeIn(0.3f, 4f, 1f)
         }
+        val safeFilterTypes = List(PARAMETRIC_BAND_COUNT) { index ->
+            parametricFilterTypes.getOrElse(index) { RustFilterType.PEAKING }
+        }
         val safeDither = if (ditherBits == 16 || ditherBits == 24) ditherBits else 0
         return copy(
             bass = bass.coerceIn(0, 100),
@@ -87,7 +97,8 @@ data class AudioEffectSettings(
             eqLevels = safeLevels,
             parametricFrequencies = safeFreqs,
             parametricGains = safeGains,
-            parametricQs = safeQs
+            parametricQs = safeQs,
+            parametricFilterTypes = safeFilterTypes
         )
     }
 
@@ -100,6 +111,8 @@ data class AudioEffectSettings(
         val DEFAULT_PARAMETRIC_FREQUENCIES: List<Float> = listOf(60f, 250f, 1000f, 4000f, 12000f)
         val DEFAULT_PARAMETRIC_GAINS: List<Float> = List(PARAMETRIC_BAND_COUNT) { 0f }
         val DEFAULT_PARAMETRIC_QS: List<Float> = List(PARAMETRIC_BAND_COUNT) { 1f }
+        val DEFAULT_PARAMETRIC_FILTER_TYPES: List<RustFilterType> =
+            List(PARAMETRIC_BAND_COUNT) { RustFilterType.PEAKING }
 
         private fun Float.sanitizeIn(min: Float, max: Float, fallback: Float): Float {
             return if (isFinite()) coerceIn(min, max) else fallback
@@ -145,6 +158,7 @@ object AudioEffectSettingsStore {
     private const val KEY_EQ_PARAMETRIC_FREQS = "parametric_frequencies"
     private const val KEY_EQ_PARAMETRIC_GAINS = "parametric_gains"
     private const val KEY_EQ_PARAMETRIC_QS = "parametric_qs"
+    private const val KEY_EQ_PARAMETRIC_FILTER_TYPES = "parametric_filter_types"
 
     fun load(context: Context): AudioEffectSettings {
         val appContext = context.applicationContext ?: context
@@ -177,6 +191,14 @@ object AudioEffectSettingsStore {
             eqPrefs.getString(KEY_EQ_PARAMETRIC_QS, null),
             AudioEffectSettings.PARAMETRIC_BAND_COUNT
         ) ?: AudioEffectSettings.DEFAULT_PARAMETRIC_QS
+        val savedParamFilterTypes = eqPrefs.getString(KEY_EQ_PARAMETRIC_FILTER_TYPES, null)
+            ?.split(",")
+            ?.mapNotNull { token ->
+                val code = token.trim().toIntOrNull() ?: return@mapNotNull null
+                RustFilterType.entries.firstOrNull { it.code == code }
+            }
+            ?.takeIf { it.size == AudioEffectSettings.PARAMETRIC_BAND_COUNT }
+            ?: AudioEffectSettings.DEFAULT_PARAMETRIC_FILTER_TYPES
 
         return AudioEffectSettings(
             bass = dspPrefs.getInt(KEY_BASS, 0),
@@ -195,7 +217,8 @@ object AudioEffectSettingsStore {
             eqParametricActive = eqPrefs.getBoolean(KEY_EQ_PARAMETRIC_ACTIVE, false),
             parametricFrequencies = savedParamFreqs,
             parametricGains = savedParamGains,
-            parametricQs = savedParamQs
+            parametricQs = savedParamQs,
+            parametricFilterTypes = savedParamFilterTypes
         ).normalized()
     }
 
@@ -232,6 +255,10 @@ object AudioEffectSettingsStore {
             .putString(KEY_EQ_PARAMETRIC_FREQS, safe.parametricFrequencies.joinToString(","))
             .putString(KEY_EQ_PARAMETRIC_GAINS, safe.parametricGains.joinToString(","))
             .putString(KEY_EQ_PARAMETRIC_QS, safe.parametricQs.joinToString(","))
+            .putString(
+                KEY_EQ_PARAMETRIC_FILTER_TYPES,
+                safe.parametricFilterTypes.joinToString(",") { it.code.toString() }
+            )
             .apply()
     }
 

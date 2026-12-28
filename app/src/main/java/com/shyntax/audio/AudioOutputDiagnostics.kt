@@ -1051,3 +1051,76 @@ object AudioDiagnosticsBuilder {
         return "$whole,$fracStr"
     }
 }
+
+/**
+ * Formats a complete, privacy-safe (zero MAC addresses) plain-text audio diagnostic report
+ * covering Source, Process/DSP/Resampler, and Output/AudioTrack/Devices layers for clipboard
+ * sharing or `.txt` export.
+ */
+fun AudioDiagnosticSnapshot.toDiagnosticReportText(
+    appVersion: String = "",
+    deviceModel: String = ""
+): String = buildString {
+    appendLine("=== SHYNTAX AUDIO — LAPORAN DIAGNOSTIK AUDIO ===")
+    if (appVersion.isNotBlank()) appendLine("Versi Aplikasi : $appVersion")
+    if (deviceModel.isNotBlank()) appendLine("Model Perangkat: $deviceModel")
+    appendLine()
+
+    appendLine("[1. SUMBER BERKAS]")
+    appendLine("Codec / MIME    : ${source.codecOrMime}")
+    source.containerLabel?.let { appendLine("Container       : $it") }
+    appendLine("Profil Sumber   : ${source.profileLabel}")
+    appendLine("Sample Rate     : ${source.sampleRateLabel}")
+    appendLine("Kanal           : ${source.channelLabel}")
+    appendLine("Kedalaman Bit   : ${source.bitDepthLabel}")
+    appendLine("Bitrate         : ${source.bitrateLabel}")
+    appendLine("Hi-Res Sumber   : ${if (source.isSourceHiRes) "Ya" else "Tidak"}")
+    appendLine("Asal Metadata   : ${source.metadataOrigin.label}")
+    if (source.detailNote.isNotBlank()) appendLine("Catatan         : ${source.detailNote}")
+    appendLine()
+
+    val dsp = process.dspStatus
+    val res = dsp.resampler
+    appendLine("[2. PROSES DI DALAM APLIKASI]")
+    appendLine("Mode Diminta    : ${dsp.requestedMode.label}")
+    appendLine("Mode Efektif    : ${dsp.effectiveMode.label}")
+    appendLine("Library Rust    : ${when (val s = dsp.nativeLibraryStatus) {
+        null -> "Belum diperiksa"
+        is NativeLoadStatus.Available -> "Tersedia"
+        is NativeLoadStatus.Unavailable -> "Gagal (${s.reason})"
+    }}")
+    appendLine("PCM Masuk Rantai: ${process.decoderPcmFormatLabel}")
+    appendLine("Format DSP      : ${dsp.formatLabel}")
+    appendLine("Fallback Aktif  : ${if (dsp.fallbackActive) "Ya (${dsp.statusReason})" else "Tidak"}")
+    appendLine("Efek Native     : ${dsp.nativeEffectsSummary}")
+    appendLine("Efek Sesi OS    : ${process.androidSessionEffectsLabel}")
+    appendLine("Limiter         : ${process.limiterEffectiveLabel}")
+    appendLine("Tempo / Pitch   : ${process.speedPitchLabel}")
+    appendLine("Resampler       : ${res.activeEngine.label} (${res.rateTransitionLabel})")
+    appendLine("Kualitas Resamp.: ${res.qualityLabel}")
+    appendLine("Analyzer Peak   : ${process.analysis.peakDb} dBFS (clipping: ${process.analysis.clippingSamples})")
+    appendLine()
+
+    val route = output.route
+    appendLine("[3. OUTPUT & PERANGKAT ANDROID]")
+    appendLine("Rute Output     : ${route.displayLabel}")
+    appendLine("Bukti Rute      : ${route.evidenceTier.label}")
+    appendLine("Penjelasan Rute : ${route.explanation}")
+    appendLine("AudioTrack      : ${output.audioTrack.stateLabel} | ${output.audioTrack.formatLabel}")
+    appendLine("Buffer Track    : ${output.audioTrack.bufferLabel}")
+    appendLine("Underrun        : ${output.audioTrack.underrunLabel}")
+    output.routedDeviceCapabilities?.let { caps ->
+        appendLine("Rate Perangkat  : ${caps.sampleRatesLabel}")
+        appendLine("Encoding Perangk: ${caps.encodingsLabel}")
+        appendLine("Kanal Perangkat : ${caps.channelsLabel}")
+    }
+    appendLine("Perangkat Terhubung (${output.connectedDevices.size}):")
+    output.connectedDevices.forEach { dev ->
+        val name = AudioDeviceNaming.displayName(dev, deviceModel.ifBlank { null })
+        val type = AudioDeviceNaming.deviceTypeName(dev.type)
+        val rates = AudioCapabilityFormatter.formatSampleRates(dev.sampleRates)
+        appendLine("  - $name ($type) • $rates")
+    }
+    appendLine()
+    appendLine("Catatan API: ${output.unknownOutputFactsNote}")
+}

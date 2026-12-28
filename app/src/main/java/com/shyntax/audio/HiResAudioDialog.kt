@@ -14,17 +14,26 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -42,8 +51,11 @@ import androidx.compose.ui.unit.sp
 fun AudioDiagnosticsContent(
     diagnostics: AudioDiagnosticSnapshot,
     onRefresh: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onExportDiagnostics: ((String) -> Unit)? = null
 ) {
+    val clipboard = LocalClipboardManager.current
+    var exportFeedback by remember { mutableStateOf("") }
     val source = diagnostics.source
     val process = diagnostics.process
     val dspStatus = process.dspStatus
@@ -330,6 +342,69 @@ fun AudioDiagnosticsContent(
             )
             Spacer(Modifier.width(8.dp))
             Text("Perbarui Diagnostik", color = ShyntaxIce, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedButton(
+                onClick = {
+                    val report = diagnostics.toDiagnosticReportText(
+                        appVersion = BuildConfig.VERSION_NAME,
+                        deviceModel = Build.MODEL ?: ""
+                    )
+                    clipboard.setText(AnnotatedString(report))
+                    exportFeedback = "Laporan diagnostik disalin ke clipboard."
+                },
+                border = BorderStroke(1.dp, ShyntaxBorder),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = ShyntaxText),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 44.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.ContentCopy,
+                    contentDescription = null,
+                    tint = ShyntaxIce,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text("Salin Laporan", color = ShyntaxText, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            }
+            if (onExportDiagnostics != null) {
+                OutlinedButton(
+                    onClick = {
+                        val report = diagnostics.toDiagnosticReportText(
+                            appVersion = BuildConfig.VERSION_NAME,
+                            deviceModel = Build.MODEL ?: ""
+                        )
+                        exportFeedback = "Membuka penyimpanan file laporan (.txt)…"
+                        onExportDiagnostics(report)
+                    },
+                    border = BorderStroke(1.dp, ShyntaxIce),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = ShyntaxIce),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 44.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Download,
+                        contentDescription = null,
+                        tint = ShyntaxIce,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Ekspor .txt", color = ShyntaxIce, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+        if (exportFeedback.isNotBlank()) {
+            Text(
+                text = exportFeedback,
+                color = ShyntaxIce,
+                fontSize = 11.sp
+            )
         }
     }
 }

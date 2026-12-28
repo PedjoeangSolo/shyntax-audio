@@ -129,10 +129,16 @@ class PlaybackService : MediaSessionService() {
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 AudioOutputMonitor.updateLoadedPlayerTrack(player)
+                pushWidgetUpdate(player)
+            }
+
+            override fun onMediaMetadataChanged(mediaMetadata: androidx.media3.common.MediaMetadata) {
+                pushWidgetUpdate(player)
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 AudioOutputMonitor.onAudioTrackLifecycleHint(expectingPlayback = isPlaying)
+                pushWidgetUpdate(player)
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -145,15 +151,52 @@ class PlaybackService : MediaSessionService() {
                 }
             }
         })
+        PlaybackWidgetBridge.onWidgetAction = { action ->
+            if (player.mediaItemCount <= 0) {
+                false
+            } else {
+                android.os.Handler(player.applicationLooper).post {
+                    runCatching {
+                        when (action) {
+                            ShyntaxWidgetProvider.ACTION_WIDGET_PLAY_PAUSE -> {
+                                if (player.isPlaying) player.pause() else player.play()
+                            }
+                            ShyntaxWidgetProvider.ACTION_WIDGET_NEXT -> {
+                                if (player.hasNextMediaItem()) player.seekToNextMediaItem()
+                            }
+                            ShyntaxWidgetProvider.ACTION_WIDGET_PREV -> {
+                                if (player.hasPreviousMediaItem()) {
+                                    player.seekToPreviousMediaItem()
+                                } else {
+                                    player.seekTo(0L)
+                                }
+                            }
+                        }
+                    }
+                }
+                true
+            }
+        }
         val initialSessionId = player.audioSessionId.takeIf { it > 0 } ?: 0
         AudioEffectSettingsStore.writeAudioSessionId(this, initialSessionId)
         effects.updateSession(initialSessionId)
         mediaSession = MediaSession.Builder(this, player).build()
     }
 
+    private fun pushWidgetUpdate(player: Player) {
+        val meta = player.currentMediaItem?.mediaMetadata
+        val state = ShyntaxWidgetState(
+            title = meta?.title?.toString() ?: "",
+            artist = meta?.artist?.toString() ?: "",
+            isPlaying = player.isPlaying
+        )
+        ShyntaxWidgetProvider.updateAllWidgets(this, state)
+    }
+
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = mediaSession
 
     override fun onDestroy() {
+        PlaybackWidgetBridge.onWidgetAction = null
         AudioOutputMonitor.detachServiceResources()
         AudioOutputMonitor.stop()
         dspCoordinator?.let { coordinator ->

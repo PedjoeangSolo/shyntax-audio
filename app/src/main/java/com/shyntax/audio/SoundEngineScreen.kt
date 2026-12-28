@@ -23,15 +23,21 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Headphones
+import androidx.compose.material.icons.filled.Speaker
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Usb
 import androidx.compose.material.icons.filled.Waves
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -42,6 +48,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -82,7 +89,14 @@ fun SoundEngineScreen(
     onOpenTempoPitch: () -> Unit,
     onOpenVisualizer: () -> Unit,
     onOpenAudioOutputSettings: () -> Unit,
-    bottomBar: @Composable () -> Unit
+    bottomBar: @Composable () -> Unit,
+    deviceAutoProfileEnabled: Boolean = false,
+    savedDeviceBuckets: Set<AudioRouteBucket> = emptySet(),
+    onToggleDeviceAutoProfile: (Boolean) -> Unit = {},
+    onSaveDeviceProfile: (AudioRouteBucket) -> Unit = {},
+    onApplyDeviceProfile: (AudioRouteBucket) -> Unit = {},
+    onDeleteDeviceProfile: (AudioRouteBucket) -> Unit = {},
+    onExportDiagnostics: ((String) -> Unit)? = null
 ) {
     // No LaunchedEffect refresh here on purpose: probing the native
     // library, refreshing the output route, and re-probing source metadata
@@ -194,13 +208,20 @@ fun SoundEngineScreen(
                     onOpenDspEffects = onOpenDspEffects,
                     onOpenTempoPitch = onOpenTempoPitch,
                     onOpenVisualizer = onOpenVisualizer,
-                    onOpenAudioOutputSettings = onOpenAudioOutputSettings
+                    onOpenAudioOutputSettings = onOpenAudioOutputSettings,
+                    deviceAutoProfileEnabled = deviceAutoProfileEnabled,
+                    savedDeviceBuckets = savedDeviceBuckets,
+                    onToggleDeviceAutoProfile = onToggleDeviceAutoProfile,
+                    onSaveDeviceProfile = onSaveDeviceProfile,
+                    onApplyDeviceProfile = onApplyDeviceProfile,
+                    onDeleteDeviceProfile = onDeleteDeviceProfile
                 )
             } else {
                 AudioDiagnosticsContent(
                     diagnostics = diagnostics,
                     onRefresh = onRefreshDiagnostics,
-                    modifier = Modifier.testTag(ShyntaxTestTags.SOUND_ENGINE_PANEL_DIAGNOSTICS)
+                    modifier = Modifier.testTag(ShyntaxTestTags.SOUND_ENGINE_PANEL_DIAGNOSTICS),
+                    onExportDiagnostics = onExportDiagnostics
                 )
             }
         }
@@ -218,7 +239,13 @@ private fun SoundEngineControlsTab(
     onOpenDspEffects: () -> Unit,
     onOpenTempoPitch: () -> Unit,
     onOpenVisualizer: () -> Unit,
-    onOpenAudioOutputSettings: () -> Unit
+    onOpenAudioOutputSettings: () -> Unit,
+    deviceAutoProfileEnabled: Boolean = false,
+    savedDeviceBuckets: Set<AudioRouteBucket> = emptySet(),
+    onToggleDeviceAutoProfile: (Boolean) -> Unit = {},
+    onSaveDeviceProfile: (AudioRouteBucket) -> Unit = {},
+    onApplyDeviceProfile: (AudioRouteBucket) -> Unit = {},
+    onDeleteDeviceProfile: (AudioRouteBucket) -> Unit = {}
 ) {
     val context = LocalContext.current
     val process = diagnostics.process
@@ -404,6 +431,18 @@ private fun SoundEngineControlsTab(
         SoundEngineCard(title = "Analyzer PCM Hidup") {
             LivePcmMeterSection(analyzerPositionNote = process.analyzerPositionNote)
         }
+
+        // 5b. Auto-Profil Per Perangkat Output
+        DeviceAutoProfileCard(
+            activeBucket = AudioRouteBucket.fromRoute(diagnostics.output.route),
+            routeDisplayLabel = diagnostics.output.route.displayLabel,
+            autoSwitchEnabled = deviceAutoProfileEnabled,
+            savedBuckets = savedDeviceBuckets,
+            onToggleAutoSwitch = onToggleDeviceAutoProfile,
+            onSaveProfile = onSaveDeviceProfile,
+            onApplyProfile = onApplyDeviceProfile,
+            onDeleteProfile = onDeleteDeviceProfile
+        )
 
         // 6. Shortcuts
         SoundEngineCard(title = "Kontrol & Pengaturan") {
@@ -680,6 +719,189 @@ private fun SoundEngineCard(
         ) {
             ShyntaxSectionHeader(title)
             content()
+        }
+    }
+}
+
+@Composable
+private fun DeviceAutoProfileCard(
+    activeBucket: AudioRouteBucket,
+    routeDisplayLabel: String,
+    autoSwitchEnabled: Boolean,
+    savedBuckets: Set<AudioRouteBucket>,
+    onToggleAutoSwitch: (Boolean) -> Unit,
+    onSaveProfile: (AudioRouteBucket) -> Unit,
+    onApplyProfile: (AudioRouteBucket) -> Unit,
+    onDeleteProfile: (AudioRouteBucket) -> Unit
+) {
+    var statusMessage by remember { mutableStateOf("") }
+
+    SoundEngineCard(title = "Auto-Profil Perangkat Output") {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = "Ganti profil EQ/DSP otomatis",
+                    color = ShyntaxText,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "Rute aktif: ${activeBucket.label} ($routeDisplayLabel)",
+                    color = ShyntaxIce,
+                    fontSize = 12.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Switch(
+                checked = autoSwitchEnabled,
+                onCheckedChange = onToggleAutoSwitch
+            )
+        }
+
+        OutlinedButton(
+            onClick = {
+                onSaveProfile(activeBucket)
+                statusMessage = "Profil EQ & DSP saat ini disimpan untuk ${activeBucket.label}."
+            },
+            border = BorderStroke(1.dp, ShyntaxIce),
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = ShyntaxIce),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 44.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.Check,
+                contentDescription = null,
+                tint = ShyntaxIce,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = "Simpan Profil Saat Ini untuk ${activeBucket.label}",
+                color = ShyntaxIce,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        HorizontalDivider(color = ShyntaxBorder)
+
+        AudioRouteBucket.entries.forEach { bucket ->
+            val isSaved = bucket in savedBuckets
+            val isActive = bucket == activeBucket
+            val icon = when (bucket) {
+                AudioRouteBucket.SPEAKER -> Icons.Default.Speaker
+                AudioRouteBucket.WIRED -> Icons.Default.Headphones
+                AudioRouteBucket.BLUETOOTH -> Icons.Default.Bluetooth
+                AudioRouteBucket.USB_DAC -> Icons.Default.Usb
+            }
+            Surface(
+                color = if (isActive) ShyntaxSelectedFill else ShyntaxPanelRaised,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, if (isActive) ShyntaxIce else ShyntaxBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = if (isActive || isSaved) ShyntaxIce else ShyntaxMuted,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(1.dp)
+                    ) {
+                        Text(
+                            text = if (isActive) "${bucket.label} • Aktif" else bucket.label,
+                            color = if (isActive) ShyntaxIce else ShyntaxText,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = if (isSaved) "Profil tersimpan" else "Belum ada profil",
+                            color = if (isSaved) ShyntaxIce.copy(alpha = 0.85f) else ShyntaxMuted,
+                            fontSize = 11.sp
+                        )
+                    }
+                    if (isSaved) {
+                        Text(
+                            text = "Terapkan",
+                            color = ShyntaxIce,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(ShyntaxIce.copy(alpha = 0.14f))
+                                .clickable {
+                                    onApplyProfile(bucket)
+                                    statusMessage = "Profil ${bucket.label} diterapkan."
+                                }
+                                .padding(horizontal = 9.dp, vertical = 5.dp)
+                        )
+                        IconButton(
+                            onClick = {
+                                onDeleteProfile(bucket)
+                                statusMessage = "Profil ${bucket.label} dihapus."
+                            },
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Delete,
+                                contentDescription = "Hapus profil ${bucket.label}",
+                                tint = ShyntaxMuted,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = "Simpan",
+                            color = ShyntaxText,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(ShyntaxPanel)
+                                .border(1.dp, ShyntaxBorder, RoundedCornerShape(8.dp))
+                                .clickable {
+                                    onSaveProfile(bucket)
+                                    statusMessage = "Profil EQ & DSP disimpan untuk ${bucket.label}."
+                                }
+                                .padding(horizontal = 9.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        if (statusMessage.isNotBlank()) {
+            Text(
+                text = statusMessage,
+                color = ShyntaxIce,
+                fontSize = 11.sp
+            )
         }
     }
 }

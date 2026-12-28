@@ -14,6 +14,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -40,6 +42,7 @@ import androidx.compose.ui.unit.sp
  * - Clearly shows the source of each field (Edit manual / Tag berkas / MusicBrainz / Tebakan lokal)
  *   so local guesses never masquerade as embedded file tags.
  * - Saves manual edits to the app library cache (keyed by URI); never writes to original audio files.
+ * - Offers manual custom cover art selection stored privately in app storage.
  * - Offers a manual force re-lookup via MusicBrainz (sending only clean title + duration).
  */
 @Composable
@@ -50,7 +53,10 @@ fun TrackMetadataDialog(
     onlineLookupStatusMessage: String,
     onSaveManual: (title: String, artist: String, album: String) -> Unit,
     onForceOnlineLookup: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    hasManualCover: Boolean = false,
+    onPickManualCover: (() -> Unit)? = null,
+    onClearManualCover: (() -> Unit)? = null
 ) {
     var titleInput by remember(track.uri, track.title) { mutableStateOf(track.title) }
     var artistInput by remember(track.uri, track.artist) {
@@ -197,6 +203,69 @@ fun TrackMetadataDialog(
                         color = ShyntaxMuted,
                         fontSize = 11.sp
                     )
+                }
+
+                if (onPickManualCover != null) {
+                    Surface(
+                        color = ShyntaxPanelRaised,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, ShyntaxBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            ShyntaxSectionHeader("Sampul Album Manual")
+                            Text(
+                                text = if (hasManualCover) {
+                                    "Sampul manual aktif untuk lagu ini dan diprioritaskan di atas sampul bawaan berkas."
+                                } else {
+                                    "Pilih gambar dari galeri/berkas untuk mengganti sampul lagu tanpa mengubah berkas audio asli."
+                                },
+                                color = ShyntaxMuted,
+                                fontSize = 11.sp
+                            )
+                            OutlinedButton(
+                                onClick = onPickManualCover,
+                                border = BorderStroke(1.dp, ShyntaxIce),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = ShyntaxIce),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Image,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = if (hasManualCover) "Ganti Gambar Sampul" else "Pilih Gambar Sampul",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                            if (hasManualCover && onClearManualCover != null) {
+                                OutlinedButton(
+                                    onClick = onClearManualCover,
+                                    border = BorderStroke(1.dp, ShyntaxBorder),
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = ShyntaxMuted),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Delete,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        text = "Hapus Sampul Manual",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
 
                 Surface(

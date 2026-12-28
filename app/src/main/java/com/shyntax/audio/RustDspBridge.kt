@@ -158,7 +158,7 @@ data class RustDspParams(
             }
             val parametricBands = List(RustDspBridge.PARAMETRIC_BAND_COUNT) { index ->
                 RustParametricBand(
-                    filterType = RustFilterType.PEAKING,
+                    filterType = safe.parametricFilterTypes[index],
                     frequencyHz = safe.parametricFrequencies[index],
                     gainDb = safe.parametricGains[index],
                     q = safe.parametricQs[index]
