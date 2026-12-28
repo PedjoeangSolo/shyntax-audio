@@ -216,6 +216,9 @@ object BitPerfectUsbController {
     @Volatile
     private var lastAppliedUsbDeviceId: Int? = null
 
+    @Volatile
+    private var lastAppliedAudioAttributes: AndroidAudioAttributes? = null
+
     var runtimeSnapshot by mutableStateOf(BitPerfectRuntimeSnapshot.INITIAL)
         private set
 
@@ -415,6 +418,7 @@ object BitPerfectUsbController {
         }
 
         lastAppliedUsbDeviceId = usbDevice.id
+        lastAppliedAudioAttributes = androidAttrs
         val rateLabel = AudioCapabilityFormatter.formatRateHz(exactMatch.sampleRateHz)
         val encLabel = AudioCapabilityFormatter.encodingName(exactMatch.encoding)
         publish(
@@ -507,9 +511,10 @@ object BitPerfectUsbController {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
         val app = context.applicationContext ?: context
         val audioManager = app.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-        val attrs = defaultMusicAttributes()
+        val attrs = lastAppliedAudioAttributes ?: defaultMusicAttributes()
         val prevId = lastAppliedUsbDeviceId
         lastAppliedUsbDeviceId = null
+        lastAppliedAudioAttributes = null
         val outputs = runCatching { audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }
             .getOrDefault(emptyArray())
         for (dev in outputs) {

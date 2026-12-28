@@ -185,7 +185,7 @@ fun AudioOutputSettingsDialog(
                 ShyntaxSectionHeader("Mode Bit-Perfect USB (Android 14+)")
                 SettingSwitch(
                     title = "USB DAC Bit-Perfect (API 34+)",
-                    subtitle = "Melewati mixer AudioFlinger, EQ/DSP, resampler, ReplayGain, dan tempo/pitch saat USB DAC mendukung MIXER_BEHAVIOR_BIT_PERFECT.",
+                    description = "Melewati mixer AudioFlinger, EQ/DSP, resampler, ReplayGain, dan tempo/pitch saat USB DAC mendukung MIXER_BEHAVIOR_BIT_PERFECT.",
                     checked = bitPerfectEnabled
                 ) { next ->
                     bitPerfectEnabled = next

@@ -145,11 +145,19 @@ class BitPerfectOutputFormatProcessor(
     private val sourceBitDepthProvider: () -> Int? = { AudioOutputMonitor.loadedPlayerTrack?.sourceBitDepth }
 ) : BaseAudioProcessor() {
 
+    private var pendingSourceEncoding: Int = C.ENCODING_INVALID
+    private var pendingTargetEncoding: Int = C.ENCODING_INVALID
+    private var pendingExact24BitIn32: Boolean = true
+
     private var activeSourceEncoding: Int = C.ENCODING_INVALID
     private var activeTargetEncoding: Int = C.ENCODING_INVALID
     private var useExact24BitIn32: Boolean = true
 
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
+        pendingSourceEncoding = C.ENCODING_INVALID
+        pendingTargetEncoding = C.ENCODING_INVALID
+        pendingExact24BitIn32 = true
+
         val inEnc = inputAudioFormat.encoding
         if (inputAudioFormat.sampleRate <= 0 || inputAudioFormat.channelCount <= 0) {
             return AudioProcessor.AudioFormat.NOT_SET
@@ -172,15 +180,21 @@ class BitPerfectOutputFormatProcessor(
             return AudioProcessor.AudioFormat.NOT_SET
         }
 
-        activeSourceEncoding = inEnc
-        activeTargetEncoding = targetEnc
+        pendingSourceEncoding = inEnc
+        pendingTargetEncoding = targetEnc
         val depth = sourceBitDepthProvider()
-        useExact24BitIn32 = depth == null || depth <= 24
+        pendingExact24BitIn32 = depth == null || depth <= 24
         return AudioProcessor.AudioFormat(
             inputAudioFormat.sampleRate,
             inputAudioFormat.channelCount,
             targetEnc
         )
+    }
+
+    override fun onFlush() {
+        activeSourceEncoding = pendingSourceEncoding
+        activeTargetEncoding = pendingTargetEncoding
+        useExact24BitIn32 = pendingExact24BitIn32
     }
 
     override fun queueInput(inputBuffer: ByteBuffer) {
@@ -216,6 +230,9 @@ class BitPerfectOutputFormatProcessor(
     }
 
     override fun onReset() {
+        pendingSourceEncoding = C.ENCODING_INVALID
+        pendingTargetEncoding = C.ENCODING_INVALID
+        pendingExact24BitIn32 = true
         activeSourceEncoding = C.ENCODING_INVALID
         activeTargetEncoding = C.ENCODING_INVALID
         useExact24BitIn32 = true

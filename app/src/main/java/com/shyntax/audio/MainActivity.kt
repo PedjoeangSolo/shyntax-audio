@@ -415,6 +415,7 @@ class MainActivity : ComponentActivity() {
         val playbackPrefs = getSharedPreferences("shyntax_playback", MODE_PRIVATE)
         playbackSpeed = playbackPrefs.getFloat("speed", 1f).coerceIn(0.5f, 2f)
         pitchSemitones = playbackPrefs.getInt("pitch", 0).coerceIn(-12, 12)
+        BitPerfectUsbController.updatePlaybackParameters(playbackSpeed, pitchSemitones)
         val token = SessionToken(this, ComponentName(this, PlaybackService::class.java))
         controllerConnecting = true
         val future = MediaController.Builder(this, token).buildAsync()

@@ -202,6 +202,26 @@ class BitPerfectUsbTest {
         assertEquals(8, outBuf.remaining())
         assertEquals(s24 shl 8, outBuf.int)
         assertEquals((-s24) shl 8, outBuf.int)
+
+        // Gapless: configuring a subsequent 16-bit -> 24-bit format must not disturb draining of
+        // the active Float32 -> 32-bit stream until flush() is called.
+        val nextProc = BitPerfectOutputFormatProcessor(
+            targetEncodingResolver = { inEnc, _, _ ->
+                if (inEnc == C.ENCODING_PCM_FLOAT) C.ENCODING_PCM_32BIT else C.ENCODING_PCM_24BIT
+            },
+            sourceBitDepthProvider = { 24 }
+        )
+        nextProc.configure(floatFmt)
+        nextProc.flush()
+        val nextFmt = nextProc.configure(AudioProcessor.AudioFormat(44_100, 2, C.ENCODING_PCM_16BIT))
+        assertEquals(C.ENCODING_PCM_24BIT, nextFmt.encoding)
+        val drainIn = ByteBuffer.allocateDirect(8).order(ByteOrder.nativeOrder())
+        drainIn.putFloat(f).putFloat(-f).flip()
+        nextProc.queueInput(drainIn)
+        val drainOut = nextProc.output.order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(8, drainOut.remaining())
+        assertEquals(s24 shl 8, drainOut.int)
+        assertEquals((-s24) shl 8, drainOut.int)
     }
 
     @Test
