@@ -145,12 +145,17 @@ class AndroidProFeaturesTest {
         val parsedAutoEq = EqProfileCodec.importProfileText(autoEqRaw, AudioEffectSettings())
         assertNotNull(parsedAutoEq)
         val s = parsedAutoEq!!.settings
-        assertEquals(RustFilterType.LOW_SHELF, s.parametricFilterTypes[0])
-        assertEquals(RustFilterType.HIGH_SHELF, s.parametricFilterTypes[1])
-        assertEquals(RustFilterType.LOW_PASS, s.parametricFilterTypes[2])
-        assertEquals(RustFilterType.HIGH_PASS, s.parametricFilterTypes[3])
-        assertEquals(15000f, s.parametricFrequencies[2], 0.5f)
-        assertEquals(30f, s.parametricFrequencies[3], 0.5f)
+        // parseAutoEqParametric sorts selected filters ascending by frequency (30 -> 90 -> 8000 -> 15000 Hz)
+        assertEquals(RustFilterType.HIGH_PASS, s.parametricFilterTypes[0])
+        assertEquals(30f, s.parametricFrequencies[0], 0.5f)
+        assertEquals(RustFilterType.LOW_SHELF, s.parametricFilterTypes[1])
+        assertEquals(90f, s.parametricFrequencies[1], 0.5f)
+        assertEquals(4.0f, s.parametricGains[1], 0.01f)
+        assertEquals(RustFilterType.HIGH_SHELF, s.parametricFilterTypes[2])
+        assertEquals(8000f, s.parametricFrequencies[2], 0.5f)
+        assertEquals(-2.0f, s.parametricGains[2], 0.01f)
+        assertEquals(RustFilterType.LOW_PASS, s.parametricFilterTypes[3])
+        assertEquals(15000f, s.parametricFrequencies[3], 0.5f)
     }
 
     @Test
