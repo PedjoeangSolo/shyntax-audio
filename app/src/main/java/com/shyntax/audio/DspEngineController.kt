@@ -576,7 +576,7 @@ data class DspRuntimeStatus(
     val dspPanelStatusNote: String
         get() = when (effectiveMode) {
             EffectiveDspMode.NATIVE ->
-                "Mode Native (Rust) aktif: Bass Boost, Treble, Stereo Width, dan Loudness dinamis diproses oleh mesin Rust sebelum limiter (independen dari efek perangkat)."
+                "Mode Native (Rust) aktif: Bass Boost dinamis (gain menyesuaikan headroom bass agar mid tidak tertekan limiter), Treble, Stereo Width, dan Loudness dinamis diproses oleh mesin Rust sebelum limiter (independen dari efek perangkat)."
             EffectiveDspMode.BYPASS ->
                 "Mode Bypass aktif: seluruh efek DSP dilewati secara bit-exact."
             EffectiveDspMode.LEGACY ->

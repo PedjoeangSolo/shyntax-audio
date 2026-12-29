@@ -11,7 +11,9 @@
 //! 3. Equalizer: Graphic 31-band (`Q ≈ 4.3185`) OR Graphic 10-band (`Q = sqrt(2)`)
 //!    OR Parametric 5-band (Peaking / LowShelf / HighShelf / LowPass / HighPass)
 //! 4. Tone controls (independent of `eq_enabled`, matching DSP panel semantics):
-//!    - Bass Boost: RBJ LowShelf `100 Hz`, `Q = 1/sqrt(2)`, `0..100% -> 0..+9.0 dB`
+//!    - Bass Boost: dynamic RBJ LowShelf `100 Hz`, `Q = 1/sqrt(2)`, `0..100% -> 0..+9.0 dB`,
+//!      gain limited by low-band headroom (see `BASS_DYNAMIC_CEILING`) plus gentle
+//!      low-band harmonics for the withheld gain
 //!    - Treble: RBJ HighShelf `6300 Hz`, `Q = 1/sqrt(2)`, `-12..+12 dB`
 //!      (mirrors Legacy 2 kHz -> 20 kHz logarithmic ramp with midpoint at 6.32 kHz)
 //! 5. Dynamic Loudness: linked-channel RMS soft-knee downward compressor with
@@ -62,6 +64,12 @@ use crate::stereo::StereoProcessor;
 pub const BASS_SHELF_FREQ_HZ: f64 = 100.0;
 /// Maximum Bass Boost gain at 100% (`0..100%` maps linearly to `0..+9.0 dB`).
 pub const BASS_MAX_GAIN_DB: f64 = 9.0;
+/// Dynamic bass ceiling: shelf gain is reduced automatically so the low-band
+/// envelope stays near this level. Without it, boosting already-full-scale
+/// masters only drives the peak limiter (or downstream clipping), which ducks
+/// the mids while the bass peak cannot rise — perceived as "quieter, bass
+/// unchanged". Quiet bass still receives the full shelf gain.
+pub const BASS_DYNAMIC_CEILING: f64 = 0.80;
 /// Treble HighShelf midpoint frequency in Hz (`sqrt(2000 * 20000) ≈ 6325 Hz`).
 pub const TREBLE_SHELF_FREQ_HZ: f64 = 6_300.0;
 /// Butterworth shelf Q (`1 / sqrt(2)`) — maximally flat, zero resonant bump.
@@ -521,6 +529,10 @@ pub struct DspEngine {
     graphic10: [SmoothedFixedBand; GRAPHIC_10_BAND_COUNT],
     parametric: [SmoothedParametricBand; PARAMETRIC_BAND_COUNT],
     bass_shelf: SmoothedFixedBand,
+    bass_user_gain_db: f64,
+    bass_detector_coeffs: BiquadCoeffs,
+    bass_detector_states: [BiquadState; MAX_CHANNELS_USIZE],
+    bass_envelope: f64,
     treble_shelf: SmoothedFixedBand,
     loudness: DynamicLoudness,
     reverb: StereoReverb,
@@ -570,6 +582,16 @@ impl DspEngine {
             graphic10,
             parametric,
             bass_shelf,
+            bass_user_gain_db: 0.0,
+            bass_detector_coeffs: BiquadCoeffs::design(
+                FilterType::LowPass,
+                fs,
+                BASS_SHELF_FREQ_HZ,
+                TONE_SHELF_Q,
+                0.0,
+            ),
+            bass_detector_states: [BiquadState::default(); MAX_CHANNELS_USIZE],
+            bass_envelope: 0.0,
             treble_shelf,
             loudness: DynamicLoudness::new(fs),
             reverb: StereoReverb::new(fs),
@@ -723,8 +745,8 @@ impl DspEngine {
         }
 
         // Tone controls (DSP panel): active whenever master `enabled == true`, independent of `eq_enabled`.
-        self.bass_shelf
-            .set_target_gain_db((params.bass_boost as f64) * BASS_MAX_GAIN_DB);
+        self.bass_user_gain_db = (params.bass_boost as f64) * BASS_MAX_GAIN_DB;
+        self.bass_shelf.set_target_gain_db(self.bass_user_gain_db);
         self.treble_shelf
             .set_target_gain_db(params.treble_db as f64);
 
@@ -767,6 +789,11 @@ impl DspEngine {
         for band in &mut self.parametric {
             band.reset_and_snap(self.sample_rate);
         }
+        self.bass_envelope = 0.0;
+        for state in &mut self.bass_detector_states {
+            state.reset();
+        }
+        self.bass_shelf.set_target_gain_db(self.bass_user_gain_db);
         self.bass_shelf.reset_and_snap(self.sample_rate);
         self.treble_shelf.reset_and_snap(self.sample_rate);
         self.loudness.reset();
@@ -793,6 +820,7 @@ impl DspEngine {
     fn is_settled_neutral(&self) -> bool {
         if self.legacy_gain != 1.0_f32
             || !self.preamp_linear.is_settled_at(1.0)
+            || self.params.bass_boost != 0.0
             || !self.bass_shelf.is_bypassed()
             || !self.treble_shelf.is_bypassed()
             || !self.loudness.is_settled_neutral()
@@ -864,9 +892,45 @@ impl DspEngine {
             }
         }
 
-        // 4. Tone controls: Bass Boost (LowShelf 100 Hz) + Treble (HighShelf 6300 Hz).
+        // 4. Tone controls: dynamic Bass Boost (LowShelf 100 Hz, gain limited
+        // by low-band headroom) + Treble (HighShelf 6300 Hz).
+        let mut bass_harmonic_drive = 0.0_f64;
+        let mut bass_low = [0.0_f64; MAX_CHANNELS_USIZE];
+        if self.bass_user_gain_db > 0.0 {
+            let mut level = 0.0_f64;
+            for (ch, sample) in frame.iter().enumerate() {
+                let low = self.bass_detector_states[ch]
+                    .process_sample(&self.bass_detector_coeffs, *sample as f64);
+                bass_low[ch] = low;
+                level = level.max(low.abs());
+            }
+            // Fast attack (5 ms) so peaks are caught, slow release (200 ms)
+            // so gain does not pump with the bass waveform.
+            let tau = if level > self.bass_envelope { 0.005 } else { 0.200 };
+            let alpha = 1.0 - (-1.0 / (fs as f64 * tau)).exp();
+            self.bass_envelope += (level - self.bass_envelope) * alpha;
+            let allowed_db = if self.bass_envelope > 1.0e-6 {
+                (20.0 * (BASS_DYNAMIC_CEILING / self.bass_envelope).log10())
+                    .clamp(0.0, self.bass_user_gain_db)
+            } else {
+                self.bass_user_gain_db
+            };
+            self.bass_shelf.set_target_gain_db(allowed_db);
+            // Gain the headroom cap withheld returns as gentle low-band
+            // harmonics, so the slider keeps working on loud masters and
+            // small speakers hear the bass without higher peaks.
+            bass_harmonic_drive =
+                ((self.bass_user_gain_db - allowed_db) / BASS_MAX_GAIN_DB).clamp(0.0, 1.0);
+        }
         if !self.bass_shelf.is_bypassed() {
             self.bass_shelf.process_frame(fs, frame);
+        }
+        if bass_harmonic_drive > 0.0 {
+            for (ch, sample) in frame.iter_mut().enumerate() {
+                *sample = (*sample as f64
+                    + 0.15 * bass_harmonic_drive * (2.5 * bass_low[ch]).tanh())
+                    as f32;
+            }
         }
         if !self.treble_shelf.is_bypassed() {
             self.treble_shelf.process_frame(fs, frame);
@@ -1882,6 +1946,67 @@ mod tests {
     // =========================================================================
     // Stage A numerical verification tests (Bass, Treble, Loudness, Reverb, V2)
     // =========================================================================
+
+    #[test]
+    fn bass_boost_on_loud_master_does_not_duck_mids_or_stall() {
+        // Regression (beta.8 report): bass boost on a full-scale master made
+        // the music quieter with the bass unchanged, because +9 dB of shelf
+        // only drove the peak limiter, ducking the mids by ~5.7 dB.
+        let fs = 48_000_u32;
+        let n = fs as usize * 2;
+        let goertzel = |buf: &[f32], freq: f64| -> f64 {
+            let w = 2.0 * std::f64::consts::PI * freq / fs as f64;
+            let (mut re, mut im) = (0.0f64, 0.0f64);
+            for (i, s) in buf.iter().step_by(2).enumerate() {
+                re += *s as f64 * (w * i as f64).cos();
+                im -= *s as f64 * (w * i as f64).sin();
+            }
+            2.0 * (re * re + im * im).sqrt() / (buf.len() / 2) as f64
+        };
+        let measure = |bass: f32, limiter: bool| -> (f64, f64, f64, f64) {
+            let mut eng = DspEngine::create(fs as i32, 2).unwrap();
+            let mut p = DspParams::default();
+            p.bass_boost = bass;
+            p.limiter_enabled = limiter;
+            assert_eq!(eng.apply_params(&p), STATUS_OK);
+            let mut buf = vec![0.0f32; n * 2];
+            for i in 0..n {
+                let t = i as f64 / fs as f64;
+                let s = (0.7 * (2.0 * std::f64::consts::PI * 60.0 * t).sin()
+                    + 0.3 * (2.0 * std::f64::consts::PI * 1000.0 * t).sin())
+                    as f32;
+                buf[i * 2] = s;
+                buf[i * 2 + 1] = s;
+            }
+            assert_eq!(eng.process(&mut buf), STATUS_OK);
+            let tail = &buf[fs as usize * 2..];
+            let rms = (tail.iter().map(|s| (*s as f64).powi(2)).sum::<f64>()
+                / tail.len() as f64)
+                .sqrt();
+            let peak = tail.iter().fold(0.0f64, |m, s| m.max((*s as f64).abs()));
+            (rms, goertzel(tail, 60.0), goertzel(tail, 1000.0), peak)
+        };
+        let (rms0, bass0, mid0, _) = measure(0.0, true);
+        let (rms50, bass50, _, _) = measure(0.5, true);
+        let (rms100, bass100, mid100, peak100) = measure(1.0, true);
+        // Mids must not be ducked into "quieter music" (was -5.7 dB).
+        assert!(
+            20.0 * (mid100 / mid0).log10() > -2.5,
+            "mid ducked {:.2} dB",
+            20.0 * (mid100 / mid0).log10()
+        );
+        // Bass and overall loudness must actually rise, and the slider must
+        // keep differentiating 50% from 100% on a loud master.
+        assert!(bass100 > bass0 * 1.05, "bass {bass0} -> {bass100}");
+        assert!(bass100 > bass50, "slider stalled: {bass50} vs {bass100}");
+        assert!(rms100 > rms0 && rms100 > rms50);
+        assert!(peak100 <= 0.8913, "limiter ceiling exceeded: {peak100}");
+        // Limiter off: mids untouched, bass clearly up, peak bounded.
+        let (_, bass_off, mid_off, peak_off) = measure(1.0, false);
+        assert!((mid_off - 0.3).abs() < 0.01, "mid shifted: {mid_off}");
+        assert!(bass_off > 0.7 * 1.25, "bass off {bass_off}");
+        assert!(peak_off < 1.30, "peak off {peak_off}");
+    }
 
     #[test]
     fn bass_boost_frequency_response_is_monotonic_leaves_1khz_flat_and_zero_is_bit_exact() {
