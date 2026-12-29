@@ -81,6 +81,7 @@ internal val ShyntaxArtworkScrim: Color get() = ShyntaxThemeState.palette.artwor
  * Stable Compose test tags shared across production UI and unit/instrumented tests.
  */
 internal object ShyntaxTestTags {
+    const val BIT_PERFECT_SWITCH = "bit_perfect_switch"
     const val NOW_PLAYING_SCREEN = "now_playing_screen"
     const val NOW_PLAYING_STATUS_CARD = "now_playing_status_card"
     const val LIBRARY_SCREEN = "library_screen"

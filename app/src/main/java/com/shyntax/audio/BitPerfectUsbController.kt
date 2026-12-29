@@ -160,43 +160,58 @@ object BitPerfectMixerMatcher {
     }
 }
 
-/**
- * Persists the user's opt-in USB Bit-Perfect preference inside `shyntax_output`
- * (defaults to `false` because Android 14+ Bit-Perfect bypasses software volume control).
- */
-object BitPerfectSettingsStore {
-    const val KEY_BIT_PERFECT_USB = "bit_perfect_usb_enabled"
-    private const val KEY_PREV_DSP_MODE = "bit_perfect_prev_dsp_mode"
-
-    fun isEnabled(context: Context): Boolean {
-        return (context.applicationContext ?: context)
-            .getSharedPreferences(ResamplerSettingsStore.OUTPUT_PREFS, Context.MODE_PRIVATE)
-            .getBoolean(KEY_BIT_PERFECT_USB, false)
+/** Runtime overrides never replace the listener's saved settings, even across restarts. */
+internal data class PlaybackSettings(
+    val dspMode: DspProcessingMode,
+    val resampler: ResamplerSettings,
+    val speed: Float,
+    val pitch: Int
+) {
+    companion object {
+        fun load(context: Context, bitPerfect: Boolean = BitPerfectSettingsStore.isEnabled(context)): PlaybackSettings {
+            val resampler = ResamplerSettingsStore.load(context)
+            if (bitPerfect) {
+                return PlaybackSettings(DspProcessingMode.BYPASS, resampler.copy(mode = ResamplerMode.OFF), 1f, 0)
+            }
+            val prefs = context.getSharedPreferences("shyntax_playback", Context.MODE_PRIVATE)
+            return PlaybackSettings(
+                AudioEffectSettingsStore.loadDspMode(context),
+                resampler,
+                prefs.getFloat("speed", 1f).takeIf { it.isFinite() }?.coerceIn(0.5f, 2f) ?: 1f,
+                prefs.getInt("pitch", 0).coerceIn(-12, 12)
+            )
+        }
     }
+}
+
+object BitPerfectSettingsStore {
+    const val KEY_BIT_PERFECT_USB = "bit_perfect_usb_confirmed"
+    internal const val LEGACY_ENABLED = "bit_perfect_usb_enabled"
+    internal const val LEGACY_DSP = "bit_perfect_prev_dsp_mode"
+
+    private fun prefs(context: Context) =
+        context.getSharedPreferences(ResamplerSettingsStore.OUTPUT_PREFS, Context.MODE_PRIVATE)
+
+    // Beta.7 wrote Bypass into the user's preferences and kept only the former DSP mode.
+    // Recover it if available. Never carry an unconfirmed full-volume opt-in into beta.8.
+    fun migrateLegacy(context: Context) {
+        val output = prefs(context)
+        if (!output.contains(LEGACY_ENABLED) && !output.contains(LEGACY_DSP)) return
+        val previous = output.getString(LEGACY_DSP, null)
+        if (output.getBoolean(LEGACY_ENABLED, false) && previous != null &&
+            AudioEffectSettingsStore.loadDspMode(context) == DspProcessingMode.BYPASS
+        ) {
+            AudioEffectSettingsStore.saveDspMode(context, DspProcessingMode.fromStorageKey(previous))
+        }
+        output.edit().remove(LEGACY_ENABLED).remove(LEGACY_DSP).apply()
+    }
+
+    fun isEnabled(context: Context): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            prefs(context).getBoolean(KEY_BIT_PERFECT_USB, false)
 
     fun setEnabled(context: Context, enabled: Boolean) {
-        (context.applicationContext ?: context)
-            .getSharedPreferences(ResamplerSettingsStore.OUTPUT_PREFS, Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean(KEY_BIT_PERFECT_USB, enabled)
-            .apply()
-    }
-
-    fun savePreviousDspMode(context: Context, mode: DspProcessingMode) {
-        if (mode == DspProcessingMode.BYPASS) return
-        (context.applicationContext ?: context)
-            .getSharedPreferences(ResamplerSettingsStore.OUTPUT_PREFS, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_PREV_DSP_MODE, mode.storageKey)
-            .apply()
-    }
-
-    fun loadPreviousDspMode(context: Context): DspProcessingMode {
-        val raw = (context.applicationContext ?: context)
-            .getSharedPreferences(ResamplerSettingsStore.OUTPUT_PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_PREV_DSP_MODE, null)
-        return if (raw.isNullOrBlank()) DspProcessingMode.NATIVE
-        else DspProcessingMode.fromStorageKey(raw)
+        prefs(context).edit().putBoolean(KEY_BIT_PERFECT_USB, enabled).apply()
     }
 }
 
@@ -306,9 +321,9 @@ object BitPerfectUsbController {
     fun setEnabled(context: Context, enabled: Boolean) {
         val app = context.applicationContext ?: context
         appContext = app
-        enabledFlag = enabled
-        BitPerfectSettingsStore.setEnabled(app, enabled)
-        if (!enabled) {
+        enabledFlag = enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+        BitPerfectSettingsStore.setEnabled(app, enabledFlag)
+        if (!enabledFlag) {
             clearActivePreferredMixer(app)
             publish(BitPerfectRuntimeSnapshot.INITIAL)
         } else {
@@ -334,9 +349,11 @@ object BitPerfectUsbController {
     }
 
     fun isCurrentAppPathBitExact(context: Context): Boolean {
-        val dspMode = DspRuntimeState.currentStatus().requestedMode
+        val status = DspRuntimeState.currentStatus()
+        // A live resampler can be pending reconfiguration after switching to Bypass.
+        if (status.resampler.activeEngine != ActiveResamplerEngine.NONE) return false
         return BitPerfectMixerMatcher.isAppPathBitExact(
-            dspMode = dspMode,
+            dspMode = status.requestedMode,
             playbackSpeed = currentPlaybackSpeed,
             pitchSemitones = currentPitchSemitones
         )

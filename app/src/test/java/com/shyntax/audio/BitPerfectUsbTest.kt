@@ -225,15 +225,44 @@ class BitPerfectUsbTest {
     }
 
     @Test
+    fun bitPerfectKeepsSavedPlaybackSettingsAcrossRestartsAndRepeatedToggles() {
+        val manual = ResamplerSettings(ResamplerMode.MANUAL, 96_000, RustResamplerQuality.HIGH)
+        ResamplerSettingsStore.save(context, manual)
+        context.getSharedPreferences("shyntax_playback", Context.MODE_PRIVATE).edit()
+            .putFloat("speed", 1.25f).putInt("pitch", -3).apply()
+        for (mode in DspProcessingMode.entries) {
+            AudioEffectSettingsStore.saveDspMode(context, mode)
+            BitPerfectSettingsStore.setEnabled(context, true)
+            val forced = PlaybackSettings(DspProcessingMode.BYPASS, manual.copy(mode = ResamplerMode.OFF), 1f, 0)
+            assertEquals(forced, PlaybackSettings.load(context))
+            BitPerfectUsbController.initialize(context)
+            assertEquals(forced, PlaybackSettings.load(context))
+            assertEquals(manual, ResamplerSettingsStore.load(context))
+            assertEquals(mode, AudioEffectSettingsStore.loadDspMode(context))
+            BitPerfectUsbController.setEnabled(context, false)
+            assertEquals(PlaybackSettings(mode, manual, 1.25f, -3), PlaybackSettings.load(context))
+        }
+    }
+
+    @Test
+    fun beta7MigrationRecoversDspOnceWithoutGrantingVolumeConsent() {
+        val prefs = context.getSharedPreferences(ResamplerSettingsStore.OUTPUT_PREFS, Context.MODE_PRIVATE)
+        prefs.edit().putBoolean("bit_perfect_usb_enabled", true)
+            .putString("bit_perfect_prev_dsp_mode", "native").apply()
+        AudioEffectSettingsStore.saveDspMode(context, DspProcessingMode.BYPASS)
+        BitPerfectSettingsStore.migrateLegacy(context)
+        assertFalse(BitPerfectSettingsStore.isEnabled(context))
+        assertEquals(DspProcessingMode.NATIVE, PlaybackSettings.load(context).dspMode)
+        AudioEffectSettingsStore.saveDspMode(context, DspProcessingMode.BYPASS)
+        BitPerfectSettingsStore.migrateLegacy(context)
+        assertEquals(DspProcessingMode.BYPASS, PlaybackSettings.load(context).dspMode)
+    }
+
+    @Test
     fun bitPerfectSettingsStoreAndDiagnosticsReportStayHonest() {
         assertFalse(BitPerfectSettingsStore.isEnabled(context))
         BitPerfectSettingsStore.setEnabled(context, true)
         assertTrue(BitPerfectSettingsStore.isEnabled(context))
-
-        BitPerfectSettingsStore.savePreviousDspMode(context, DspProcessingMode.NATIVE)
-        // Saving BYPASS must never overwrite the remembered non-bypass mode
-        BitPerfectSettingsStore.savePreviousDspMode(context, DspProcessingMode.BYPASS)
-        assertEquals(DspProcessingMode.NATIVE, BitPerfectSettingsStore.loadPreviousDspMode(context))
 
         val bpSnap = BitPerfectRuntimeSnapshot(
             enabled = true,

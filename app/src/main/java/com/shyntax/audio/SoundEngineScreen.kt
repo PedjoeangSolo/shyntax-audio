@@ -258,7 +258,7 @@ private fun SoundEngineControlsTab(
     val dspStatus = process.dspStatus
     val resamplerStatus = dspStatus.resampler
 
-    var localResampler by remember(resamplerStatus.requestedSettings) {
+    var localResampler by remember(resamplerStatus.requestedSettings, bitPerfectUsbEnabled) {
         mutableStateOf(
             if (resamplerStatus.requestedSettings != ResamplerSettings.DEFAULT ||
                 resamplerStatus.configured
@@ -277,7 +277,13 @@ private fun SoundEngineControlsTab(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         // 1. Mode Pemrosesan (3 large clear cards)
-        SoundEngineCard(title = "Mode Pemrosesan") {
+        if (bitPerfectUsbEnabled) {
+            ShyntaxNoticeBanner(
+                title = "Bypass untuk Bit-Perfect USB",
+                message = "Matikan mode USB untuk memulihkan DSP, resampler, tempo dan pitch.",
+                isWarning = false
+            )
+        } else SoundEngineCard(title = "Mode Pemrosesan") {
             DspModeCardOption(
                 title = "Legacy",
                 description = "EQ & efek sesi bawaan Android dengan limiter dan resampler Kotlin PCM 16-bit.",
@@ -417,7 +423,7 @@ private fun SoundEngineControlsTab(
                 )
             }
             HorizontalDivider(color = ShyntaxBorder)
-            ResamplerControlsSection(
+            if (!bitPerfectUsbEnabled) ResamplerControlsSection(
                 settings = localResampler,
                 onSettingsChange = { next ->
                     val safe = next.normalized()
@@ -452,11 +458,9 @@ private fun SoundEngineControlsTab(
 
         // 5c. Mode Bit-Perfect USB (Android 14+ API 34+)
         if (onToggleBitPerfectUsb != null) {
-            BitPerfectUsbCard(
-                enabled = bitPerfectUsbEnabled,
-                snapshot = BitPerfectUsbController.runtimeSnapshot,
-                onToggle = onToggleBitPerfectUsb
-            )
+            SoundEngineCard(title = "USB DAC • Android 14+") {
+                BitPerfectUsbControls(bitPerfectUsbEnabled, onToggleBitPerfectUsb)
+            }
         }
 
         // 6. Shortcuts
@@ -916,65 +920,6 @@ private fun DeviceAutoProfileCard(
                 text = statusMessage,
                 color = ShyntaxIce,
                 fontSize = 11.sp
-            )
-        }
-    }
-}
-
-@Composable
-private fun BitPerfectUsbCard(
-    enabled: Boolean,
-    snapshot: BitPerfectRuntimeSnapshot,
-    onToggle: (Boolean) -> Unit
-) {
-    SoundEngineCard(title = "USB DAC Bit-Perfect (Android 14+)") {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 48.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(end = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                Text(
-                    text = "Mode Bit-Perfect USB (API 34+)",
-                    color = ShyntaxText,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Text(
-                    text = snapshot.state.label,
-                    color = when {
-                        snapshot.isActivelyBitPerfect -> ShyntaxIce
-                        enabled -> ShyntaxWarning
-                        else -> ShyntaxMuted
-                    },
-                    fontSize = 12.sp
-                )
-            }
-            Switch(
-                checked = enabled,
-                onCheckedChange = onToggle
-            )
-        }
-        snapshot.formatSummary?.let { fmt ->
-            ShyntaxInfoRow("Format terverifikasi", fmt, valueColor = ShyntaxIce)
-        }
-        Text(
-            text = snapshot.detailNote,
-            color = if (enabled && !snapshot.isActivelyBitPerfect) ShyntaxWarning else ShyntaxMuted,
-            fontSize = 12.sp
-        )
-        if (enabled) {
-            ShyntaxNoticeBanner(
-                title = "Kontrol volume fisik USB DAC",
-                message = "Saat MIXER_BEHAVIOR_BIT_PERFECT aktif, EQ/DSP, resampler, ReplayGain, dan volume software dilewati agar bit PCM utuh. Atur kekerasan suara lewat kontrol volume fisik USB DAC.",
-                isWarning = !snapshot.isActivelyBitPerfect
             )
         }
     }

@@ -6,12 +6,13 @@ plugins {
 android {
     namespace = "com.shyntax.audio"
     compileSdk = 35
+    ndkVersion = rootProject.file("scripts/ndk-version.txt").readText().trim()
     defaultConfig {
         applicationId = "com.shyntax.audio"
         minSdk = 26
         targetSdk = 35
-        versionCode = 27
-        versionName = "2.0.0-beta.7"
+        versionCode = 28
+        versionName = "2.0.0-beta.8"
         // Batch 1+2 automated tests (instrumented). Test-only setting; it
         // does not change the shipped app.
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -26,6 +27,9 @@ android {
         }
     }
     buildTypes {
+        getByName("debug") {
+            applicationIdSuffix = ".debug"
+        }
         getByName("release") {
             signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = false

@@ -23,9 +23,6 @@ CACHE_DIR="${PROJECTM_CACHE_DIR:-${REPO_ROOT}/.projectm-cache}"
 OUTPUT_DIR="${CACHE_DIR}/outputs"
 SOURCE_DIR="${CACHE_DIR}/projectm-src"
 STAMP_FILE="${OUTPUT_DIR}/.stamp"
-# Bump when build flags below change in a way the file hash cannot see
-# (the CI cache key already hashes this script and the JNI shim).
-STAMP_CONTENT="projectm=${PROJECTM_VERSION} api=${ANDROID_API} abis=${ABIS[*]} flags=v1"
 
 NDK_PATH="${1:-${NDK_PATH:-}}"
 if [ -z "${NDK_PATH}" ] || [ ! -d "${NDK_PATH}" ]; then
@@ -33,6 +30,10 @@ if [ -z "${NDK_PATH}" ] || [ ! -d "${NDK_PATH}" ]; then
   exit 1
 fi
 
+NDK_VERSION="$(awk '/^Pkg.Revision/ {print $3}' "${NDK_PATH}/source.properties")"
+# Bump when build flags below change in a way the file hash cannot see
+# (the CI cache key already hashes this script and the JNI shim).
+STAMP_CONTENT="projectm=${PROJECTM_VERSION} api=${ANDROID_API} abis=${ABIS[*]} ndk=${NDK_VERSION} flags=v2"
 HOST_OS="$(uname -s)"
 case "${HOST_OS}" in
   Linux) NDK_HOST_TAG="linux-x86_64" ;;

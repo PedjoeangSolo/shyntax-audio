@@ -8,7 +8,7 @@ set -euo pipefail
 
 MEDIA3_BRANCH="1.5.1"
 FFMPEG_BRANCH="release/6.0"
-NDK_VERSION="26.1.10909125"
+NDK_VERSION="$(cat "$(dirname "${BASH_SOURCE[0]}")/ndk-version.txt")"
 ANDROID_API="26"
 FFMPEG_CODECS="alac"
 
@@ -54,6 +54,10 @@ clone_with_retry() {
 
 patch_decoder_ffmpeg_min_sdk() {
   local gradle_file="${MEDIA3_SOURCE_DIR}/libraries/decoder_ffmpeg/build.gradle"
+  # Match the NDK used for the static FFmpeg libraries, not the AGP default.
+  if ! grep -Fq "android.ndkVersion = '${NDK_VERSION}'" "${gradle_file}"; then
+    echo "android.ndkVersion = '${NDK_VERSION}'" >> "${gradle_file}"
+  fi
   if ! grep -Fq "minSdkVersion ${ANDROID_API}" "${gradle_file}"; then
     # The app minSdk is 26. Match the Media3 FFmpeg native target to it;
     # API 21 can leave Android stdio symbols such as stderr unresolved.
@@ -139,6 +143,7 @@ PY
 # only saved after this script succeeds, so a hit with the marker and key paths
 # in place means the whole tree is ready. Anything else rebuilds from scratch.
 if [ "${CACHE_HIT}" = "true" ] && [ -f "${BUILT_MARKER}" ] \
+    && grep -Fxq "ndk=${NDK_VERSION}" "${BUILT_MARKER}" \
     && [ -f "${MEDIA3_SOURCE_DIR}/libraries/decoder_ffmpeg/build.gradle" ] \
     && [ -d "${MEDIA3_SOURCE_DIR}/libraries/decoder_ffmpeg/src/main/jni/ffmpeg" ]; then
   echo "Media3 FFmpeg cache hit; skipping clones and FFmpeg build"

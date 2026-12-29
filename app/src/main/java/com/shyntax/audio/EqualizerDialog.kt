@@ -153,6 +153,7 @@ fun EqualizerScreen(
     onCustomPresetApply: (List<Float>) -> Unit,
     onParametricApply: (List<Float>, List<Float>, List<Float>) -> Unit,
     initialTab: Int = 0,
+    bitPerfectUsbEnabled: Boolean = false,
     speed: Float,
     pitchSemitones: Int,
     onSpeedChange: (Float) -> Unit,
@@ -1376,6 +1377,12 @@ fun EqualizerScreen(
                         }
                     }
                 }
+            } else if (tab == 2 && bitPerfectUsbEnabled) {
+                ShyntaxNoticeBanner(
+                    title = "Tempo 1× • Pitch 0",
+                    message = "Matikan Bit-Perfect USB di Mesin Suara untuk memulihkan dan mengubah tempo serta pitch.",
+                    isWarning = false
+                )
             } else if (tab == 2) {
                 Box(
                     modifier = Modifier

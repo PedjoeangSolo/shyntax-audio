@@ -31,21 +31,18 @@ class PlaybackService : MediaSessionService() {
         AudioOutputMonitor.start(this)
         val initialSettings = AudioEffectSettingsStore.load(this)
         val initialLimiter = AudioEffectSettingsStore.loadLimiterEnabled(this)
-        val initialMode = AudioEffectSettingsStore.loadDspMode(this)
-        val initialResampler = ResamplerSettingsStore.load(this)
+        BitPerfectSettingsStore.migrateLegacy(this)
+        val playback = PlaybackSettings.load(this)
 
         val effects = AudioEffectsController(initialSettings)
         val coordinator = DspEngineCoordinator(
             effectsController = effects,
-            initialMode = initialMode,
+            initialMode = playback.dspMode,
             initialSettings = initialSettings,
             initialLimiterEnabled = initialLimiter,
-            initialResamplerSettings = initialResampler
+            initialResamplerSettings = playback.resampler
         )
-        val playbackPrefs = getSharedPreferences("shyntax_playback", MODE_PRIVATE)
-        val initialSpeed = playbackPrefs.getFloat("speed", 1f).coerceIn(0.5f, 2f)
-        val initialPitch = playbackPrefs.getInt("pitch", 0).coerceIn(-12, 12)
-        BitPerfectUsbController.updatePlaybackParameters(initialSpeed, initialPitch)
+        BitPerfectUsbController.updatePlaybackParameters(playback.speed, playback.pitch)
         BitPerfectUsbController.initialize(this)
         val resampler = ShyntaxResamplerProcessor(this, coordinator)
         val rustProcessor = RustDspAudioProcessor(coordinator)
