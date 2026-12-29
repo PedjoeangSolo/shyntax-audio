@@ -371,4 +371,129 @@ object EqProfileCodec {
             limiterEnabled = limiterEnabled
         )
     }
+
+    /**
+     * Cross-platform 1-file preset bundle (`.shyntax-preset`) carrying multiple EQ/PEQ
+     * profiles plus a SHA-256 payload digest for lossless Android <-> Windows sharing.
+     */
+    fun exportPresetBundleJson(
+        presets: List<Pair<String, AudioEffectSettings>>,
+        limiterEnabled: Boolean = true
+    ): String {
+        val entriesJson = presets.joinToString(",\n") { (name, settings) ->
+            exportProfileJson(name, settings, limiterEnabled)
+                .lines()
+                .joinToString("\n") { "    $it" }
+        }
+        val payload = "[\n$entriesJson\n  ]"
+        val digest = sha256Hex(payload)
+        return buildString {
+            append("{\n")
+            append("  \"format\": \"shyntax-preset-bundle-v1\",\n")
+            append("  \"version\": 1,\n")
+            append("  \"count\": ${presets.size},\n")
+            append("  \"sha256\": \"$digest\",\n")
+            append("  \"presets\": $payload\n")
+            append("}")
+        }
+    }
+
+    /**
+     * Imports a `.shyntax-preset` multi-preset bundle (or gracefully parses a single
+     * `shyntax-eq-v2` / AutoEQ profile as a 1-item list). Verifies `sha256` when present.
+     * Pure JVM implementation (no `org.json` dependency).
+     */
+    fun importPresetBundleJson(raw: String, base: AudioEffectSettings): List<ImportedEqProfile> {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val formatVal = Regex(""""format"\s*:\s*"([^"]+)"""").find(trimmed)?.groupValues?.get(1)
+        if (formatVal != "shyntax-preset-bundle-v1") {
+            return listOfNotNull(importProfileText(trimmed, base))
+        }
+        val presetsKeyIdx = trimmed.indexOf("\"presets\"")
+        if (presetsKeyIdx < 0) return emptyList()
+        val bracketStart = trimmed.indexOf('[', presetsKeyIdx)
+        if (bracketStart < 0) return emptyList()
+        val bracketEnd = findMatchingDelimiter(trimmed, bracketStart, '[', ']')
+        if (bracketEnd <= bracketStart) return emptyList()
+
+        val payload = trimmed.substring(bracketStart, bracketEnd + 1)
+        val expectedSha = Regex(""""sha256"\s*:\s*"([0-9a-fA-F]+)"""").find(trimmed)?.groupValues?.get(1)?.trim()
+        if (!expectedSha.isNullOrEmpty() && !sha256Hex(payload).equals(expectedSha, ignoreCase = true)) {
+            return emptyList()
+        }
+
+        val objects = splitTopLevelJsonObjects(payload)
+        val results = mutableListOf<ImportedEqProfile>()
+        for (objStr in objects) {
+            val parsed = parseProfileJson(objStr, base)
+            if (parsed != null) results.add(parsed)
+        }
+        return results
+    }
+
+    private fun findMatchingDelimiter(text: String, openIdx: Int, openCh: Char, closeCh: Char): Int {
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for (i in openIdx until text.length) {
+            val c = text[i]
+            if (inString) {
+                if (escaped) {
+                    escaped = false
+                } else if (c == '\\') {
+                    escaped = true
+                } else if (c == '"') {
+                    inString = false
+                }
+            } else {
+                when (c) {
+                    '"' -> inString = true
+                    openCh -> depth++
+                    closeCh -> {
+                        depth--
+                        if (depth == 0) return i
+                    }
+                }
+            }
+        }
+        return -1
+    }
+
+    private fun splitTopLevelJsonObjects(arrayText: String): List<String> {
+        val out = mutableListOf<String>()
+        var i = 0
+        var inString = false
+        var escaped = false
+        while (i < arrayText.length) {
+            val c = arrayText[i]
+            if (inString) {
+                if (escaped) {
+                    escaped = false
+                } else if (c == '\\') {
+                    escaped = true
+                } else if (c == '"') {
+                    inString = false
+                }
+                i++
+            } else if (c == '"') {
+                inString = true
+                i++
+            } else if (c == '{') {
+                val end = findMatchingDelimiter(arrayText, i, '{', '}')
+                if (end <= i) break
+                out.add(arrayText.substring(i, end + 1))
+                i = end + 1
+            } else {
+                i++
+            }
+        }
+        return out
+    }
+
+    internal fun sha256Hex(text: String): String {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        return md.digest(text.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(Locale.US, it) }
+    }
 }

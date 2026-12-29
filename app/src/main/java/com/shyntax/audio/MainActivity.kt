@@ -212,6 +212,11 @@ class MainActivity : ComponentActivity() {
     private var milkdropFailedPresetIds by mutableStateOf<Set<String>>(emptySet())
     private var featureSettings by mutableStateOf(ShyntaxFeatureSettings())
     private var currentReplayGainDb by mutableStateOf<Double?>(null)
+    private var currentReplayGainTags by mutableStateOf(ReplayGainTags.EMPTY)
+    private var sleepTimerState by mutableStateOf(SleepTimerState.OFF)
+    private var excludedFolders by mutableStateOf<Set<String>>(emptySet())
+    private var trackStats by mutableStateOf<Map<String, TrackPlayStat>>(emptyMap())
+    private var tagWriteStatus by mutableStateOf("")
     private var pausedByHeadset = false
     private var headsetReceiver: android.content.BroadcastReceiver? = null
     private var headsetDeviceCallback: android.media.AudioDeviceCallback? = null
@@ -384,6 +389,8 @@ class MainActivity : ComponentActivity() {
         BitPerfectUsbController.initialize(this)
         deviceAutoProfileEnabled = DeviceAudioProfileStore.isAutoSwitchEnabled(this)
         savedDeviceBuckets = DeviceAudioProfileStore.savedBuckets(this)
+        excludedFolders = FolderBlacklistStore.loadExcluded(this)
+        trackStats = TrackStatsAndRatingsStore.loadAll(this)
         AudioOutputMonitor.addRouteChangeListener(routeProfileListener)
         AudioOutputMonitor.start(this)
         refreshSourceMetadata()
@@ -447,19 +454,28 @@ class MainActivity : ComponentActivity() {
                     if (newPosition != position) position = newPosition
                     val newDuration = player.duration.takeIf { it > 0 } ?: 0L
                     if (newDuration != duration) duration = newDuration
-                    // Pudarsilang + replay gain dilewati saat Mode Bit-Perfect USB aktif agar bit PCM utuh.
+                    val now = System.currentTimeMillis()
+                    if (SleepTimerLogic.isExpired(sleepTimerState, now)) {
+                        if (player.isPlaying) player.pause()
+                        sleepTimerState = SleepTimerState.OFF
+                    }
+                    // Pudarsilang, ReplayGain, dan fade-out timer tidur dilewati saat Mode Bit-Perfect USB aktif agar bit PCM utuh.
                     val targetVolume = if (bitPerfectUsbEnabled && BitPerfectUsbController.currentSnapshot().isActivelyBitPerfect) {
                         1f
                     } else {
                         val fadeVolume = ShyntaxFeatureLogic.crossfadeVolume(
                             position, duration, featureSettings.crossfadeSeconds
                         )
-                        val gainVolume = if (featureSettings.replayGainEnabled) {
+                        val rgConfig = ReplayGainSettingsStore.load(this@MainActivity)
+                        val gainVolume = if (rgConfig.mode != ReplayGainMode.OFF) {
+                            ReplayGainTagParser.computeLinearVolume(currentReplayGainTags, rgConfig)
+                        } else if (featureSettings.replayGainEnabled) {
                             ShyntaxFeatureLogic.replayGainVolume(currentReplayGainDb)
                         } else {
                             1f
                         }
-                        (fadeVolume * gainVolume).coerceIn(0f, 1f)
+                        val sleepFade = SleepTimerLogic.fadeOutVolumeMultiplier(sleepTimerState, now)
+                        (fadeVolume * gainVolume * sleepFade).coerceIn(0f, 1f)
                     }
                     if (kotlin.math.abs(player.volume - targetVolume) > 0.001f) {
                         player.volume = targetVolume
@@ -470,7 +486,6 @@ class MainActivity : ComponentActivity() {
                         player.seekTo(loopStart)
                         position = loopStart
                     }
-                    val now = System.currentTimeMillis()
                     if (player.isPlaying && now - lastPersistAt >= 5000L) {
                         persistLastPlayback(player)
                         lastPersistAt = now
@@ -830,6 +845,41 @@ class MainActivity : ComponentActivity() {
                         bitPerfectUsbEnabled = bitPerfectUsbEnabled,
                         onToggleBitPerfectUsb = { enabled ->
                             updateBitPerfectUsbEnabled(enabled)
+                        },
+                        sleepTimerState = sleepTimerState,
+                        onSleepTimerStateChange = { next ->
+                            sleepTimerState = next
+                        },
+                        onSaveLyricsOffset = { shifted ->
+                            lyricsText = shifted
+                            tracks.getOrNull(currentTrackIndex)?.uri?.toString()?.let { key ->
+                                getSharedPreferences("shyntax_lyrics", MODE_PRIVATE).edit()
+                                    .putString(key, shifted).apply()
+                            }
+                            lyricsOnlineStatus = "Offset lirik disimpan."
+                        },
+                        onWriteFileTags = { uri, editableTags ->
+                            tagWriteStatus = "Menulis tag berkas…"
+                            lifecycleScope.launch(Dispatchers.IO) {
+                                val res = AudioTagEditor.writeTagsToUri(this@MainActivity, uri, editableTags)
+                                withContext(Dispatchers.Main) {
+                                    tagWriteStatus = when (res) {
+                                        is TagWriteResult.Success -> "Tag ${res.formatLabel} berhasil ditulis ke berkas."
+                                        is TagWriteResult.Unsupported -> res.reason
+                                        is TagWriteResult.Failure -> res.reason
+                                    }
+                                }
+                            }
+                        },
+                        tagWriteStatus = tagWriteStatus,
+                        trackStats = trackStats,
+                        onSetTrackRating = { uriKey, rating ->
+                            trackStats = TrackStatsAndRatingsStore.setRating(this, uriKey, rating)
+                        },
+                        excludedFolders = excludedFolders,
+                        onUpdateExcludedFolders = { updated ->
+                            excludedFolders = updated
+                            FolderBlacklistStore.saveExcluded(this, updated)
                         }
                     )
                 )
@@ -1215,6 +1265,12 @@ class MainActivity : ComponentActivity() {
                 }
             }
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                if (sleepTimerState.mode == SleepTimerMode.END_OF_TRACK &&
+                    reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO
+                ) {
+                    player.pause()
+                    sleepTimerState = SleepTimerState.OFF
+                }
                 val queueIndex = player.currentMediaItemIndex.coerceAtLeast(0)
                 currentTrackIndex = playbackQueue.getOrNull(queueIndex)
                     ?.let { queueTrack -> tracks.indexOfFirst { it.uri == queueTrack.uri } }
@@ -2489,6 +2545,8 @@ class MainActivity : ComponentActivity() {
             .putString("recent_track_uris", array.toString())
             .putString("track_play_counts", countsObj.toString())
             .apply()
+        val trackDur = tracks.firstOrNull { it.uri == uri }?.durationMs ?: 0L
+        trackStats = TrackStatsAndRatingsStore.recordPlay(this, value, trackDur)
     }
 
     private fun playTrack(index: Int) {
@@ -2511,6 +2569,7 @@ class MainActivity : ComponentActivity() {
         currentTrackIndex = if (globalIndex in tracks.indices) globalIndex else startIndex
         val startTrack = queue[startIndex]
         recordPlayedTrack(startTrack.uri)
+        readReplayGain(startTrack.uri)
         loadLyricsForCurrentTrack()
         loadArtwork(startTrack)
         scheduleOnlineEnrichment(priorityUri = startTrack.uri.toString())
@@ -2533,19 +2592,14 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 
-    /** Baca tag REPLAYGAIN_TRACK_GAIN dari awal berkas (ID3/Vorbis mentah). */
+    /** Baca tag REPLAYGAIN / R128 lengkap (FLAC/Ogg/Opus/MP3 ID3v2/MP4). */
     private fun readReplayGain(uri: Uri) {
         lifecycleScope.launch(Dispatchers.IO) {
-            val gain = runCatching {
-                contentResolver.openInputStream(uri)?.use { input ->
-                    val buffer = ByteArray(256 * 1024)
-                    val read = input.read(buffer)
-                    if (read <= 0) null else ShyntaxFeatureLogic.replayGainDbFromTagText(
-                        String(buffer, 0, read, Charsets.ISO_8859_1)
-                    )
-                }
-            }.getOrNull()
-            withContext(Dispatchers.Main) { currentReplayGainDb = gain }
+            val tags = ReplayGainTagParser.parseFromUri(this@MainActivity, uri)
+            withContext(Dispatchers.Main) {
+                currentReplayGainTags = tags
+                currentReplayGainDb = tags.trackGainDb ?: tags.albumGainDb
+            }
         }
     }
 
@@ -2678,7 +2732,16 @@ private data class AudioProFeatures(
     val onPickManualCover: (String) -> Unit,
     val onClearManualCover: (String) -> Unit,
     val bitPerfectUsbEnabled: Boolean,
-    val onToggleBitPerfectUsb: (Boolean) -> Unit
+    val onToggleBitPerfectUsb: (Boolean) -> Unit,
+    val sleepTimerState: SleepTimerState,
+    val onSleepTimerStateChange: (SleepTimerState) -> Unit,
+    val onSaveLyricsOffset: (String) -> Unit,
+    val onWriteFileTags: (Uri, EditableTrackTags) -> Unit,
+    val tagWriteStatus: String,
+    val trackStats: Map<String, TrackPlayStat>,
+    val onSetTrackRating: (String, Int) -> Unit,
+    val excludedFolders: Set<String>,
+    val onUpdateExcludedFolders: (Set<String>) -> Unit
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -2894,22 +2957,20 @@ private fun AudioHome(
         if (duration <= 0L) miniSeeking = false
     }
     var showSleepTimer by remember { mutableStateOf(false) }
-    var sleepTimerEndMs by remember { mutableLongStateOf(0L) }
-    val currentPlaying by rememberUpdatedState(playing)
-    val currentOnPlayPause by rememberUpdatedState(onPlayPause)
-    LaunchedEffect(sleepTimerEndMs) {
-        if (sleepTimerEndMs > 0L) {
-            delay((sleepTimerEndMs - System.currentTimeMillis()).coerceAtLeast(0L))
-            if (sleepTimerEndMs > 0L && currentPlaying) currentOnPlayPause()
-            sleepTimerEndMs = 0L
-        }
+    var showSmartPlaylists by remember { mutableStateOf(false) }
+    var showFolderBrowser by remember { mutableStateOf(false) }
+    val sleepTimerEndMs = when (proFeatures.sleepTimerState.mode) {
+        SleepTimerMode.COUNTDOWN -> proFeatures.sleepTimerState.endTimeMs
+        SleepTimerMode.END_OF_TRACK -> 1L
+        SleepTimerMode.OFF -> 0L
     }
 
-    val visibleTracks = remember(tracks, recentTrackUris, trackPlayCounts, tab, groupFilter, favoritesOnly, query, sortBy, searchCategory) {
+    val visibleTracks = remember(tracks, recentTrackUris, trackPlayCounts, tab, groupFilter, favoritesOnly, query, sortBy, searchCategory, proFeatures.excludedFolders) {
         val recentPositions = recentTrackUris.withIndex().associate { it.value to it.index }
         val normalizedQuery = query.lowercase()
         val filtered = tracks.withIndex().filter { (_, track) ->
-            (!favoritesOnly || track.isFavorite) &&
+            !FolderBlacklistStore.isPathExcluded(track.folderPath.ifBlank { track.folderName }, proFeatures.excludedFolders) &&
+                (!favoritesOnly || track.isFavorite) &&
                 (tab != "Riwayat" || recentPositions.containsKey(track.uri.toString())) &&
                 (tab != "Top" || (trackPlayCounts[track.uri.toString()] ?: 0) > 0) &&
                 (groupFilter == null || when (tab) {
@@ -2941,11 +3002,15 @@ private fun AudioHome(
     else ""
 
     if (showLyricsControls) {
+        val currentPlayingTrack = tracks.getOrNull(playingTrackIndex)
         LyricsDialog(
             lyrics = lyricsText, positionMs = position, artwork = artwork,
             onImportLyrics = onImportLyrics, onSeek = onSeek,
             onlineStatus = lyricsOnlineStatus, onFetchOnline = onFetchOnlineLyrics,
-            onDismiss = { onShowLyricsControls(false) }
+            onDismiss = { onShowLyricsControls(false) },
+            trackTitle = currentPlayingTrack?.title ?: title,
+            trackArtist = currentPlayingTrack?.artist ?: "",
+            onSaveLyricsOffset = proFeatures.onSaveLyricsOffset
         )
     }
     // DSP controls now live as a tab inside the Equalizer dialog: opening "DSP"
@@ -3014,7 +3079,9 @@ private fun AudioHome(
             onDismiss = onDismissTrackMetadata,
             hasManualCover = proFeatures.hasManualCover(trackUriKey),
             onPickManualCover = { proFeatures.onPickManualCover(trackUriKey) },
-            onClearManualCover = { proFeatures.onClearManualCover(trackUriKey) }
+            onClearManualCover = { proFeatures.onClearManualCover(trackUriKey) },
+            onWriteFileTags = { tags -> proFeatures.onWriteFileTags(metadataDialogTrack.uri, tags) },
+            tagWriteStatusMessage = proFeatures.tagWriteStatus
         )
     }
     if (showSettings) {
@@ -3056,38 +3123,40 @@ private fun AudioHome(
             onScan = { showSettings = false; onScan() },
             onChooseMusicFolder = { showSettings = false; onChooseMusicFolder() },
             onImport = { showSettings = false; onImport() },
-            onOpenBackup = { showSettings = false; onShowBackupDialog(true) }
+            onOpenBackup = { showSettings = false; onShowBackupDialog(true) },
+            onOpenSmartPlaylists = { showSettings = false; showSmartPlaylists = true },
+            onOpenFolderBrowser = { showSettings = false; showFolderBrowser = true }
         )
     }
     if (showSleepTimer) {
-        AlertDialog(
-            onDismissRequest = { showSleepTimer = false },
-            containerColor = Panel,
-            title = { Text("Timer Tidur", color = ShyntaxText) },
-            text = {
-                Column {
-                    Text(
-                        if (sleepTimerEndMs > 0L) "Timer sedang aktif. Pemutaran akan berhenti otomatis saat waktu habis."
-                        else "Pilih durasi. Pemutaran akan berhenti otomatis saat waktu habis.",
-                        color = MutedText, fontSize = 12.sp
-                    )
-                    Spacer(Modifier.height(10.dp))
-                    listOf(15, 30, 45, 60).forEach { minutes ->
-                        TextButton(onClick = {
-                            sleepTimerEndMs = System.currentTimeMillis() + minutes * 60_000L
-                            showSleepTimer = false
-                        }) { Text("$minutes menit", color = Ice) }
-                    }
-                    if (sleepTimerEndMs > 0L) {
-                        TextButton(onClick = { sleepTimerEndMs = 0L; showSleepTimer = false }) {
-                            Text("Matikan timer", color = ShyntaxDanger)
-                        }
-                    }
-                }
+        SleepTimerProDialog(
+            state = proFeatures.sleepTimerState,
+            nowMs = System.currentTimeMillis(),
+            onSetState = proFeatures.onSleepTimerStateChange,
+            onDismiss = { showSleepTimer = false }
+        )
+    }
+    if (showSmartPlaylists) {
+        SmartPlaylistsAndStatsDialog(
+            tracks = tracks,
+            stats = proFeatures.trackStats,
+            currentTrack = tracks.getOrNull(playingTrackIndex),
+            onPlayTrackList = { list, idx -> onPlayQueue(list, idx); showLibraryChoice = false },
+            onSetRating = proFeatures.onSetTrackRating,
+            onDismiss = { showSmartPlaylists = false }
+        )
+    }
+    if (showFolderBrowser) {
+        FolderBrowserAndFilterDialog(
+            allTracks = tracks,
+            excludedRules = proFeatures.excludedFolders,
+            onUpdateExcludedRules = proFeatures.onUpdateExcludedFolders,
+            onPlayTrack = { track, list ->
+                val idx = list.indexOfFirst { it.uri == track.uri }.coerceAtLeast(0)
+                onPlayQueue(list, idx)
+                showLibraryChoice = false
             },
-            confirmButton = {
-                TextButton(onClick = { showSleepTimer = false }) { Text("Tutup", color = Ice) }
-            }
+            onDismiss = { showFolderBrowser = false }
         )
     }
     if (showEqualizer) {
@@ -5047,7 +5116,9 @@ private fun ShyntaxSettingsDialog(
     onScan: () -> Unit,
     onChooseMusicFolder: () -> Unit,
     onImport: () -> Unit,
-    onOpenBackup: () -> Unit
+    onOpenBackup: () -> Unit,
+    onOpenSmartPlaylists: () -> Unit = {},
+    onOpenFolderBrowser: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var expanded by remember { mutableStateOf<String?>(null) }
@@ -5138,19 +5209,24 @@ private fun ShyntaxSettingsDialog(
                         )
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
-                                "Replay gain dari tag lagu",
+                                "Replay gain dari tag lagu (Track/Album)",
                                 color = ShyntaxText, fontSize = 13.sp, modifier = Modifier.weight(1f)
                             )
                             Switch(
                                 checked = featureSettings.replayGainEnabled,
-                                onCheckedChange = {
-                                    onFeatureSettings(featureSettings.copy(replayGainEnabled = it))
+                                onCheckedChange = { enabled ->
+                                    onFeatureSettings(featureSettings.copy(replayGainEnabled = enabled))
+                                    val rg = ReplayGainSettingsStore.load(context)
+                                    ReplayGainSettingsStore.save(
+                                        context,
+                                        rg.copy(mode = if (enabled) (if (rg.mode == ReplayGainMode.OFF) ReplayGainMode.TRACK else rg.mode) else ReplayGainMode.OFF)
+                                    )
                                 }
                             )
                         }
-                        ShyntaxActionRow(Icons.Default.Tune, "Equalizer", "EQ grafis/parametrik dan preset", onOpenEqualizer)
+                        ShyntaxActionRow(Icons.Default.Tune, "Equalizer", "EQ grafis/parametrik, Auto-Preamp & AutoEQ", onOpenEqualizer)
                         ShyntaxActionRow(Icons.Default.GraphicEq, "Mesin Suara & DSP", "Mode Native/Legacy, limiter, resampler", onOpenSoundEngine)
-                        ShyntaxActionRow(Icons.Default.Headphones, "Output Audio", "Rute dan preferensi output", onOpenAudioOutput)
+                        ShyntaxActionRow(Icons.Default.Headphones, "Output Audio", "Bit-Perfect USB, Anti-Pop, ReplayGain Pro & resampler", onOpenAudioOutput)
                     }
                 }
 
@@ -5269,13 +5345,15 @@ private fun ShyntaxSettingsDialog(
 
                 SettingsMenuRow(
                     Icons.Default.Folder, "Pustaka",
-                    "Pindai ulang, folder musik, daftar, pilihan antrean",
+                    "Pindai ulang, folder bertingkat, filter folder, smart playlist",
                     expanded == "pustaka"
                 ) { toggle("pustaka") }
                 if (expanded == "pustaka") {
                     Column(Modifier.padding(start = 52.dp, bottom = 8.dp)) {
                         ShyntaxActionRow(Icons.Default.Refresh, "Pindai Ulang", "Pindai ulang folder musik", onScan)
                         ShyntaxActionRow(Icons.Default.FolderOpen, "Folder Musik", "Pilih folder yang boleh dipindai", onChooseMusicFolder)
+                        ShyntaxActionRow(Icons.Default.Folder, "Browser & Filter Folder", "Jelajah hierarki folder & kecualikan WhatsApp/Rekaman", onOpenFolderBrowser)
+                        ShyntaxActionRow(Icons.Default.Star, "Smart Playlist & Statistik", "Hi-Res/Lossless, Sering Diputar, Rating & Jam Dengar", onOpenSmartPlaylists)
                         ShyntaxActionRow(Icons.Default.QueueMusic, "Daftar Pustaka & Antrean", "Semua lagu, album, artis, folder, daftar putar", onOpenLibrary)
                         ShyntaxActionRow(Icons.Default.Add, "Tambah Lagu", "Impor berkas audio manual", onImport)
                     }
@@ -5313,7 +5391,7 @@ private fun ShyntaxSettingsDialog(
                             )
                         }
                         Text(
-                            "Tombol headset mengikuti kontrol media Android (MediaSession).",
+                            "Tombol headset mengikuti kontrol media Android (MediaLibrarySession / AVRCP).",
                             color = MutedText, fontSize = 12.sp
                         )
                     }
@@ -5334,15 +5412,18 @@ private fun ShyntaxSettingsDialog(
 
                 SettingsMenuRow(
                     Icons.Default.MoreHoriz, "Lain-lain",
-                    "Scrobbling, Android Auto, oprekan lainnya",
-                    expanded == "lain", soon = true
+                    "Android Auto, timer tidur pro, lirik, diagnostik",
+                    expanded == "lain"
                 ) { toggle("lain") }
                 if (expanded == "lain") {
                     Column(Modifier.padding(start = 52.dp, bottom = 8.dp)) {
+                        Text(
+                            "Android Auto & Wear OS: Aktif (MediaLibraryService mengekspos Lagu, Favorit, Hi-Res, Album, Artis, Playlist & Pencarian).",
+                            color = Ice, fontSize = 11.5.sp, modifier = Modifier.padding(vertical = 4.dp)
+                        )
                         SoonRow("Scrobbling")
-                        SoonRow("Android Auto")
-                        ShyntaxActionRow(Icons.Default.Timer, "Timer Tidur", "Hentikan pemutaran otomatis", onSleepTimer)
-                        ShyntaxActionRow(Icons.Default.Lyrics, "Lirik", "Lirik lagu yang diputar", onOpenLyrics)
+                        ShyntaxActionRow(Icons.Default.Timer, "Timer Tidur Pro", "Preset cepat, akhir lagu & fade-out halus", onSleepTimer)
+                        ShyntaxActionRow(Icons.Default.Lyrics, "Lirik", "Lirik layar penuh, tap-to-seek & offset ±0.1s", onOpenLyrics)
                         ShyntaxActionRow(Icons.Default.Info, "Diagnostik Audio", "Sumber, proses DSP, rute output", onOpenDiagnostics)
                     }
                 }

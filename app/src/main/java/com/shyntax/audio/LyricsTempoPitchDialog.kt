@@ -30,6 +30,20 @@ fun parseLrcOffsetMs(raw: String): Long {
     return (match.groupValues[1].toLongOrNull() ?: 0L).coerceIn(-60_000L, 60_000L)
 }
 
+/**
+ * Writes or replaces `[offset:<ms>]` inside an LRC document while leaving every timed lyric line intact.
+ */
+fun applyLrcOffset(raw: String, offsetMs: Long): String {
+    val clamped = offsetMs.coerceIn(-60_000L, 60_000L)
+    val offsetTagRegex = Regex("""(?im)^\[offset:\s*[+-]?\d+\s*]\r?\n?""")
+    val stripped = offsetTagRegex.replace(raw, "")
+    return if (clamped == 0L) {
+        stripped
+    } else {
+        "[offset:$clamped]\n$stripped"
+    }
+}
+
 fun parseLyrics(raw: String): List<LyricLine> {
     val timestamp = Regex("""\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?]""")
     val metadataTag = Regex("""^\[[a-zA-Z]+:.*]$""")
@@ -107,8 +121,8 @@ private fun artworkTint(bitmap: Bitmap?, isDark: Boolean): Color {
 /**
  * Full-screen Spotify-style lyrics: large bold lines over an artwork-tinted
  * backdrop, the line being sung at full strength, the rest dimmed, auto-scrolling
- * with playback. Tapping a timestamped line seeks to it. Includes live sync
- * offset controls (-0.5s / +0.5s / Reset) and automatic [offset:ms] LRC support.
+ * with playback. Tapping a timestamped line seeks to it. Includes fine sync
+ * offset controls (-0.5s / -0.1s / +0.1s / +0.5s / Reset) and Save Offset to LRC.
  */
 @Composable
 fun LyricsDialog(
@@ -119,11 +133,16 @@ fun LyricsDialog(
     onSeek: (Long) -> Unit,
     onlineStatus: String,
     onFetchOnline: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    trackTitle: String = "",
+    trackArtist: String = "",
+    onSaveLyricsOffset: ((String) -> Unit)? = null
 ) {
     val lines = remember(lyrics) { parseLyrics(lyrics) }
     val synced = lines.any { it.timeMs != null }
-    var offsetMs by remember(lyrics) { mutableLongStateOf(parseLrcOffsetMs(lyrics)) }
+    val savedOffsetMs = remember(lyrics) { parseLrcOffsetMs(lyrics) }
+    var offsetMs by remember(lyrics) { mutableLongStateOf(savedOffsetMs) }
+    var offsetSavedNotice by remember(lyrics) { mutableStateOf("") }
     val effectivePosMs = (positionMs + offsetMs).coerceAtLeast(0L)
     val activeIndex = if (synced) lines.indexOfLast { it.timeMs != null && it.timeMs <= effectivePosMs } else -1
     val isDark = ShyntaxThemeState.palette.isDark
@@ -144,11 +163,18 @@ fun LyricsDialog(
                 Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    "Lirik", color = ShyntaxText, fontSize = 17.sp, fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(start = 12.dp)
-                )
-                Spacer(Modifier.weight(1f))
+                Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                    Text(
+                        trackTitle.ifBlank { "Lirik" },
+                        color = ShyntaxText,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                    if (trackArtist.isNotBlank()) {
+                        Text(trackArtist, color = ShyntaxMuted, fontSize = 12.sp, maxLines = 1)
+                    }
+                }
                 IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, "Tutup", tint = ShyntaxText) }
             }
             Row(
@@ -161,37 +187,54 @@ fun LyricsDialog(
             if (synced) {
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Sinkron:", color = ShyntaxMuted, fontSize = 12.sp)
                     OutlinedButton(
-                        onClick = { offsetMs = (offsetMs - 500L).coerceAtLeast(-30_000L) },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
-                    ) { Text("-0.5s", fontSize = 12.sp) }
+                        onClick = { offsetMs = (offsetMs - 500L).coerceAtLeast(-30_000L); offsetSavedNotice = "" },
+                        contentPadding = PaddingValues(horizontal = 7.dp, vertical = 2.dp)
+                    ) { Text("-0.5s", fontSize = 11.sp) }
+                    OutlinedButton(
+                        onClick = { offsetMs = (offsetMs - 100L).coerceAtLeast(-30_000L); offsetSavedNotice = "" },
+                        contentPadding = PaddingValues(horizontal = 7.dp, vertical = 2.dp)
+                    ) { Text("-0.1s", fontSize = 11.sp) }
                     Text(
                         String.format(java.util.Locale.US, "%+.1fs", offsetMs / 1000.0),
                         color = if (offsetMs != 0L) ShyntaxIce else ShyntaxText,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.Bold
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 4.dp)
                     )
                     OutlinedButton(
-                        onClick = { offsetMs = (offsetMs + 500L).coerceAtMost(30_000L) },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
-                    ) { Text("+0.5s", fontSize = 12.sp) }
-                    if (offsetMs != 0L) {
+                        onClick = { offsetMs = (offsetMs + 100L).coerceAtMost(30_000L); offsetSavedNotice = "" },
+                        contentPadding = PaddingValues(horizontal = 7.dp, vertical = 2.dp)
+                    ) { Text("+0.1s", fontSize = 11.sp) }
+                    OutlinedButton(
+                        onClick = { offsetMs = (offsetMs + 500L).coerceAtMost(30_000L); offsetSavedNotice = "" },
+                        contentPadding = PaddingValues(horizontal = 7.dp, vertical = 2.dp)
+                    ) { Text("+0.5s", fontSize = 11.sp) }
+                    if (offsetMs != savedOffsetMs && onSaveLyricsOffset != null) {
                         TextButton(
-                            onClick = { offsetMs = 0L },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                        ) { Text("Reset", color = ShyntaxIce, fontSize = 12.sp) }
+                            onClick = {
+                                onSaveLyricsOffset(applyLrcOffset(lyrics, offsetMs))
+                                offsetSavedNotice = "Offset LRC disimpan (${String.format(java.util.Locale.US, "%+.1fs", offsetMs / 1000.0)})."
+                            },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                        ) { Text("Simpan", color = ShyntaxIce, fontSize = 11.5.sp, fontWeight = FontWeight.Bold) }
+                    } else if (offsetMs != 0L) {
+                        TextButton(
+                            onClick = { offsetMs = 0L; offsetSavedNotice = "" },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                        ) { Text("Reset", color = ShyntaxIce, fontSize = 11.5.sp) }
                     }
                 }
             }
-            if (onlineStatus.isNotBlank()) {
+            val bannerText = offsetSavedNotice.ifBlank { onlineStatus }
+            if (bannerText.isNotBlank()) {
                 Text(
-                    onlineStatus,
+                    bannerText,
                     color = ShyntaxIce, fontSize = 12.sp, textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
                 )
             }
             if (lyrics.isBlank()) {

@@ -15,7 +15,7 @@ import java.util.zip.ZipOutputStream
 object AppBackupManager {
     internal const val ENTRY = "shyntax-backup.json"
     internal const val LIBRARY_CACHE_ENTRY = LibraryCacheStore.CACHE_FILE_NAME
-    internal const val SCHEMA_VERSION = 2
+    internal const val SCHEMA_VERSION = 3
     private const val MAX_BACKUP_BYTES = 16 * 1024 * 1024
 
     internal val preferenceFiles = listOf(
@@ -33,8 +33,59 @@ object AppBackupManager {
         // won't reset the theme King is using now.
         ShyntaxThemeSettings.PREFS,
         ShyntaxFeatureSettingsStore.PREFS,
-        "shyntax_search"
+        "shyntax_search",
+        DeviceAudioProfileStore.PREFS,
+        TrackStatsAndRatingsStore.PREFS,
+        FolderBlacklistStore.PREFS
     )
+
+    private fun sha256Hex(bytes: ByteArray): String {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        return md.digest(bytes).joinToString("") { "%02x".format(java.util.Locale.US, it) }
+    }
+
+    private fun canonicalPrefsDigest(prefs: JSONObject): String {
+        val sb = StringBuilder()
+        val fileNames = mutableListOf<String>()
+        val fnIter = prefs.keys()
+        while (fnIter.hasNext()) fileNames.add(fnIter.next())
+        fileNames.sort()
+        for (fileName in fileNames) {
+            sb.append(fileName).append('{')
+            val obj = prefs.optJSONObject(fileName)
+            if (obj != null) {
+                val keys = mutableListOf<String>()
+                val kIter = obj.keys()
+                while (kIter.hasNext()) keys.add(kIter.next())
+                keys.sort()
+                for (key in keys) {
+                    val item = obj.optJSONObject(key) ?: continue
+                    val type = item.optString("type", "")
+                    val canonicalVal = when (type) {
+                        "boolean" -> item.optBoolean("value", false).toString()
+                        "int", "long" -> item.optLong("value", 0L).toString()
+                        "float" -> String.format(java.util.Locale.US, "%.6f", item.optDouble("value", 0.0))
+                        "string" -> item.optString("value", "")
+                        "string_set" -> {
+                            val arr = item.optJSONArray("value")
+                            val elems = mutableListOf<String>()
+                            if (arr != null) {
+                                for (i in 0 until arr.length()) {
+                                    elems.add(arr.optString(i, ""))
+                                }
+                            }
+                            elems.sort()
+                            elems.joinToString("\u001f")
+                        }
+                        else -> item.opt("value")?.toString() ?: ""
+                    }
+                    sb.append(key).append('=').append(type).append(':').append(canonicalVal).append('\u001e')
+                }
+            }
+            sb.append("}\n")
+        }
+        return sha256Hex(sb.toString().toByteArray(Charsets.UTF_8))
+    }
 
     fun export(context: Context, uri: Uri): Result<Unit> = runCatching {
         val output = context.contentResolver.openOutputStream(uri)
@@ -46,10 +97,6 @@ object AppBackupManager {
 
     internal fun exportToStream(context: Context, output: OutputStream): Result<Unit> = runCatching {
         val appContext = context.applicationContext ?: context
-        val root = JSONObject()
-            .put("app", "SHYNTAX AUDIO")
-            .put("schemaVersion", SCHEMA_VERSION)
-            .put("createdAt", System.currentTimeMillis())
         val allPrefs = JSONObject()
         preferenceFiles.forEach { fileName ->
             val source = appContext.getSharedPreferences(fileName, Context.MODE_PRIVATE).all
@@ -73,8 +120,6 @@ object AppBackupManager {
             }
             allPrefs.put(fileName, values)
         }
-        root.put("preferences", allPrefs)
-        val prefsBytes = root.toString(2).toByteArray(Charsets.UTF_8)
 
         val cacheFile = LibraryCacheStore.cacheFile(appContext)
         val cacheBytes: ByteArray? = if (cacheFile.isFile) {
@@ -90,7 +135,23 @@ object AppBackupManager {
         val userPresetDir = MilkdropBundledPresets.userDir(appContext)
         val userPresets = userPresetDir.listFiles()
             ?.filter { it.isFile && MilkdropPresetStore.isMilkFileName(it.name) }
+            ?.sortedBy { it.name }
             .orEmpty()
+
+        val integrity = JSONObject()
+            .put("algorithm", "SHA-256")
+            .put("preferencesSha256", canonicalPrefsDigest(allPrefs))
+        if (cacheBytes != null) {
+            integrity.put("libraryCacheSha256", sha256Hex(cacheBytes))
+        }
+        val root = JSONObject()
+            .put("app", "SHYNTAX AUDIO")
+            .put("schemaVersion", SCHEMA_VERSION)
+            .put("createdAt", System.currentTimeMillis())
+            .put("integrity", integrity)
+            .put("preferences", allPrefs)
+        val prefsBytes = root.toString(2).toByteArray(Charsets.UTF_8)
+
         val totalSize = prefsBytes.size + (cacheBytes?.size ?: 0) +
             userPresets.sumOf { it.length().toInt() }
         require(totalSize <= MAX_BACKUP_BYTES) { "Ukuran data backup melebihi batas aman." }
@@ -184,8 +245,28 @@ object AppBackupManager {
         val prefs = root.opt("preferences") as? JSONObject
             ?: error("Data pengaturan tidak ditemukan.")
 
+        // Verify SHA-256 integrity manifest when present (v3+ backups; legacy v1/v2 remain compatible).
+        root.optJSONObject("integrity")?.let { integrity ->
+            val expectedPrefsSha = integrity.optString("preferencesSha256", "").trim()
+            if (expectedPrefsSha.isNotEmpty()) {
+                val actualPrefsSha = canonicalPrefsDigest(prefs)
+                require(actualPrefsSha.equals(expectedPrefsSha, ignoreCase = true)) {
+                    "Verifikasi checksum SHA-256 pengaturan backup gagal (berkas rusak atau berubah)."
+                }
+            }
+            val expectedCacheSha = integrity.optString("libraryCacheSha256", "").trim()
+            if (expectedCacheSha.isNotEmpty()) {
+                val actualCacheBytes = cacheEntryBytes
+                    ?: error("Cache perpustakaan hilang padahal tercatat di manifest integritas backup.")
+                val actualCacheSha = sha256Hex(actualCacheBytes)
+                require(actualCacheSha.equals(expectedCacheSha, ignoreCase = true)) {
+                    "Verifikasi checksum SHA-256 cache perpustakaan gagal."
+                }
+            }
+        }
+
         // Phase 2: Validate every present preference file & cache JSON completely before writing.
-        // Missing preference sections (e.g. old V1 backups without playlists/output/custom presets)
+        // Missing preference sections (e.g. old V1/V2 backups without newer prefs)
         // are intentionally skipped so existing local data is NOT wiped silently.
         val validated = LinkedHashMap<String, Map<String, Any>>()
         preferenceFiles.forEach { fileName ->

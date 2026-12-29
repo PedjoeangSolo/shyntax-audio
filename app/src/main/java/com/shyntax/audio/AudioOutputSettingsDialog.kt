@@ -136,6 +136,8 @@ fun AudioOutputSettingsDialog(
     var headroom by remember { mutableStateOf(prefs.getBoolean("headroom", false)) }
     var noEq by remember { mutableStateOf(prefs.getBoolean("no_eq", false)) }
     var gapless by remember { mutableStateOf(prefs.getBoolean("gapless", false)) }
+    var antiPopRampMs by remember { mutableIntStateOf(AntiPopRampSettingsStore.load(context)) }
+    var replayGainConfig by remember { mutableStateOf(ReplayGainSettingsStore.load(context)) }
     var resamplerSettings by remember(bitPerfectEnabled) { mutableStateOf(ResamplerSettingsStore.load(context)) }
 
     fun savePreferencesOnly() {
@@ -150,6 +152,8 @@ fun AudioOutputSettingsDialog(
             .putBoolean("no_eq", noEq)
             .putBoolean("gapless", gapless)
             .apply()
+        AntiPopRampSettingsStore.save(context, antiPopRampMs)
+        ReplayGainSettingsStore.save(context, replayGainConfig)
     }
 
     fun updateResampler(next: ResamplerSettings) {
@@ -248,16 +252,91 @@ fun AudioOutputSettingsDialog(
                 Slider(value = lyricDelay, onValueChange = { lyricDelay = it }, onValueChangeFinished = { savePreferencesOnly() }, valueRange = -1000f..1000f, steps = 39)
 
                 HorizontalDivider(color = ShyntaxBorder)
+                ShyntaxSectionHeader("Anti-Pop USB DAC (Micro Fade)")
+                Text(
+                    "Ramp raised-cosine halus saat mulai/seek/jeda untuk mencegah bunyi klik/pop pada USB DAC. Otomatis dilewati penuh saat Mode Bit-Perfect USB aktif.",
+                    color = ShyntaxMuted,
+                    fontSize = 12.sp
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    AntiPopRampSettingsStore.PRESET_OPTIONS_MS.forEach { ms ->
+                        FilterChip(
+                            selected = antiPopRampMs == ms,
+                            onClick = { antiPopRampMs = ms; savePreferencesOnly() },
+                            label = { Text(if (ms == 0) "Mati" else "$ms ms", fontSize = 12.sp, maxLines = 1, softWrap = false) }
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = ShyntaxBorder)
+                ShyntaxSectionHeader("ReplayGain Pro (Track / Album)")
+                Text(
+                    "Membaca tag REPLAYGAIN / R128 (FLAC, Ogg/Opus, MP3 ID3v2, M4A/ALAC) dengan pelindung clipping dari tag peak.",
+                    color = ShyntaxMuted,
+                    fontSize = 12.sp
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    ReplayGainMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = replayGainConfig.mode == mode,
+                            onClick = {
+                                replayGainConfig = replayGainConfig.copy(mode = mode)
+                                savePreferencesOnly()
+                            },
+                            label = { Text(mode.label, fontSize = 12.sp, maxLines = 1, softWrap = false) }
+                        )
+                    }
+                }
+                if (replayGainConfig.mode != ReplayGainMode.OFF) {
+                    Text(
+                        "Preamp Lagu Bertag: ${String.format(java.util.Locale.US, "%+.1f dB", replayGainConfig.preampWithTagDb)}",
+                        color = ShyntaxText, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold
+                    )
+                    Slider(
+                        value = replayGainConfig.preampWithTagDb,
+                        onValueChange = { replayGainConfig = replayGainConfig.copy(preampWithTagDb = (it * 2f).toInt() / 2f) },
+                        onValueChangeFinished = { savePreferencesOnly() },
+                        valueRange = -12f..12f,
+                        steps = 47
+                    )
+                    Text(
+                        "Preamp Tanpa Tag: ${String.format(java.util.Locale.US, "%+.1f dB", replayGainConfig.preampWithoutTagDb)}",
+                        color = ShyntaxText, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold
+                    )
+                    Slider(
+                        value = replayGainConfig.preampWithoutTagDb,
+                        onValueChange = { replayGainConfig = replayGainConfig.copy(preampWithoutTagDb = (it * 2f).toInt() / 2f) },
+                        onValueChangeFinished = { savePreferencesOnly() },
+                        valueRange = -12f..6f,
+                        steps = 35
+                    )
+                    SettingSwitch(
+                        "Cegah Clipping (Peak Guard)",
+                        "Batasi penguatan otomatis berdasarkan tag peak agar transien tidak memotong puncak sinyal.",
+                        replayGainConfig.preventClipping
+                    ) {
+                        replayGainConfig = replayGainConfig.copy(preventClipping = it)
+                        savePreferencesOnly()
+                    }
+                }
+
+                HorizontalDivider(color = ShyntaxBorder)
                 ShyntaxSectionHeader("Pemutaran")
                 SettingSwitch("Tanpa DVC", "Preferensi untuk menghindari kontrol volume langsung. Perubahan jalur DVC belum diterapkan oleh mesin pemutar.", dvc) { dvc = it; savePreferencesOnly() }
-                SettingSwitch("Pengurangan Gain Headroom", "Preferensi headroom; pemrosesan gain otomatis belum dihubungkan.", headroom) { headroom = it; savePreferencesOnly() }
+                SettingSwitch("Pengurangan Gain Headroom", "Preferensi headroom; aktifkan Auto-Preamp Guard di layar Equalizer untuk penyesuaian preamp EQ otomatis.", headroom) { headroom = it; savePreferencesOnly() }
                 SettingSwitch("Tanpa EQ / Nada", "Simpan preferensi untuk menonaktifkan EQ. Gunakan kontrol Equalizer saat ini untuk mengubah efek yang aktif.", noEq) { noEq = it; savePreferencesOnly() }
-                SettingSwitch("Pemutaran Tanpa Jeda", "Preferensi gapless; transisi tanpa jeda khusus belum diaktifkan.", gapless) { gapless = it; savePreferencesOnly() }
+                SettingSwitch("Pemutaran Tanpa Jeda", "Media3 menjaga transisi gapless bawaan; ramp anti-pop menjaga transisi start/seek tetap halus.", gapless) { gapless = it; savePreferencesOnly() }
 
                 HorizontalDivider(color = ShyntaxBorder)
                 ShyntaxSectionHeader("Catatan Kompatibilitas")
                 Text(
-                    "Driver aktif adalah Android AudioTrack. Resampler manual berjalan melalui AudioProcessor Media3 (PCM 16-bit & Float32 pada mode Native Rust; PCM 16-bit pada mode Legacy Kotlin). Pemilihan format sampel, ukuran buffer, DVC, dan gapless di bagian lain masih berupa preferensi dan belum mengubah jalur output. Hi-Res aktual tetap bergantung pada format sumber, Android, perangkat, dan DAC.",
+                    "Driver aktif adalah Android AudioTrack. Resampler manual dan ramp anti-pop berjalan melalui AudioProcessor Media3 (otomatis dilewati penuh saat Bit-Perfect USB aktif). Hi-Res aktual tetap bergantung pada format sumber, Android, perangkat, dan DAC.",
                     color = ShyntaxMuted,
                     fontSize = 12.sp
                 )

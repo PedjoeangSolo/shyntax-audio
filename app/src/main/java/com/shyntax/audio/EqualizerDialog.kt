@@ -195,6 +195,8 @@ fun EqualizerScreen(
     var customName by remember { mutableStateOf("") }
     var showSavePresetDialog by remember { mutableStateOf(false) }
     var showProfileSyncDialog by remember { mutableStateOf(false) }
+    var showAutoEqCatalog by remember { mutableStateOf(false) }
+    var autoPreampGuardEnabled by remember { mutableStateOf(EqHeadroomGuard.isEnabled(context)) }
     var menu by remember { mutableStateOf(false) }
     var tab by remember(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 3)) }
     var selected by remember { mutableStateOf("Flat") }
@@ -321,15 +323,29 @@ fun EqualizerScreen(
         )
     }
 
-    val activeGraphicIndices = remember(bandCount) {
-        if (bandCount == 31) (0 until 31).toList() else (0 until 10).map { it * 30 / 9 }
+    val autoPreampTarget = remember(
+        enabled, eqParametricActive, bandCount, levels, freq, gain, q, filterTypes, dspTreble
+    ) {
+        EqHeadroomGuard.computeSafePreampDb(
+            eqEnabled = enabled,
+            parametricActive = eqParametricActive,
+            bandCount = bandCount,
+            graphicLevels = levels,
+            parametricFrequencies = freq,
+            parametricGains = gain,
+            parametricQs = q,
+            parametricFilterTypes = filterTypes,
+            trebleDb = dspTreble
+        )
     }
-    val maxGraphicBoost = remember(levels, activeGraphicIndices) {
-        activeGraphicIndices.maxOfOrNull { idx -> levels.getOrElse(idx) { 0f } }?.coerceAtLeast(0f) ?: 0f
+    val estimatedPeakDb = (-autoPreampTarget) + preamp
+    val needsAutoPreamp = enabled && autoPreampTarget < -0.4f && estimatedPeakDb > 0.5f
+
+    LaunchedEffect(autoPreampGuardEnabled, autoPreampTarget) {
+        if (autoPreampGuardEnabled && abs(preamp - autoPreampTarget) >= 0.25f) {
+            onPreampChange(autoPreampTarget)
+        }
     }
-    val estimatedPeakDb = (if (enabled) maxGraphicBoost else 0f) + preamp
-    val autoPreampTarget = (-maxGraphicBoost).coerceIn(-12f, 0f)
-    val needsAutoPreamp = enabled && maxGraphicBoost > 0.5f && estimatedPeakDb > 0.5f
 
     // Numeric value dialog for typing exact dB / Hz / Q values
     numericEdit?.let { req ->
@@ -639,28 +655,67 @@ fun EqualizerScreen(
                         }
                     }
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (needsAutoPreamp) {
-                            Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(ShyntaxWarning.copy(alpha = 0.14f))
-                                    .border(1.dp, ShyntaxWarning.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
-                                    .clickable { onPreampChange(snapHalfDb(autoPreampTarget)) }
-                                    .padding(horizontal = 7.dp, vertical = 3.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(3.dp)
-                            ) {
-                                Icon(Icons.Default.Bolt, null, tint = ShyntaxWarning, modifier = Modifier.size(12.dp))
-                                Text("Auto-Preamp", color = ShyntaxWarning, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(
+                                    when {
+                                        autoPreampGuardEnabled -> ShyntaxIce.copy(alpha = 0.20f)
+                                        needsAutoPreamp -> ShyntaxWarning.copy(alpha = 0.14f)
+                                        else -> ShyntaxPanelRaised
+                                    }
+                                )
+                                .border(
+                                    1.dp,
+                                    when {
+                                        autoPreampGuardEnabled -> ShyntaxIce.copy(alpha = 0.65f)
+                                        needsAutoPreamp -> ShyntaxWarning.copy(alpha = 0.45f)
+                                        else -> ShyntaxBorder
+                                    },
+                                    RoundedCornerShape(8.dp)
+                                )
+                                .clickable {
+                                    val next = !autoPreampGuardEnabled
+                                    autoPreampGuardEnabled = next
+                                    EqHeadroomGuard.setEnabled(context, next)
+                                    if (next) onPreampChange(autoPreampTarget)
+                                }
+                                .padding(horizontal = 7.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            val tint = when {
+                                autoPreampGuardEnabled -> ShyntaxIce
+                                needsAutoPreamp -> ShyntaxWarning
+                                else -> ShyntaxMuted
                             }
+                            Icon(Icons.Default.Bolt, null, tint = tint, modifier = Modifier.size(12.dp))
+                            Text(
+                                if (autoPreampGuardEnabled) "Auto-Preamp ON" else "Auto-Preamp",
+                                color = tint,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold
+                            )
                         }
                         Text(
-                            text = "Sync / AutoEQ",
+                            text = "Headphone",
                             color = ShyntaxIce,
-                            fontSize = 11.5.sp,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(ShyntaxIce.copy(alpha = 0.14f))
+                                .border(1.dp, ShyntaxIce.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                                .clickable { showAutoEqCatalog = true }
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                        Text(
+                            text = "Sync",
+                            color = ShyntaxIce,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
@@ -672,7 +727,7 @@ fun EqualizerScreen(
                         Text(
                             text = if (custom.isEmpty()) "Kustom" else "Kustom (${custom.size})",
                             color = ShyntaxIce,
-                            fontSize = 12.sp,
+                            fontSize = 11.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.clickable {
                                 if (custom.isEmpty()) showSavePresetDialog = true else menu = true
@@ -1605,12 +1660,67 @@ fun EqualizerScreen(
             profileName = selected,
             currentSettings = currentSnapshot,
             limiterEnabled = limiterEnabled,
+            customPresets = custom,
             onApplyProfile = { imported ->
                 selected = imported.name
                 onApplyImportedProfile(imported)
                 showProfileSyncDialog = false
             },
+            onImportBundlePresets = { importedList ->
+                val editor = prefs.edit()
+                val updated = custom.toMutableMap()
+                importedList.forEach { item ->
+                    val safeLevels = item.settings.eqLevels.take(31)
+                    if (safeLevels.size == 31) {
+                        editor.putString(item.name, safeLevels.joinToString(","))
+                        updated[item.name] = safeLevels
+                    }
+                }
+                editor.apply()
+                custom = updated
+                importedList.firstOrNull()?.let { first ->
+                    selected = first.name
+                    onApplyImportedProfile(first)
+                }
+                showProfileSyncDialog = false
+            },
             onDismiss = { showProfileSyncDialog = false }
+        )
+    }
+
+    if (showAutoEqCatalog) {
+        val currentBase = AudioEffectSettings(
+            bass = dspBass,
+            treble = dspTreble,
+            width = dspWidth,
+            loudness = dspLoudness,
+            crossfeed = dspCrossfeed,
+            balance = dspBalance,
+            mono = dspMono,
+            ditherBits = dspDitherBits,
+            reverb = reverb,
+            eqEnabled = enabled,
+            eqBandCount = bandCount,
+            eqPreamp = preamp,
+            eqLevels = levels,
+            eqParametricActive = eqParametricActive,
+            parametricFrequencies = parametricFrequencies,
+            parametricGains = parametricGains,
+            parametricQs = parametricQs,
+            parametricFilterTypes = parametricFilterTypes
+        )
+        AutoEqCatalogDialog(
+            onSelectProfile = { profile ->
+                val imported = profile.toImportedProfile(currentBase)
+                selected = imported.name
+                freq = imported.settings.parametricFrequencies
+                gain = imported.settings.parametricGains
+                q = imported.settings.parametricQs
+                filterTypes = imported.settings.parametricFilterTypes
+                onApplyImportedProfile(imported)
+                showAutoEqCatalog = false
+            },
+            onDismiss = { showAutoEqCatalog = false }
         )
     }
 }
@@ -1881,12 +1991,14 @@ private fun EqProfileSyncDialog(
     profileName: String,
     currentSettings: AudioEffectSettings,
     limiterEnabled: Boolean,
+    customPresets: Map<String, List<Float>> = emptyMap(),
     onApplyProfile: (ImportedEqProfile) -> Unit,
+    onImportBundlePresets: (List<ImportedEqProfile>) -> Unit = { list -> list.firstOrNull()?.let(onApplyProfile) },
     onDismiss: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
     var text by remember { mutableStateOf(EqProfileCodec.exportProfileJson(profileName, currentSettings, limiterEnabled)) }
-    var statusMsg by remember { mutableStateOf("Kompatibel penuh dengan SHYNTAX AUDIO Windows (JSON shyntax-eq-v2) & AutoEQ.") }
+    var statusMsg by remember { mutableStateOf("Kompatibel penuh dengan SHYNTAX AUDIO Windows (JSON shyntax-eq-v2, bundel .shyntax-preset, & AutoEQ).") }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1894,7 +2006,7 @@ private fun EqProfileSyncDialog(
         title = {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text("SHYNTAX SYNC", color = ShyntaxIce, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.6.sp)
-                Text("Profil EQ & AutoEQ", color = ShyntaxText, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                Text("Profil EQ, Bundel & AutoEQ", color = ShyntaxText, fontSize = 18.sp, fontWeight = FontWeight.Bold)
             }
         },
         text = {
@@ -1911,8 +2023,26 @@ private fun EqProfileSyncDialog(
                             statusMsg = "JSON shyntax-eq-v2 disalin (siap tempel di Windows)."
                         },
                         modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                    ) { Text("Salin JSON", fontSize = 11.sp) }
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
+                    ) { Text("Salin JSON", fontSize = 10.5.sp) }
+                    OutlinedButton(
+                        onClick = {
+                            val bundleList = buildList {
+                                add(profileName.ifBlank { "Aktif" } to currentSettings)
+                                customPresets.forEach { (k, vals) ->
+                                    if (k != profileName) {
+                                        add(k to currentSettings.copy(eqEnabled = true, eqParametricActive = false, eqBandCount = 31, eqLevels = vals))
+                                    }
+                                }
+                            }
+                            val bundle = EqProfileCodec.exportPresetBundleJson(bundleList, limiterEnabled)
+                            text = bundle
+                            clipboard.setText(AnnotatedString(bundle))
+                            statusMsg = "Bundel .shyntax-preset (${bundleList.size} profil, SHA-256) disalin."
+                        },
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
+                    ) { Text("Salin Bundel", fontSize = 10.5.sp) }
                     OutlinedButton(
                         onClick = {
                             val geq = EqProfileCodec.exportGraphicEq(currentSettings.eqLevels)
@@ -1921,14 +2051,14 @@ private fun EqProfileSyncDialog(
                             statusMsg = "AutoEQ GraphicEQ disalin ke clipboard."
                         },
                         modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                    ) { Text("Salin AutoEQ", fontSize = 11.sp) }
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
+                    ) { Text("AutoEQ", fontSize = 10.5.sp) }
                 }
                 OutlinedTextField(
                     value = text,
                     onValueChange = { text = it },
                     modifier = Modifier.fillMaxWidth().height(170.dp),
-                    label = { Text("Tempel JSON / GraphicEQ / ParametricEQ", fontSize = 11.sp) },
+                    label = { Text("Tempel JSON / Bundel .shyntax-preset / AutoEQ", fontSize = 11.sp) },
                     textStyle = LocalTextStyle.current.copy(fontSize = 11.5.sp, color = ShyntaxText)
                 )
                 Text(statusMsg, color = ShyntaxIce, fontSize = 11.sp)
@@ -1936,11 +2066,13 @@ private fun EqProfileSyncDialog(
         },
         confirmButton = {
             Button(onClick = {
-                val parsed = EqProfileCodec.importProfileText(text, currentSettings)
-                if (parsed != null) {
-                    onApplyProfile(parsed)
+                val bundle = EqProfileCodec.importPresetBundleJson(text, currentSettings)
+                if (bundle.size > 1) {
+                    onImportBundlePresets(bundle)
+                } else if (bundle.size == 1) {
+                    onApplyProfile(bundle.first())
                 } else {
-                    statusMsg = "Format tidak dikenali. Tempel JSON shyntax-eq-v2 atau teks AutoEQ."
+                    statusMsg = "Format tidak dikenali atau checksum SHA-256 bundel tidak valid."
                 }
             }) {
                 Text("Impor & Terapkan")

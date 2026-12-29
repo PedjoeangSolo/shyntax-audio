@@ -3,6 +3,7 @@ package com.shyntax.audio
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -23,6 +24,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -30,6 +32,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -41,7 +44,8 @@ import androidx.compose.ui.unit.sp
  *
  * - Clearly shows the source of each field (Edit manual / Tag berkas / MusicBrainz / Tebakan lokal)
  *   so local guesses never masquerade as embedded file tags.
- * - Saves manual edits to the app library cache (keyed by URI); never writes to original audio files.
+ * - Saves manual edits to the app library cache (keyed by URI) by default; optionally writes
+ *   directly to FLAC/MP3 tags via [AudioTagEditor] when explicitly opted in by the user.
  * - Offers manual custom cover art selection stored privately in app storage.
  * - Offers a manual force re-lookup via MusicBrainz (sending only clean title + duration).
  */
@@ -56,7 +60,9 @@ fun TrackMetadataDialog(
     onDismiss: () -> Unit,
     hasManualCover: Boolean = false,
     onPickManualCover: (() -> Unit)? = null,
-    onClearManualCover: (() -> Unit)? = null
+    onClearManualCover: (() -> Unit)? = null,
+    onWriteFileTags: ((EditableTrackTags) -> Unit)? = null,
+    tagWriteStatusMessage: String = ""
 ) {
     var titleInput by remember(track.uri, track.title) { mutableStateOf(track.title) }
     var artistInput by remember(track.uri, track.artist) {
@@ -69,6 +75,10 @@ fun TrackMetadataDialog(
             if (MetadataPrecedence.isPlaceholderAlbum(track.album)) "" else track.album
         )
     }
+    var yearInput by remember(track.uri, track.year) { mutableStateOf(track.year) }
+    var genreInput by remember(track.uri, track.genre) { mutableStateOf(track.genre) }
+    var trackNumberInput by remember(track.uri) { mutableStateOf("") }
+    var writeToFile by remember(track.uri) { mutableStateOf(false) }
 
     val hasLocalGuess = track.titleSource == MetadataSource.LOCAL_GUESS ||
         track.artistSource == MetadataSource.LOCAL_GUESS ||
@@ -198,8 +208,64 @@ fun TrackMetadataDialog(
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth()
                     )
+                    if (onWriteFileTags != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = yearInput,
+                                onValueChange = { yearInput = it },
+                                label = { Text("Tahun") },
+                                singleLine = true,
+                                colors = fieldColors,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedTextField(
+                                value = trackNumberInput,
+                                onValueChange = { trackNumberInput = it },
+                                label = { Text("Trek #") },
+                                singleLine = true,
+                                colors = fieldColors,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        OutlinedTextField(
+                            value = genreInput,
+                            onValueChange = { genreInput = it },
+                            label = { Text("Genre") },
+                            singleLine = true,
+                            colors = fieldColors,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                                Text("Tulis ke tag berkas (FLAC/MP3)", color = ShyntaxText, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    "Menulis Vorbis Comment (FLAC) atau ID3v2.3 (MP3) via SAF secara streaming sambil menjaga sampul & ReplayGain.",
+                                    color = ShyntaxMuted,
+                                    fontSize = 11.sp
+                                )
+                            }
+                            Switch(checked = writeToFile, onCheckedChange = { writeToFile = it })
+                        }
+                        if (tagWriteStatusMessage.isNotBlank()) {
+                            Text(tagWriteStatusMessage, color = ShyntaxIce, fontSize = 11.5.sp)
+                        }
+                    }
                     Text(
-                        text = "Edit manual menang atas semua sumber, disimpan di cache aplikasi (berkas lagu asli tidak pernah diubah), dan bertahan saat pindai ulang.",
+                        text = if (writeToFile) {
+                            "Perubahan disimpan ke cache aplikasi dan ditulis langsung ke tag berkas FLAC/MP3 (jika izin tulis SAF tersedia)."
+                        } else {
+                            "Edit manual menang atas semua sumber, disimpan di cache aplikasi (berkas lagu asli tidak diubah), dan bertahan saat pindai ulang."
+                        },
                         color = ShyntaxMuted,
                         fontSize = 11.sp
                     )
@@ -329,7 +395,21 @@ fun TrackMetadataDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = { onSaveManual(titleInput, artistInput, albumInput) }) {
+            TextButton(onClick = {
+                onSaveManual(titleInput, artistInput, albumInput)
+                if (writeToFile && onWriteFileTags != null) {
+                    onWriteFileTags(
+                        EditableTrackTags(
+                            title = titleInput,
+                            artist = artistInput,
+                            album = albumInput,
+                            year = yearInput,
+                            genre = genreInput,
+                            trackNumber = trackNumberInput
+                        )
+                    )
+                }
+            }) {
                 Text("Simpan", color = ShyntaxIce, fontWeight = FontWeight.Bold)
             }
         }
