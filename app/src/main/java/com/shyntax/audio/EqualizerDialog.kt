@@ -323,6 +323,9 @@ fun EqualizerScreen(
         )
     }
 
+    val activeGraphicIndices = remember(bandCount) {
+        if (bandCount == 31) (0 until 31).toList() else (0 until 10).map { it * 30 / 9 }
+    }
     val autoPreampTarget = remember(
         enabled, eqParametricActive, bandCount, levels, freq, gain, q, filterTypes, dspTreble
     ) {

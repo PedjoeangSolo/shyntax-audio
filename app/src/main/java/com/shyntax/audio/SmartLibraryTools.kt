@@ -129,7 +129,8 @@ object FolderTreeBuilder {
                 full.startsWith("$prefix/", ignoreCase = true) -> full.substring(prefix.length + 1)
                 else -> continue
             }
-            val nextSeg = relative.substringBefore('/').ifBlank { continue }
+            val nextSeg = relative.substringBefore('/')
+            if (nextSeg.isBlank()) continue
             val childPath = if (prefix.isEmpty()) nextSeg else "$prefix/$nextSeg"
             val prev = counts[childPath] ?: (0 to 0)
             val isLossless = SmartPlaylistEngine.isHiResOrLossless(t)
