@@ -5,6 +5,12 @@ use std::f32::consts::PI;
 pub const BAND_COUNT: usize = 31;
 pub const TEN_BAND_INDICES: [usize; 10] = [2, 5, 8, 11, 14, 17, 20, 23, 26, 29];
 pub const TEN_BAND_LABELS: [&str; 10] = ["31", "63", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
+/// Bass Boost shelf corner frequency in Hz (Android beta.9 parity).
+pub const BASS_SHELF_FREQ_HZ: f32 = 100.0;
+/// Maximum Bass Boost gain at 100% (`0..100%` -> `0..+9.0 dB`).
+pub const BASS_MAX_GAIN_DB: f32 = 9.0;
+/// Dynamic bass headroom ceiling matching Android `rust-dsp` beta.9.
+pub const BASS_DYNAMIC_CEILING: f32 = 0.80;
 
 /// 31 ISO 1/3-octave center frequencies matching EqualizerDialog.kt.
 pub const EQ_FREQS: [f32; BAND_COUNT] = [
@@ -313,13 +319,13 @@ pub fn export_parametric_eq(preamp_db: f32, bands: &[PeqBand]) -> String {
 /// Export a complete cross-platform Shyntax Audio EQ/DSP profile JSON (Android ↔ Windows).
 pub fn export_profile_json(name: &str, p: &DspParams) -> String {
     let safe_name = name.replace('\\', "\\\\").replace('"', "\\\"");
-    let bands_str: Vec<String> = p.bands_db.iter().map(|v| format!("{v:.1}")).collect();
+    let bands_str: Vec<String> = p.bands_db.iter().map(|v| format!("{v:.2}")).collect();
     let peq_str: Vec<String> = p
         .peq_bands
         .iter()
         .map(|b| {
             format!(
-                "{{\"enabled\":{},\"type\":\"{}\",\"freq\":{:.1},\"gain\":{:.1},\"q\":{:.2}}}",
+                "{{\"enabled\":{},\"type\":\"{}\",\"freq_hz\":{:.1},\"gain_db\":{:.2},\"q\":{:.2}}}",
                 b.enabled,
                 b.filter_type.short_code(),
                 b.freq_hz,
@@ -329,7 +335,7 @@ pub fn export_profile_json(name: &str, p: &DspParams) -> String {
         })
         .collect();
     format!(
-        "{{\n  \"schema\": \"shyntax-eq-v2\",\n  \"name\": \"{safe_name}\",\n  \"eq_enabled\": {},\n  \"preamp_db\": {:.1},\n  \"bass_boost_pct\": {:.1},\n  \"treble_pct\": {:.1},\n  \"stereo_width_pct\": {:.1},\n  \"crossfeed_pct\": {:.1},\n  \"balance\": {:.2},\n  \"mono\": {},\n  \"loudness_pct\": {:.1},\n  \"limiter_enabled\": {},\n  \"dither_bits\": {},\n  \"peq_enabled\": {},\n  \"bands_db\": [{}],\n  \"peq_bands\": [{}]\n}}",
+        "{{\n  \"format\": \"shyntax-eq-v2\",\n  \"name\": \"{safe_name}\",\n  \"eq_enabled\": {},\n  \"preamp_db\": {:.2},\n  \"bass_boost_pct\": {:.1},\n  \"treble_pct\": {:.1},\n  \"stereo_width_pct\": {:.1},\n  \"crossfeed_pct\": {:.1},\n  \"balance\": {:.3},\n  \"mono\": {},\n  \"loudness_pct\": {:.1},\n  \"limiter_enabled\": {},\n  \"dither_bits\": {},\n  \"peq_enabled\": {},\n  \"bands_31_db\": [{}],\n  \"peq_bands\": [{}]\n}}",
         p.eq_enabled,
         p.preamp_db,
         p.bass_boost_pct,
@@ -342,14 +348,14 @@ pub fn export_profile_json(name: &str, p: &DspParams) -> String {
         p.limiter_enabled,
         p.dither_bits,
         p.peq_enabled,
-        bands_str.join(", "),
-        peq_str.join(", ")
+        bands_str.join(","),
+        peq_str.join(",")
     )
 }
 
-/// Import a Shyntax Audio cross-platform EQ/DSP profile JSON string.
+/// Import a Shyntax Audio cross-platform EQ/DSP profile JSON string (accepts both Android `bands_31_db`/`freq_hz`/`gain_db` and legacy Windows `bands_db`/`freq`/`gain`).
 pub fn import_profile_json(raw: &str) -> Result<(String, DspParams), String> {
-    if !raw.contains("bands_db") && !raw.contains("preamp_db") {
+    if !raw.contains("bands_31_db") && !raw.contains("bands_db") && !raw.contains("preamp_db") {
         return Err("JSON bukan profil EQ Shyntax Audio yang valid".to_string());
     }
     let mut p = DspParams::default();
@@ -398,7 +404,9 @@ pub fn import_profile_json(raw: &str) -> Result<(String, DspParams), String> {
         p.peq_enabled = v;
     }
 
-    if let Some(arr) = extract_json_array(raw, "bands_db") {
+    if let Some(arr) = extract_json_array(raw, "bands_31_db")
+        .or_else(|| extract_json_array(raw, "bands_db"))
+    {
         let vals: Vec<f32> = arr
             .split(',')
             .filter_map(|s| s.trim().parse::<f32>().ok())
@@ -424,12 +432,18 @@ pub fn import_profile_json(raw: &str) -> Result<(String, DspParams), String> {
             };
             let enabled = extract_json_bool(body, "enabled").unwrap_or(true);
             let ftype = match extract_json_str(body, "type").as_deref() {
-                Some("LSC") | Some("LS") => PeqFilterType::LowShelf,
-                Some("HSC") | Some("HS") => PeqFilterType::HighShelf,
+                Some("LSC") | Some("LS") | Some("LOW_SHELF") => PeqFilterType::LowShelf,
+                Some("HSC") | Some("HS") | Some("HIGH_SHELF") => PeqFilterType::HighShelf,
                 _ => PeqFilterType::Peaking,
             };
-            let freq = extract_json_f32(body, "freq").unwrap_or(1000.0).clamp(20.0, 20_000.0);
-            let gain = extract_json_f32(body, "gain").unwrap_or(0.0).clamp(-12.0, 12.0);
+            let freq = extract_json_f32(body, "freq_hz")
+                .or_else(|| extract_json_f32(body, "freq"))
+                .unwrap_or(1000.0)
+                .clamp(20.0, 20_000.0);
+            let gain = extract_json_f32(body, "gain_db")
+                .or_else(|| extract_json_f32(body, "gain"))
+                .unwrap_or(0.0)
+                .clamp(-12.0, 12.0);
             let q = extract_json_f32(body, "q").unwrap_or(1.0).clamp(0.1, 18.0);
             if p.peq_bands.len() < PEQ_MAX_BANDS {
                 p.peq_bands.push(PeqBand {
@@ -444,6 +458,214 @@ pub fn import_profile_json(raw: &str) -> Result<(String, DspParams), String> {
     }
 
     Ok((name, p))
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 hex digest (zero external crates), used for `.shyntax-preset`
+/// bundle integrity verification 1:1 with Android `EqProfileCodec`.
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = String::with_capacity(64);
+    for word in h {
+        out.push_str(&format!("{word:08x}"));
+    }
+    out
+}
+
+/// Exports multiple EQ/PEQ profiles into a single `.shyntax-preset` JSON bundle with SHA-256
+/// digest matching Android `EqProfileCodec.exportPresetBundleJson` 1:1.
+pub fn export_preset_bundle_json(presets: &[(&str, &DspParams)]) -> String {
+    let entries: Vec<String> = presets
+        .iter()
+        .map(|(name, params)| {
+            export_profile_json(name, params)
+                .lines()
+                .map(|line| format!("    {line}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .collect();
+    let payload = format!("[\n{}\n  ]", entries.join(",\n"));
+    let digest = sha256_hex(payload.as_bytes());
+    format!(
+        "{{\n  \"format\": \"shyntax-preset-bundle-v1\",\n  \"version\": 1,\n  \"count\": {},\n  \"sha256\": \"{digest}\",\n  \"presets\": {payload}\n}}",
+        presets.len()
+    )
+}
+
+/// Imports a `.shyntax-preset` multi-preset bundle (verifying SHA-256 when present) or falls
+/// back cleanly to parsing a single `shyntax-eq-v2` profile JSON as a 1-item list.
+pub fn import_preset_bundle_json(raw: &str) -> Result<Vec<(String, DspParams)>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Teks bundel preset kosong".to_string());
+    }
+    let fmt = extract_json_str(trimmed, "format");
+    if fmt.as_deref() != Some("shyntax-preset-bundle-v1") {
+        return Ok(vec![import_profile_json(trimmed)?]);
+    }
+    let Some(presets_key) = trimmed.find("\"presets\"") else {
+        return Err("Bundel .shyntax-preset tidak memiliki daftar presets".to_string());
+    };
+    let Some(rel_open) = trimmed[presets_key..].find('[') else {
+        return Err("Format array presets tidak valid".to_string());
+    };
+    let open_idx = presets_key + rel_open;
+    let Some(close_idx) = find_matching_json_delim(trimmed, open_idx, b'[', b']') else {
+        return Err("Array presets bundel terpotong".to_string());
+    };
+    let payload = &trimmed[open_idx..=close_idx];
+    if let Some(expected_sha) = extract_json_str(trimmed, "sha256") {
+        let exp = expected_sha.trim();
+        if !exp.is_empty() {
+            let actual = sha256_hex(payload.as_bytes());
+            if !actual.eq_ignore_ascii_case(exp) {
+                return Err("Checksum SHA-256 bundel .shyntax-preset tidak cocok (berkas rusak/berubah)".to_string());
+            }
+        }
+    }
+    let mut results = Vec::new();
+    for obj in split_top_level_json_objects(payload) {
+        if let Ok(parsed) = import_profile_json(obj) {
+            results.push(parsed);
+        }
+    }
+    if results.is_empty() {
+        return Err("Tidak ada profil EQ valid di dalam bundel .shyntax-preset".to_string());
+    }
+    Ok(results)
+}
+
+fn find_matching_json_delim(text: &str, open_idx: usize, open_b: u8, close_b: u8) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate().skip(open_idx) {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+        } else if b == b'"' {
+            in_string = true;
+        } else if b == open_b {
+            depth += 1;
+        } else if b == close_b {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+fn split_top_level_json_objects(array_text: &str) -> Vec<&str> {
+    let bytes = array_text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+        } else if b == b'"' {
+            in_string = true;
+            i += 1;
+        } else if b == b'{' {
+            if let Some(end) = find_matching_json_delim(array_text, i, b'{', b'}') {
+                out.push(&array_text[i..=end]);
+                i = end + 1;
+            } else {
+                break;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 fn find_json_value_start<'a>(json: &'a str, key: &str) -> Option<&'a str> {
@@ -696,6 +918,27 @@ impl Biquad {
         self.set_high_shelf_q(freq, sample_rate, std::f32::consts::FRAC_1_SQRT_2, gain_db);
     }
 
+    fn set_low_pass(&mut self, freq: f32, sample_rate: f32, q: f32) {
+        if freq >= sample_rate * 0.49 {
+            self.set_identity();
+            return;
+        }
+        let w0 = 2.0 * PI * freq / sample_rate;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q.max(0.1));
+        let b0 = (1.0 - cos_w0) * 0.5;
+        let b1 = 1.0 - cos_w0;
+        let b2 = b0;
+        let a0 = 1.0 + alpha;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha;
+        self.b0 = b0 / a0;
+        self.b1 = b1 / a0;
+        self.b2 = b2 / a0;
+        self.a1 = a1 / a0;
+        self.a2 = a2 / a0;
+    }
+
     #[inline]
     fn process(&mut self, x: f32, ch: usize) -> f32 {
         let y = self.b0 * x + self.z1[ch];
@@ -759,10 +1002,10 @@ pub fn combined_response_db_curve(params: &DspParams, freqs: &[f32], sample_rate
             }
         }
     }
-    let bass_db = (params.bass_boost_pct.clamp(0.0, 100.0) / 100.0) * 12.0;
+    let bass_db = (params.bass_boost_pct.clamp(0.0, 100.0) / 100.0) * BASS_MAX_GAIN_DB;
     if bass_db >= 0.05 {
         let mut b = Biquad::default();
-        b.set_low_shelf(80.0, sr, bass_db);
+        b.set_low_shelf(BASS_SHELF_FREQ_HZ, sr, bass_db);
         active_filters.push(b);
     }
     let treble_db = (params.treble_pct.clamp(0.0, 100.0) / 100.0) * 10.0;
@@ -784,6 +1027,32 @@ pub fn combined_response_db_curve(params: &DspParams, freqs: &[f32], sample_rate
         .collect()
 }
 
+/// Analytical EQ/PEQ Headroom Guard matching Android `EqHeadroomGuard.computeSafePreampDb`:
+/// inspects the exact biquad magnitude curve (20 Hz..20 kHz, 96 log points) across Graphic EQ,
+/// active Parametric EQ, and Treble shelf (excluding dynamic Bass Boost, whose headroom ceiling
+/// protects loud masters automatically), returning a safe negative preamp snapped down to 0.5 dB.
+pub fn compute_safe_preamp_db(params: &DspParams, sample_rate: f32) -> f32 {
+    if !params.eq_enabled {
+        return 0.0;
+    }
+    let mut no_bass = params.clone();
+    no_bass.bass_boost_pct = 0.0;
+    let mut freqs = [0.0_f32; 96];
+    let log_min = 20.0_f32.ln();
+    let log_max = 20_000.0_f32.ln();
+    for (i, slot) in freqs.iter_mut().enumerate() {
+        let t = i as f32 / 95.0;
+        *slot = (log_min + t * (log_max - log_min)).exp();
+    }
+    let curve = combined_response_db_curve(&no_bass, &freqs, sample_rate);
+    let peak_boost = curve.into_iter().fold(0.0_f32, f32::max);
+    if !peak_boost.is_finite() || peak_boost <= 0.15 {
+        return 0.0;
+    }
+    let half_steps = (peak_boost * 2.0).ceil() / 2.0;
+    (-half_steps).clamp(-12.0, 0.0)
+}
+
 pub struct DspEngine {
     sample_rate: f32,
     bands: [Biquad; BAND_COUNT],
@@ -791,6 +1060,14 @@ pub struct DspEngine {
     peq_active_count: usize,
     peq_enabled: bool,
     bass_shelf: Biquad,
+    bass_detector: Biquad,
+    bass_user_gain_db: f32,
+    bass_current_gain_db: f32,
+    bass_envelope: f32,
+    bass_attack_alpha: f32,
+    bass_release_alpha: f32,
+    bass_gain_smooth_alpha: f32,
+    bass_coeff_countdown: u8,
     treble_shelf: Biquad,
     preamp_lin: f32,
     stereo_width: f32,
@@ -815,6 +1092,8 @@ impl DspEngine {
     pub fn new(sample_rate: u32) -> Self {
         let sr = sample_rate.max(8000) as f32;
         let cf_alpha = 1.0 - (-2.0 * PI * 700.0 / sr).exp();
+        let mut bass_detector = Biquad::default();
+        bass_detector.set_low_pass(BASS_SHELF_FREQ_HZ, sr, std::f32::consts::FRAC_1_SQRT_2);
         Self {
             sample_rate: sr,
             bands: [Biquad::default(); BAND_COUNT],
@@ -822,6 +1101,14 @@ impl DspEngine {
             peq_active_count: 0,
             peq_enabled: false,
             bass_shelf: Biquad::default(),
+            bass_detector,
+            bass_user_gain_db: 0.0,
+            bass_current_gain_db: 0.0,
+            bass_envelope: 0.0,
+            bass_attack_alpha: 1.0 - (-1.0 / (sr * 0.005)).exp(),
+            bass_release_alpha: 1.0 - (-1.0 / (sr * 0.200)).exp(),
+            bass_gain_smooth_alpha: 1.0 - (-1.0 / (sr * 0.012)).exp(),
+            bass_coeff_countdown: 0,
             treble_shelf: Biquad::default(),
             preamp_lin: 1.0,
             stereo_width: 1.0,
@@ -851,6 +1138,11 @@ impl DspEngine {
         self.sample_rate = sr;
         self.release_coeff = (-1.0 / (sr * 0.050)).exp();
         self.crossfeed_lp_alpha = 1.0 - (-2.0 * PI * 700.0 / sr).exp();
+        self.bass_attack_alpha = 1.0 - (-1.0 / (sr * 0.005)).exp();
+        self.bass_release_alpha = 1.0 - (-1.0 / (sr * 0.200)).exp();
+        self.bass_gain_smooth_alpha = 1.0 - (-1.0 / (sr * 0.012)).exp();
+        self.bass_detector
+            .set_low_pass(BASS_SHELF_FREQ_HZ, sr, std::f32::consts::FRAC_1_SQRT_2);
         self.recompute(&self.last_params.clone());
     }
 
@@ -909,8 +1201,16 @@ impl DspEngine {
             }
         }
 
-        let bass_db = (params.bass_boost_pct.clamp(0.0, 100.0) / 100.0) * 12.0;
-        self.bass_shelf.set_low_shelf(80.0, self.sample_rate, bass_db);
+        let bass_db = (params.bass_boost_pct.clamp(0.0, 100.0) / 100.0) * BASS_MAX_GAIN_DB;
+        self.bass_user_gain_db = bass_db;
+        if bass_db < 0.01 {
+            self.bass_current_gain_db = 0.0;
+            self.bass_shelf.set_identity();
+        } else {
+            self.bass_current_gain_db = self.bass_current_gain_db.clamp(0.0, bass_db);
+            self.bass_shelf
+                .set_low_shelf(BASS_SHELF_FREQ_HZ, self.sample_rate, self.bass_current_gain_db);
+        }
         let treble_db = (params.treble_pct.clamp(0.0, 100.0) / 100.0) * 10.0;
         self.treble_shelf
             .set_high_shelf(4000.0, self.sample_rate, treble_db);
@@ -935,6 +1235,16 @@ impl DspEngine {
             b.reset();
         }
         self.bass_shelf.reset();
+        self.bass_detector.reset();
+        self.bass_envelope = 0.0;
+        self.bass_current_gain_db = self.bass_user_gain_db;
+        self.bass_coeff_countdown = 0;
+        if self.bass_user_gain_db >= 0.01 {
+            self.bass_shelf
+                .set_low_shelf(BASS_SHELF_FREQ_HZ, self.sample_rate, self.bass_user_gain_db);
+        } else {
+            self.bass_shelf.set_identity();
+        }
         self.treble_shelf.reset();
         self.crossfeed_lp_l = 0.0;
         self.crossfeed_lp_r = 0.0;
@@ -969,8 +1279,46 @@ impl DspEngine {
                     r = b.process(r, 1);
                 }
             }
-            l = self.bass_shelf.process(l, 0);
-            r = self.bass_shelf.process(r, 1);
+            // Dynamic Bass Boost (Android beta.9 parity): 100 Hz low-band headroom ceiling
+            // prevents loud masters from ducking vocals/mids while returning withheld gain as
+            // gentle low-band harmonics.
+            if self.bass_user_gain_db >= 0.01 {
+                let low_l = self.bass_detector.process(l, 0);
+                let low_r = self.bass_detector.process(r, 1);
+                let level = low_l.abs().max(low_r.abs());
+                let alpha = if level > self.bass_envelope {
+                    self.bass_attack_alpha
+                } else {
+                    self.bass_release_alpha
+                };
+                self.bass_envelope += (level - self.bass_envelope) * alpha;
+                let allowed_db = if self.bass_envelope > 1e-6 {
+                    (20.0 * (BASS_DYNAMIC_CEILING / self.bass_envelope).log10())
+                        .clamp(0.0, self.bass_user_gain_db)
+                } else {
+                    self.bass_user_gain_db
+                };
+                self.bass_current_gain_db +=
+                    (allowed_db - self.bass_current_gain_db) * self.bass_gain_smooth_alpha;
+                if self.bass_coeff_countdown == 0 {
+                    self.bass_shelf.set_low_shelf(
+                        BASS_SHELF_FREQ_HZ,
+                        self.sample_rate,
+                        self.bass_current_gain_db,
+                    );
+                    self.bass_coeff_countdown = 7;
+                } else {
+                    self.bass_coeff_countdown -= 1;
+                }
+                l = self.bass_shelf.process(l, 0);
+                r = self.bass_shelf.process(r, 1);
+                let harmonic_drive =
+                    ((self.bass_user_gain_db - allowed_db) / BASS_MAX_GAIN_DB).clamp(0.0, 1.0);
+                if harmonic_drive > 0.0 {
+                    l += 0.15 * harmonic_drive * (2.5 * low_l).tanh();
+                    r += 0.15 * harmonic_drive * (2.5 * low_r).tanh();
+                }
+            }
             l = self.treble_shelf.process(l, 0);
             r = self.treble_shelf.process(r, 1);
         }
@@ -1352,5 +1700,141 @@ Filter 3: OFF HSC Fc 8000 Hz Gain -2.0 dB Q 0.70
         assert!(curve[0].abs() < 0.3, "30 Hz should stay near 0 dB, got {}", curve[0]);
         assert!((curve[1] - 7.0).abs() < 0.25, "1 kHz should sum to ~+7 dB, got {}", curve[1]);
         assert!(curve[2].abs() < 0.3, "18 kHz should stay near 0 dB, got {}", curve[2]);
+    }
+
+    #[test]
+    fn dynamic_bass_boost_on_loud_master_does_not_duck_mids_or_clip() {
+        let sr = 48_000_u32;
+        let n = sr as usize * 2;
+        let dft_mag = |buf: &[f32], freq_hz: f32| -> f32 {
+            let mut re = 0.0_f64;
+            let mut im = 0.0_f64;
+            for (i, &s) in buf.iter().enumerate() {
+                let ph = 2.0 * std::f64::consts::PI * freq_hz as f64 * i as f64 / sr as f64;
+                re += s as f64 * ph.cos();
+                im -= s as f64 * ph.sin();
+            }
+            (2.0 * (re * re + im * im).sqrt() / buf.len() as f64) as f32
+        };
+
+        let measure = |bass_pct: f32, limiter: bool| -> (f32, f32, f32, f32) {
+            let mut dsp = DspEngine::new(sr);
+            let mut p = DspParams::default();
+            p.bass_boost_pct = bass_pct;
+            p.limiter_enabled = limiter;
+            dsp.update(&p);
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let t = i as f32 / sr as f32;
+                let s = 0.70 * (2.0 * PI * 60.0 * t).sin() + 0.25 * (2.0 * PI * 1000.0 * t).sin();
+                out.push(dsp.process_frame(s, s).0);
+            }
+            let steady = &out[sr as usize..];
+            let peak = steady.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+            (
+                dft_mag(steady, 60.0),
+                dft_mag(steady, 180.0),
+                dft_mag(steady, 1000.0),
+                peak,
+            )
+        };
+
+        let (bass_0, harm_0, mid_0, _) = measure(0.0, true);
+        let (bass_100, harm_100, mid_100, peak_100) = measure(100.0, true);
+        // Mids at 1 kHz must NOT be ducked heavily by bass boost on a loud master!
+        assert!(
+            mid_100 > mid_0 * 0.75,
+            "1 kHz mid ducked too hard: bass=0 {mid_0:.3} -> bass=100 {mid_100:.3}"
+        );
+        // Fundamental bass remains strong and withheld gain returns as 3rd-order low harmonics (180 Hz)
+        assert!(bass_100 >= bass_0 * 0.90, "bass dropped: {bass_0:.3} -> {bass_100:.3}");
+        assert!(
+            harm_100 > harm_0 + 0.015,
+            "expected low-band harmonic enhancement on loud master: {harm_0:.4} -> {harm_100:.4}"
+        );
+        assert!(peak_100 <= 0.96, "limiter peak exceeded: {peak_100:.3}");
+    }
+
+    #[test]
+    fn compute_safe_preamp_guard_handles_geq_and_peq_without_counting_dynamic_bass() {
+        let flat = DspParams::default();
+        assert_eq!(compute_safe_preamp_db(&flat, 48_000.0), 0.0);
+
+        // Bass boost alone does NOT force negative preamp (dynamic ceiling handles bass)
+        let mut bass_only = DspParams::default();
+        bass_only.bass_boost_pct = 100.0;
+        assert_eq!(compute_safe_preamp_db(&bass_only, 48_000.0), 0.0);
+
+        // GEQ + PEQ stack at 1 kHz (+3 + +4 = +7 dB) -> safe preamp <= -7.0 dB snapped to 0.5 dB
+        let mut stacked = DspParams::default();
+        stacked.bands_db[17] = 3.0;
+        stacked.peq_enabled = true;
+        stacked.peq_bands = vec![PeqBand {
+            enabled: true,
+            filter_type: PeqFilterType::Peaking,
+            freq_hz: 1000.0,
+            gain_db: 4.0,
+            q: 1.5,
+        }];
+        let safe = compute_safe_preamp_db(&stacked, 48_000.0);
+        assert!(safe <= -7.0 && safe >= -8.0, "unexpected safe preamp {safe}");
+        assert!((safe * 2.0 - (safe * 2.0).round()).abs() < 1e-4);
+    }
+
+    #[test]
+    fn preset_bundle_sha256_roundtrips_android_and_windows_and_rejects_tamper() {
+        // FIPS 180-4 known SHA-256 test vector ("abc")
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let mut p1 = DspParams::default();
+        p1.preamp_db = -2.0;
+        p1.bands_db[0] = 4.5;
+        let mut p2 = DspParams::default();
+        p2.peq_enabled = true;
+        p2.peq_bands = vec![PeqBand {
+            enabled: true,
+            filter_type: PeqFilterType::LowShelf,
+            freq_hz: 90.0,
+            gain_db: 3.5,
+            q: 0.71,
+        }];
+
+        let bundle = export_preset_bundle_json(&[("IEM [Warm]", &p1), ("Desk {Studio}", &p2)]);
+        assert!(bundle.contains("\"shyntax-preset-bundle-v1\""));
+        assert!(bundle.contains("\"bands_31_db\""));
+        assert!(bundle.contains("\"freq_hz\""));
+
+        let imported = import_preset_bundle_json(&bundle).expect("bundle should verify & parse");
+        assert_eq!(imported.len(), 2);
+        assert_eq!(imported[0].0, "IEM [Warm]");
+        assert!((imported[0].1.bands_db[0] - 4.5).abs() < 1e-3);
+        assert_eq!(imported[1].0, "Desk {Studio}");
+        assert!(imported[1].1.peq_enabled);
+        assert!((imported[1].1.peq_bands[0].freq_hz - 90.0).abs() < 1e-2);
+        assert!((imported[1].1.peq_bands[0].gain_db - 3.5).abs() < 1e-2);
+
+        // Tampering payload without updating sha256 must fail
+        let tampered = bundle.replacen("4.50", "9.50", 1);
+        assert!(import_preset_bundle_json(&tampered).is_err());
+
+        // Also verifies direct Android EqProfileCodec JSON payload (bands_31_db + freq_hz + gain_db)
+        let android_json = r#"{
+  "format": "shyntax-eq-v2",
+  "name": "Android Chu II",
+  "preamp_db": -3.00,
+  "eq_enabled": true,
+  "bands_31_db": [0.00,0.00,0.00,0.00,0.00,0.00,0.00,0.00,0.00,0.00,0.00,0.00,0.00,0.00,0.00,0.00,0.00,2.50,0.00,0.00,0.00,0.00,0.00,0.00,0.00,0.00,0.00,0.00,0.00,0.00,0.00],
+  "peq_enabled": true,
+  "peq_bands": [{"enabled":true,"type":"LSC","freq_hz":85.0,"gain_db":1.50,"q":0.70}]
+}"#;
+        let (aname, aparams) = import_profile_json(android_json).expect("Android JSON must import");
+        assert_eq!(aname, "Android Chu II");
+        assert!((aparams.bands_db[17] - 2.5).abs() < 1e-3);
+        assert_eq!(aparams.peq_bands.len(), 1);
+        assert!((aparams.peq_bands[0].freq_hz - 85.0).abs() < 1e-2);
+        assert!((aparams.peq_bands[0].gain_db - 1.5).abs() < 1e-2);
     }
 }

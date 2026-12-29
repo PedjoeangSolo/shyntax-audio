@@ -17,10 +17,10 @@ use audio::{
     VIS_SAMPLES,
 };
 use dsp::{
-    combined_response_db_curve, expand_10_to_31, export_graphic_eq, export_parametric_eq,
-    export_profile_json, import_profile_json, parse_db_input, parse_graphic_eq,
-    parse_parametric_eq, recommended_auto_preamp_db, DspParams, PeqBand, BAND_COUNT, EQ_LABELS,
-    PEQ_MAX_BANDS, PRESETS, TEN_BAND_INDICES, TEN_BAND_LABELS,
+    combined_response_db_curve, compute_safe_preamp_db, expand_10_to_31, export_graphic_eq,
+    export_parametric_eq, export_preset_bundle_json, export_profile_json,
+    import_preset_bundle_json, parse_db_input, parse_graphic_eq, parse_parametric_eq, DspParams,
+    PeqBand, BAND_COUNT, EQ_LABELS, PEQ_MAX_BANDS, PRESETS, TEN_BAND_INDICES, TEN_BAND_LABELS,
 };
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Layout, Pos2, Rect, RichText, ScrollArea, Sense, Slider,
@@ -207,6 +207,7 @@ struct ShyntaxApp {
     crossfade_secs: f32,
     dsp: DspParams,
     band_view_31: bool,
+    auto_preamp_guard: bool,
     selected_preset: String,
     custom_presets: Vec<(String, [f32; BAND_COUNT])>,
     custom_preset_name: String,
@@ -349,6 +350,7 @@ impl ShyntaxApp {
             crossfade_secs: loaded.crossfade_secs,
             dsp: loaded.dsp,
             band_view_31: loaded.band_view_31,
+            auto_preamp_guard: loaded.auto_preamp_guard,
             selected_preset: loaded.selected_preset,
             custom_presets: loaded.custom_presets,
             custom_preset_name: String::new(),
@@ -416,6 +418,7 @@ impl ShyntaxApp {
             speed: self.speed,
             pitch_semitones: self.pitch_semitones,
             band_view_31: self.band_view_31,
+            auto_preamp_guard: self.auto_preamp_guard,
             bit_perfect: self.bit_perfect,
             output_device: self.output_device.clone(),
             shuffle: self.shuffle,
@@ -741,11 +744,38 @@ impl ShyntaxApp {
         }
     }
 
-    /// Unified smart importer: auto-detects Shyntax JSON Profile, AutoEQ ParametricEQ, or GraphicEQ.
+    /// Unified smart importer: auto-detects `.shyntax-preset` multi-preset bundles, Shyntax JSON Profile, AutoEQ ParametricEQ, or GraphicEQ.
     fn apply_graphic_eq_import(&mut self) -> Result<(), String> {
         let raw = self.graphic_eq_text.trim();
         if raw.starts_with('{') {
-            let (name, imported) = import_profile_json(raw)?;
+            let list = import_preset_bundle_json(raw)?;
+            if list.len() > 1 {
+                for (pname, pparams) in &list {
+                    let clean = settings::sanitize_preset_name(pname);
+                    if !clean.is_empty() {
+                        if let Some(existing) = self
+                            .custom_presets
+                            .iter_mut()
+                            .find(|(n, _)| n.eq_ignore_ascii_case(&clean))
+                        {
+                            existing.1 = pparams.bands_db;
+                        } else {
+                            self.custom_presets.push((clean, pparams.bands_db));
+                        }
+                    }
+                }
+                let (first_name, first_dsp) = list[0].clone();
+                self.dsp = first_dsp;
+                self.selected_preset = first_name;
+                self.numeric_edit_target = None;
+                self.sync_dsp();
+                self.status = format!(
+                    "Bundel .shyntax-preset ({} profil, SHA-256 terverifikasi) diimpor",
+                    list.len()
+                );
+                return Ok(());
+            }
+            let (name, imported) = list.into_iter().next().unwrap();
             self.dsp = imported;
             self.selected_preset = name.clone();
             self.numeric_edit_target = None;
@@ -1042,6 +1072,7 @@ impl ShyntaxApp {
         self.speed = restored.speed;
         self.pitch_semitones = restored.pitch_semitones;
         self.band_view_31 = restored.band_view_31;
+        self.auto_preamp_guard = restored.auto_preamp_guard;
         self.shuffle = restored.shuffle;
         self.repeat_mode = restored.repeat_mode;
         self.replay_gain_mode = restored.replay_gain_mode;
@@ -2763,10 +2794,10 @@ impl ShyntaxApp {
         let mut dsp_dirty = false;
         let mut save_now = false;
 
-        let auto_preamp = recommended_auto_preamp_db(&self.dsp.bands_db, self.band_view_31);
+        let auto_preamp = compute_safe_preamp_db(&self.dsp, 48_000.0);
         let peak_boost = -auto_preamp;
         let est_peak = (if self.dsp.eq_enabled { peak_boost } else { 0.0 }) + self.dsp.preamp_db;
-        let needs_auto_preamp = self.dsp.eq_enabled && peak_boost > 0.5 && est_peak > 0.5;
+        let needs_auto_preamp = self.dsp.eq_enabled && peak_boost > 0.4 && est_peak > 0.5;
 
         // Equalizer Hero Header Row
         ui.horizontal(|ui| {
@@ -2969,23 +3000,55 @@ impl ShyntaxApp {
                     }
                 }
 
-                if needs_auto_preamp
-                    && ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(format!("⚡ Auto-Preamp ({:+.1} dB)", auto_preamp))
-                                    .color(WARNING)
-                                    .strong()
-                                    .size(11.5),
-                            )
-                            .fill(Color32::from_rgba_unmultiplied(0xFF, 0xBD, 0x59, 28))
-                            .stroke(Stroke::new(1.0_f32, WARNING))
-                            .corner_radius(CornerRadius::same(10)),
+                let guard_on = self.auto_preamp_guard;
+                let guard_label = if guard_on {
+                    format!("⚡ Auto-Preamp ON ({:+.1} dB)", auto_preamp)
+                } else if needs_auto_preamp {
+                    format!("⚡ Auto-Preamp ({:+.1} dB)", auto_preamp)
+                } else {
+                    "⚡ Auto-Preamp".to_string()
+                };
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(guard_label)
+                                .color(if guard_on {
+                                    ICE_BLUE
+                                } else if needs_auto_preamp {
+                                    WARNING
+                                } else {
+                                    MUTED
+                                })
+                                .strong()
+                                .size(11.5),
                         )
-                        .clicked()
+                        .fill(if guard_on {
+                            Color32::from_rgba_unmultiplied(0x62, 0xD9, 0xFF, 32)
+                        } else if needs_auto_preamp {
+                            Color32::from_rgba_unmultiplied(0xFF, 0xBD, 0x59, 28)
+                        } else {
+                            CARD_BG
+                        })
+                        .stroke(if guard_on {
+                            Stroke::new(1.0_f32, ICE_BLUE)
+                        } else if needs_auto_preamp {
+                            Stroke::new(1.0_f32, WARNING)
+                        } else {
+                            border_glass()
+                        })
+                        .corner_radius(CornerRadius::same(10)),
+                    )
+                    .on_hover_text("Pelindung Headroom EQ/PEQ otomatis: menahan puncak kurva biquad di ≤ 0 dB (Bass Boost dinamis beta.9 dikecualikan)")
+                    .clicked()
                 {
-                    self.dsp.preamp_db = auto_preamp;
-                    dsp_dirty = true;
+                    self.auto_preamp_guard = !self.auto_preamp_guard;
+                    if self.auto_preamp_guard {
+                        self.dsp.preamp_db = auto_preamp;
+                        dsp_dirty = true;
+                        self.status = format!("Auto-Preamp Guard aktif ({:+.1} dB)", auto_preamp);
+                    } else {
+                        self.status = "Auto-Preamp Guard nonaktif".to_string();
+                    }
                     save_now = true;
                 }
             });
@@ -3161,6 +3224,77 @@ impl ShyntaxApp {
                             }
                         }
                         if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("📦 .shyntax-preset").color(ICE_BLUE).size(10.5),
+                                )
+                                .fill(CARD_RAISED)
+                                .stroke(border_glass())
+                                .corner_radius(CornerRadius::same(8)),
+                            )
+                            .on_hover_text("Simpan bundel multi-preset (.shyntax-preset + SHA-256) untuk Android ↔ Windows")
+                            .clicked()
+                        {
+                            let mut owned: Vec<(String, DspParams)> = Vec::new();
+                            owned.push((self.selected_preset.clone(), self.dsp.clone()));
+                            for (cname, cbands) in &self.custom_presets {
+                                if !cname.eq_ignore_ascii_case(&self.selected_preset) {
+                                    let mut cp = self.dsp.clone();
+                                    cp.eq_enabled = true;
+                                    cp.peq_enabled = false;
+                                    cp.bands_db = *cbands;
+                                    owned.push((cname.clone(), cp));
+                                }
+                            }
+                            let refs: Vec<(&str, &DspParams)> =
+                                owned.iter().map(|(n, p)| (n.as_str(), p)).collect();
+                            let bundle = export_preset_bundle_json(&refs);
+                            self.graphic_eq_text = bundle.clone();
+                            if let Some(dest) = os_integration::pick_save_file(
+                                "Simpan Bundel Preset — SHYNTAX AUDIO",
+                                "shyntax_presets.shyntax-preset",
+                                "Shyntax Preset Bundle",
+                                "shyntax-preset",
+                            ) {
+                                match std::fs::write(&dest, bundle) {
+                                    Ok(()) => {
+                                        self.status = format!(
+                                            "Bundel .shyntax-preset ({} profil, SHA-256) disimpan ke {}",
+                                            refs.len(),
+                                            dest.display()
+                                        );
+                                    }
+                                    Err(e) => self.status = format!("Gagal menyimpan bundel: {e}"),
+                                }
+                            }
+                        }
+                        if ui
+                            .small_button("📋 Bundel")
+                            .on_hover_text("Salin bundel .shyntax-preset (SHA-256) ke clipboard")
+                            .clicked()
+                        {
+                            let mut owned: Vec<(String, DspParams)> = Vec::new();
+                            owned.push((self.selected_preset.clone(), self.dsp.clone()));
+                            for (cname, cbands) in &self.custom_presets {
+                                if !cname.eq_ignore_ascii_case(&self.selected_preset) {
+                                    let mut cp = self.dsp.clone();
+                                    cp.eq_enabled = true;
+                                    cp.peq_enabled = false;
+                                    cp.bands_db = *cbands;
+                                    owned.push((cname.clone(), cp));
+                                }
+                            }
+                            let refs: Vec<(&str, &DspParams)> =
+                                owned.iter().map(|(n, p)| (n.as_str(), p)).collect();
+                            let bundle = export_preset_bundle_json(&refs);
+                            self.graphic_eq_text = bundle.clone();
+                            ui.ctx().copy_text(bundle);
+                            self.status = format!(
+                                "Bundel .shyntax-preset ({} profil, SHA-256) disalin ke clipboard",
+                                refs.len()
+                            );
+                        }
+                        if ui
                             .small_button("📋 JSON")
                             .on_hover_text("Salin JSON profil ke clipboard")
                             .clicked()
@@ -3199,7 +3333,7 @@ impl ShyntaxApp {
                         .desired_width(f32::INFINITY)
                         .font(egui::FontId::monospace(10.5))
                         .hint_text(
-                            "Tempel GraphicEQ, ParametricEQ (AutoEQ/Squiglink), atau JSON Profil Shyntax Audio...",
+                            "Tempel GraphicEQ, ParametricEQ (AutoEQ/Squiglink), JSON Profil, atau Bundel .shyntax-preset...",
                         ),
                 );
             });
@@ -4019,6 +4153,12 @@ impl ShyntaxApp {
         });
 
         if dsp_dirty {
+            if self.auto_preamp_guard {
+                let safe = compute_safe_preamp_db(&self.dsp, 48_000.0);
+                if (self.dsp.preamp_db - safe).abs() >= 0.25 {
+                    self.dsp.preamp_db = safe;
+                }
+            }
             self.sync_dsp();
         }
         if save_now {
@@ -4399,6 +4539,7 @@ impl ShyntaxApp {
                         speed: self.speed,
                         pitch_semitones: self.pitch_semitones,
                         band_view_31: self.band_view_31,
+                        auto_preamp_guard: self.auto_preamp_guard,
                         bit_perfect: self.bit_perfect,
                         output_device: self.output_device.clone(),
                         shuffle: self.shuffle,
@@ -5423,6 +5564,7 @@ mod tests {
             crossfade_secs: 0.0,
             dsp: dsp.clone(),
             band_view_31: false,
+            auto_preamp_guard: false,
             selected_preset: "Flat".to_string(),
             custom_presets: Vec::new(),
             custom_preset_name: String::new(),
@@ -5619,6 +5761,22 @@ mod tests {
         assert!((app.dsp.crossfeed_pct - 65.0).abs() < 1e-3);
         assert!(app.dsp.mono);
         assert_eq!(app.dsp.dither_bits, 16);
+
+        // Cross-platform .shyntax-preset multi-preset bundle imports all presets & rejects tamper
+        let mut second_dsp = DspParams::default();
+        second_dsp.bands_db[17] = 5.0;
+        app.graphic_eq_text = export_preset_bundle_json(&[
+            ("Bundle Warm", &exported_dsp),
+            ("Bundle Vocal", &second_dsp),
+        ]);
+        app.apply_graphic_eq_import().expect("valid .shyntax-preset bundle should import");
+        assert_eq!(app.selected_preset, "Bundle Warm");
+        assert!(app.custom_presets.iter().any(|(n, _)| n == "Bundle Warm"));
+        assert!(app.custom_presets.iter().any(|(n, _)| n == "Bundle Vocal"));
+
+        let tampered_bundle = app.graphic_eq_text.replacen("2.50", "9.90", 1);
+        app.graphic_eq_text = tampered_bundle;
+        assert!(app.apply_graphic_eq_import().is_err());
 
         // Invalid text fails gracefully without overwriting bands
         app.graphic_eq_text = "invalid data".to_string();

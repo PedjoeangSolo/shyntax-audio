@@ -11,6 +11,7 @@ pub struct AppSettings {
     pub speed: f32,
     pub pitch_semitones: f32,
     pub band_view_31: bool,
+    pub auto_preamp_guard: bool,
     pub bit_perfect: bool,
     pub output_device: String,
     pub shuffle: bool,
@@ -43,6 +44,7 @@ impl Default for AppSettings {
             speed: 1.0,
             pitch_semitones: 0.0,
             band_view_31: true,
+            auto_preamp_guard: false,
             bit_perfect: false,
             output_device: String::new(),
             shuffle: false,
@@ -189,6 +191,7 @@ pub fn serialize(s: &AppSettings) -> String {
         s.pitch_semitones.clamp(-12.0, 12.0)
     ));
     out.push_str(&format!("band_view_31={}\n", s.band_view_31));
+    out.push_str(&format!("auto_preamp_guard={}\n", s.auto_preamp_guard));
     out.push_str(&format!("bit_perfect={}\n", s.bit_perfect));
     let dev = s.output_device.replace(['\r', '\n'], "");
     out.push_str(&format!("output_device={dev}\n"));
@@ -316,6 +319,11 @@ pub fn parse(text: &str) -> AppSettings {
             "band_view_31" => {
                 if let Ok(v) = val.parse::<bool>() {
                     s.band_view_31 = v;
+                }
+            }
+            "auto_preamp_guard" => {
+                if let Ok(v) = val.parse::<bool>() {
+                    s.auto_preamp_guard = v;
                 }
             }
             "bit_perfect" => {

@@ -126,8 +126,8 @@ pub fn pick_profile_file() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         rfd::FileDialog::new()
-            .set_title("Impor Profil EQ (.json / .txt) — SHYNTAX AUDIO")
-            .add_filter("EQ Profile", &["json", "txt"])
+            .set_title("Impor Profil EQ / Bundel (.shyntax-preset / .json / .txt) — SHYNTAX AUDIO")
+            .add_filter("Shyntax EQ / Bundle", &["shyntax-preset", "json", "txt"])
             .pick_file()
     }
     #[cfg(not(windows))]
