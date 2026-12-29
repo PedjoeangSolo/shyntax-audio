@@ -53,6 +53,16 @@ class AppBackupManagerTest {
     }
 
     @Test
+    fun restoringBackupNeverEnablesFullVolumeUsb() {
+        BitPerfectSettingsStore.setEnabled(context, true)
+        val bytes = ByteArrayOutputStream()
+        AppBackupManager.exportToStream(context, bytes).getOrThrow()
+        BitPerfectSettingsStore.setEnabled(context, false)
+        AppBackupManager.restoreFromStream(context, ByteArrayInputStream(bytes.toByteArray())).getOrThrow()
+        assertFalse(BitPerfectSettingsStore.isEnabled(context))
+    }
+
+    @Test
     fun exportAndRestoreRoundTripsAllNinePrefsLibraryCacheAndSyncsLiveBridge() {
         // Populate all 9 pref files + library_cache.json.
         context.getSharedPreferences("shyntax_library", Context.MODE_PRIVATE).edit()

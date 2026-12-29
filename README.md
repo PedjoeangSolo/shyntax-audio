@@ -1,8 +1,17 @@
-# SHYNTAX AUDIO — v2.0.0-beta.6
+# SHYNTAX AUDIO — v2.0.0-beta.8
 
 Pemutar musik Android native dengan Kotlin, Jetpack Compose, AndroidX Media3, dan mesin DSP Rust melalui JNI. Tampilan **Black Ice Blue**: gelap, biru es, tidak warna-warni.
 
-> **Status beta.** Rilis terbaru: [SHYNTAX AUDIO v2.0.0-beta.6 — Paket 1 Pro: A/B EQ, PEQ, Profil Output Otomatis & Widget](https://github.com/PedjoeangSolo/shyntax-audio/releases/tag/v2.0.0-beta.6) (prerelease). Semua rilis ada di [halaman Releases](https://github.com/PedjoeangSolo/shyntax-audio/releases).
+> **Versi pengembangan 2.0.0-beta.8.** Lihat [rilis dan prarilis yang sudah diterbitkan](https://github.com/PedjoeangSolo/shyntax-audio/releases). APK uji memakai nama **SHYNTAX AUDIO (Uji)** dan paket `com.shyntax.audio.debug` sehingga bisa dipasang berdampingan dengan versi rilis. Pustaka dan preferensinya terpisah.
+
+## Bit-Perfect USB di Android 14+
+
+1. Lepas headphone dan turunkan volume fisik DAC. Suara bisa keluar dengan volume penuh.
+2. Buka **Mesin Suara** atau **Pengaturan Output Audio**, lalu nyalakan **Bit-Perfect USB**. Pilih **Batal** untuk mempertahankan pengaturan saat ini atau **Jeda dan aktifkan** untuk melanjutkan.
+3. Periksa status DAC sebelum menekan Putar. Status **Aktif** memerlukan konfirmasi Android untuk format yang sedang diputar. Dukungan bergantung pada perangkat dan driver USB.
+4. Selama mode USB menyala, DSP memakai Bypass, resampler nonaktif, tempo 1× dan pitch 0. Kartu USB menampilkan pengaturan yang akan kembali saat mode dimatikan. Pengaturan tersebut tetap tersimpan walau aplikasi dimulai ulang.
+
+Saat beralih dari beta.7, konfirmasi ulang diperlukan. Aplikasi memulihkan mode DSP lama jika masih tersimpan. Nilai tempo, pitch dan resampler yang sudah ditimpa beta.7 perlu diatur kembali satu kali. Mengimpor cadangan pengaturan output tidak mengaktifkan Bit-Perfect.
 
 ## Screenshot
 
@@ -53,7 +62,7 @@ Screenshot asli dari HP pengembang saat menjalankan **v2.0.0-beta.5** (label ver
 - Angka sumber adalah milik berkas, bukan bukti sinyal akhir di DAC.
 
 ## Batas yang jujur
-- **Tidak ada klaim bit-perfect, Hi-Res output, atau exclusive USB.** Mixer Android tetap di jalur; EQ/DSP/tempo/pitch mengubah sinyal.
+- Bit-Perfect USB masih eksperimental. Konfirmasi mixer Android tidak membuktikan bit yang sampai ke DAC fisik. Jalur Float32 tidak menjamin ketepatan semua bit untuk sumber 32-bit.
 - Deteksi perangkat USB hanya membuktikan Android mengekspos endpoint audio USB, bukan membuktikan sample rate yang sampai ke DAC.
 - Tempo/pitch tidak berlaku di jalur Float32; diagnostik menyatakannya apa adanya.
 - Preset Milkdrop bawaan berasal dari koleksi presets-cream-of-the-crop yang diasumsikan domain publik oleh pengelolanya, bukan izin tertulis per pembuat; atribusi dan jalur penghapusan ada di [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md). Mesin projectM berlisensi LGPL-2.1 dan dibundel sebagai pustaka terpisah.
@@ -66,7 +75,19 @@ Media3/Android menangani MP3, AAC/M4A, WAV, FLAC, Ogg Vorbis, Opus, dan ALAC lew
 Kode Shyntax Audio berlisensi **MIT**. Komponen pihak ketiga tetap tunduk pada lisensinya masing-masing, lihat [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md).
 
 ## Build
-GitHub Actions workflow **Build SHYNTAX AUDIO APK**, atau lokal dengan JDK 17 dan Android SDK 35.
+Workflow **Build SHYNTAX AUDIO APK** dan **Release SHYNTAX AUDIO** memakai langkah native yang sama. Untuk build lokal di Linux, siapkan JDK 17, Gradle 8.9, Android SDK 35, CMake 3.22.1, Rustup, Git, Make, Python 3 dan NDK r28c. Tetapkan `ANDROID_HOME` ke direktori SDK. Jalankan dari akar repositori dengan Bash.
+
+```bash
+export NDK_PATH="$ANDROID_HOME/ndk/$(cat scripts/ndk-version.txt)"
+export MEDIA3_SOURCE_DIR="$(mktemp -d)/androidx-media"
+bash scripts/setup-media3-ffmpeg.sh
+bash scripts/build-rust-dsp.sh
+bash scripts/build-projectm.sh
+gradle :app:testDebugUnitTest :app:assembleDebug
+bash scripts/verify-native-in-apk.sh app/build/outputs/apk/debug/app-debug.apk
+```
+
+Gunakan direktori sementara baru untuk Media3 karena skrip menyiapkan ulang direktori tersebut. Verifikasi APK memeriksa pustaka wajib beserta alignment ZIP dan segmen ELF 16 KB untuk library 64-bit. Build rilis memerlukan kunci penandatanganan proyek.
 
 ## Berkontribusi
 Baca [CONTRIBUTING.md](CONTRIBUTING.md), [Code of Conduct](CODE_OF_CONDUCT.md), dan [Security Policy](SECURITY.md). Laporkan bug atau usulkan fitur lewat [Issues](https://github.com/PedjoeangSolo/shyntax-audio/issues).

@@ -225,15 +225,44 @@ class BitPerfectUsbTest {
     }
 
     @Test
+    fun bitPerfectKeepsSavedPlaybackSettingsAcrossRestartsAndRepeatedToggles() {
+        val manual = ResamplerSettings(ResamplerMode.MANUAL, 96_000, RustResamplerQuality.HIGH)
+        ResamplerSettingsStore.save(context, manual)
+        context.getSharedPreferences("shyntax_playback", Context.MODE_PRIVATE).edit()
+            .putFloat("speed", 1.25f).putInt("pitch", -3).apply()
+        for (mode in DspProcessingMode.entries) {
+            AudioEffectSettingsStore.saveDspMode(context, mode)
+            BitPerfectSettingsStore.setEnabled(context, true)
+            val forced = PlaybackSettings(DspProcessingMode.BYPASS, manual.copy(mode = ResamplerMode.OFF), 1f, 0)
+            assertEquals(forced, PlaybackSettings.load(context))
+            BitPerfectUsbController.initialize(context)
+            assertEquals(forced, PlaybackSettings.load(context))
+            assertEquals(manual, ResamplerSettingsStore.load(context))
+            assertEquals(mode, AudioEffectSettingsStore.loadDspMode(context))
+            BitPerfectUsbController.setEnabled(context, false)
+            assertEquals(PlaybackSettings(mode, manual, 1.25f, -3), PlaybackSettings.load(context))
+        }
+    }
+
+    @Test
+    fun beta7MigrationRecoversDspOnceWithoutGrantingVolumeConsent() {
+        val prefs = context.getSharedPreferences(ResamplerSettingsStore.OUTPUT_PREFS, Context.MODE_PRIVATE)
+        prefs.edit().putBoolean("bit_perfect_usb_enabled", true)
+            .putString("bit_perfect_prev_dsp_mode", "native").apply()
+        AudioEffectSettingsStore.saveDspMode(context, DspProcessingMode.BYPASS)
+        BitPerfectSettingsStore.migrateLegacy(context)
+        assertFalse(BitPerfectSettingsStore.isEnabled(context))
+        assertEquals(DspProcessingMode.NATIVE, PlaybackSettings.load(context).dspMode)
+        AudioEffectSettingsStore.saveDspMode(context, DspProcessingMode.BYPASS)
+        BitPerfectSettingsStore.migrateLegacy(context)
+        assertEquals(DspProcessingMode.BYPASS, PlaybackSettings.load(context).dspMode)
+    }
+
+    @Test
     fun bitPerfectSettingsStoreAndDiagnosticsReportStayHonest() {
         assertFalse(BitPerfectSettingsStore.isEnabled(context))
         BitPerfectSettingsStore.setEnabled(context, true)
         assertTrue(BitPerfectSettingsStore.isEnabled(context))
-
-        BitPerfectSettingsStore.savePreviousDspMode(context, DspProcessingMode.NATIVE)
-        // Saving BYPASS must never overwrite the remembered non-bypass mode
-        BitPerfectSettingsStore.savePreviousDspMode(context, DspProcessingMode.BYPASS)
-        assertEquals(DspProcessingMode.NATIVE, BitPerfectSettingsStore.loadPreviousDspMode(context))
 
         val bpSnap = BitPerfectRuntimeSnapshot(
             enabled = true,
@@ -255,5 +284,127 @@ class BitPerfectUsbTest {
         val text = diag.toDiagnosticReportText(appVersion = "2.0.0-beta.6")
         assertTrue(text.contains("USB Bit-Perfect : Aktif • USB Bit-Perfect (Android 14+)"))
         assertTrue(text.contains("96 kHz • 2 ch • PCM 32-bit"))
+    }
+
+    @Test
+    fun androidAudioFormatAndMedia3EncodingBridgeMatchAndHandleLegacyConstants() {
+        // Verify Media3 1.5.1 C constants match Android API 31+ AudioFormat constants directly
+        assertEquals(AudioFormat.ENCODING_PCM_16BIT, C.ENCODING_PCM_16BIT)
+        assertEquals(AudioFormat.ENCODING_PCM_FLOAT, C.ENCODING_PCM_FLOAT)
+        assertEquals(AudioFormat.ENCODING_PCM_24BIT_PACKED, C.ENCODING_PCM_24BIT)
+        assertEquals(AudioFormat.ENCODING_PCM_32BIT, C.ENCODING_PCM_32BIT)
+
+        // Verify explicit bridge round-trips all standard PCM encodings
+        assertEquals(AudioFormat.ENCODING_PCM_24BIT_PACKED, BitPerfectEncodingBridge.media3ToAndroidPcmEncoding(C.ENCODING_PCM_24BIT))
+        assertEquals(AudioFormat.ENCODING_PCM_32BIT, BitPerfectEncodingBridge.media3ToAndroidPcmEncoding(C.ENCODING_PCM_32BIT))
+        assertEquals(C.ENCODING_PCM_24BIT, BitPerfectEncodingBridge.androidToMedia3PcmEncoding(AudioFormat.ENCODING_PCM_24BIT_PACKED))
+        assertEquals(C.ENCODING_PCM_32BIT, BitPerfectEncodingBridge.androidToMedia3PcmEncoding(AudioFormat.ENCODING_PCM_32BIT))
+
+        // Defensive: even legacy Media3/ExoPlayer synthetic constants translate cleanly
+        assertEquals(AudioFormat.ENCODING_PCM_24BIT_PACKED, BitPerfectEncodingBridge.media3ToAndroidPcmEncoding(0x20000000))
+        assertEquals(AudioFormat.ENCODING_PCM_32BIT, BitPerfectEncodingBridge.media3ToAndroidPcmEncoding(0x30000000))
+        assertEquals(C.ENCODING_PCM_24BIT, BitPerfectEncodingBridge.androidToMedia3PcmEncoding(0x20000000))
+        assertEquals(C.ENCODING_PCM_32BIT, BitPerfectEncodingBridge.androidToMedia3PcmEncoding(0x30000000))
+    }
+
+    @Test
+    fun endToEnd24BitFlacActivatesPackerWithRealAndroidAudioFormatConstants() {
+        // Real Android 14 USB DAC candidates using android.media.AudioFormat constants (21 / 22)
+        val dac24Only = listOf(
+            BitPerfectMixerCandidate(AudioFormat.ENCODING_PCM_24BIT_PACKED, 96_000, AudioFormat.CHANNEL_OUT_STEREO, 2, true)
+        )
+        val dac32And24 = listOf(
+            BitPerfectMixerCandidate(AudioFormat.ENCODING_PCM_24BIT_PACKED, 96_000, AudioFormat.CHANNEL_OUT_STEREO, 2, true),
+            BitPerfectMixerCandidate(AudioFormat.ENCODING_PCM_32BIT, 96_000, AudioFormat.CHANNEL_OUT_STEREO, 2, true)
+        )
+
+        val flacSamples = intArrayOf(-8_388_608, -1_234_567, -1, 0, 1, 1_234_567, 8_388_607)
+        val floatInputFmt = AudioProcessor.AudioFormat(96_000, 2, C.ENCODING_PCM_FLOAT)
+
+        // 1) DAC exposing only AudioFormat.ENCODING_PCM_24BIT_PACKED (21) with AOSP C2SoftFlacDec float scale (s24 / 2^23)
+        val proc24 = BitPerfectOutputFormatProcessor(
+            targetEncodingResolver = { media3InEnc, sr, ch ->
+                val androidIn = BitPerfectEncodingBridge.media3ToAndroidPcmEncoding(media3InEnc)
+                BitPerfectMixerMatcher.selectBestCandidate(
+                    candidates = dac24Only,
+                    inputEncoding = androidIn,
+                    sampleRateHz = sr,
+                    channelCount = ch,
+                    preferredChannelMask = AudioFormat.CHANNEL_OUT_STEREO
+                )?.encoding // returns raw Android AudioFormat.ENCODING_PCM_24BIT_PACKED (21)
+            },
+            sourceBitDepthProvider = { 24 }
+        )
+        val out24Fmt = proc24.configure(floatInputFmt)
+        assertEquals(C.ENCODING_PCM_24BIT, out24Fmt.encoding)
+        assertEquals(AudioFormat.ENCODING_PCM_24BIT_PACKED, out24Fmt.encoding)
+        proc24.flush()
+        assertTrue(proc24.isActive())
+
+        val aospFloatIn = ByteBuffer.allocateDirect(flacSamples.size * 4).order(ByteOrder.nativeOrder())
+        for (s24 in flacSamples) {
+            aospFloatIn.putFloat((s24.toDouble() / 8_388_608.0).toFloat())
+        }
+        aospFloatIn.flip()
+        proc24.queueInput(aospFloatIn)
+        val out24 = proc24.output.order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(flacSamples.size * 3, out24.remaining())
+        for (expected in flacSamples) {
+            val b0 = out24.get().toInt() and 0xFF
+            val b1 = out24.get().toInt() and 0xFF
+            val b2 = out24.get().toInt()
+            assertEquals("AOSP FLAC 24-bit roundtrip mismatch", expected, b0 or (b1 shl 8) or (b2 shl 16))
+        }
+
+        // 2) DAC exposing AudioFormat.ENCODING_PCM_32BIT (22) with Media3 ToFloatPcmAudioProcessor scale
+        val proc32 = BitPerfectOutputFormatProcessor(
+            targetEncodingResolver = { media3InEnc, sr, ch ->
+                val androidIn = BitPerfectEncodingBridge.media3ToAndroidPcmEncoding(media3InEnc)
+                BitPerfectMixerMatcher.selectBestCandidate(
+                    candidates = dac32And24,
+                    inputEncoding = androidIn,
+                    sampleRateHz = sr,
+                    channelCount = ch,
+                    preferredChannelMask = AudioFormat.CHANNEL_OUT_STEREO
+                )?.encoding // returns raw Android AudioFormat.ENCODING_PCM_32BIT (22)
+            },
+            sourceBitDepthProvider = { 24 }
+        )
+        val out32Fmt = proc32.configure(floatInputFmt)
+        assertEquals(C.ENCODING_PCM_32BIT, out32Fmt.encoding)
+        assertEquals(AudioFormat.ENCODING_PCM_32BIT, out32Fmt.encoding)
+        proc32.flush()
+        assertTrue(proc32.isActive())
+
+        val media3FloatIn = ByteBuffer.allocateDirect(flacSamples.size * 4).order(ByteOrder.nativeOrder())
+        for (s24 in flacSamples) {
+            media3FloatIn.putFloat(((1.0 / 0x7FFFFFFF) * (s24 shl 8)).toFloat())
+        }
+        media3FloatIn.flip()
+        proc32.queueInput(media3FloatIn)
+        val out32 = proc32.output.order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(flacSamples.size * 4, out32.remaining())
+        for (expected in flacSamples) {
+            assertEquals(expected shl 8, out32.int)
+        }
+
+        // 3) Direct PCM_24BIT_PACKED -> PCM_32BIT lossless zero-pad
+        val direct24To32 = BitPerfectOutputFormatProcessor(
+            targetEncodingResolver = { _, _, _ -> AudioFormat.ENCODING_PCM_32BIT }
+        )
+        val directFmt = direct24To32.configure(AudioProcessor.AudioFormat(96_000, 2, C.ENCODING_PCM_24BIT))
+        assertEquals(C.ENCODING_PCM_32BIT, directFmt.encoding)
+        direct24To32.flush()
+        val in24 = ByteBuffer.allocateDirect(6).order(ByteOrder.LITTLE_ENDIAN)
+        val sA = 0x123456
+        val sB = -0x234567
+        in24.put((sA and 0xFF).toByte()).put(((sA shr 8) and 0xFF).toByte()).put(((sA shr 16) and 0xFF).toByte())
+        in24.put((sB and 0xFF).toByte()).put(((sB shr 8) and 0xFF).toByte()).put(((sB shr 16) and 0xFF).toByte())
+        in24.flip()
+        direct24To32.queueInput(in24)
+        val outDirect32 = direct24To32.output.order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(8, outDirect32.remaining())
+        assertEquals(sA shl 8, outDirect32.int)
+        assertEquals(sB shl 8, outDirect32.int)
     }
 }

@@ -7,13 +7,17 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioMixerAttributes
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import androidx.annotation.RequiresApi
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.media3.common.AudioAttributes as Media3AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.audio.AudioSink
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 
 /**
@@ -156,43 +160,102 @@ object BitPerfectMixerMatcher {
     }
 }
 
-/**
- * Persists the user's opt-in USB Bit-Perfect preference inside `shyntax_output`
- * (defaults to `false` because Android 14+ Bit-Perfect bypasses software volume control).
- */
-object BitPerfectSettingsStore {
-    const val KEY_BIT_PERFECT_USB = "bit_perfect_usb_enabled"
-    private const val KEY_PREV_DSP_MODE = "bit_perfect_prev_dsp_mode"
-
-    fun isEnabled(context: Context): Boolean {
-        return (context.applicationContext ?: context)
-            .getSharedPreferences(ResamplerSettingsStore.OUTPUT_PREFS, Context.MODE_PRIVATE)
-            .getBoolean(KEY_BIT_PERFECT_USB, false)
+/** Runtime overrides never replace the listener's saved settings, even across restarts. */
+internal data class PlaybackSettings(
+    val dspMode: DspProcessingMode,
+    val resampler: ResamplerSettings,
+    val speed: Float,
+    val pitch: Int
+) {
+    companion object {
+        fun load(context: Context, bitPerfect: Boolean = BitPerfectSettingsStore.isEnabled(context)): PlaybackSettings {
+            val resampler = ResamplerSettingsStore.load(context)
+            if (bitPerfect) {
+                return PlaybackSettings(DspProcessingMode.BYPASS, resampler.copy(mode = ResamplerMode.OFF), 1f, 0)
+            }
+            val prefs = context.getSharedPreferences("shyntax_playback", Context.MODE_PRIVATE)
+            return PlaybackSettings(
+                AudioEffectSettingsStore.loadDspMode(context),
+                resampler,
+                prefs.getFloat("speed", 1f).takeIf { it.isFinite() }?.coerceIn(0.5f, 2f) ?: 1f,
+                prefs.getInt("pitch", 0).coerceIn(-12, 12)
+            )
+        }
     }
+}
+
+object BitPerfectSettingsStore {
+    const val KEY_BIT_PERFECT_USB = "bit_perfect_usb_confirmed"
+    internal const val LEGACY_ENABLED = "bit_perfect_usb_enabled"
+    internal const val LEGACY_DSP = "bit_perfect_prev_dsp_mode"
+
+    private fun prefs(context: Context) =
+        context.getSharedPreferences(ResamplerSettingsStore.OUTPUT_PREFS, Context.MODE_PRIVATE)
+
+    // Beta.7 wrote Bypass into the user's preferences and kept only the former DSP mode.
+    // Recover it if available. Never carry an unconfirmed full-volume opt-in into beta.8.
+    fun migrateLegacy(context: Context) {
+        val output = prefs(context)
+        if (!output.contains(LEGACY_ENABLED) && !output.contains(LEGACY_DSP)) return
+        val previous = output.getString(LEGACY_DSP, null)
+        if (output.getBoolean(LEGACY_ENABLED, false) && previous != null &&
+            AudioEffectSettingsStore.loadDspMode(context) == DspProcessingMode.BYPASS
+        ) {
+            AudioEffectSettingsStore.saveDspMode(context, DspProcessingMode.fromStorageKey(previous))
+        }
+        output.edit().remove(LEGACY_ENABLED).remove(LEGACY_DSP).apply()
+    }
+
+    fun isEnabled(context: Context): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            prefs(context).getBoolean(KEY_BIT_PERFECT_USB, false)
 
     fun setEnabled(context: Context, enabled: Boolean) {
-        (context.applicationContext ?: context)
-            .getSharedPreferences(ResamplerSettingsStore.OUTPUT_PREFS, Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean(KEY_BIT_PERFECT_USB, enabled)
-            .apply()
+        prefs(context).edit().putBoolean(KEY_BIT_PERFECT_USB, enabled).apply()
+    }
+}
+
+/**
+ * Explicit boundary mapper between Android [AudioFormat] `ENCODING_PCM_*` constants
+ * (returned by `AudioManager.getSupportedMixerAttributes`) and Media3 [C] `ENCODING_PCM_*`
+ * constants (used by `AudioProcessor` and `AudioSink.AudioTrackConfig`).
+ *
+ * In Media3 1.4+ / 1.5.1, `C.ENCODING_PCM_24BIT == AudioFormat.ENCODING_PCM_24BIT_PACKED (21)`
+ * and `C.ENCODING_PCM_32BIT == AudioFormat.ENCODING_PCM_32BIT (22)`. Explicit mapping also
+ * defends against legacy synthetic Media3/ExoPlayer constants (`0x20000000` / `0x30000000`)
+ * so the 24/32-bit packer and AudioTrack matching never depend on implicit numeric identity.
+ */
+@OptIn(UnstableApi::class)
+object BitPerfectEncodingBridge {
+    private const val LEGACY_MEDIA3_PCM_24BIT = 0x20000000
+    private const val LEGACY_MEDIA3_PCM_32BIT = 0x30000000
+
+    fun media3ToAndroidPcmEncoding(media3Encoding: Int): Int = when (media3Encoding) {
+        C.ENCODING_PCM_16BIT -> AndroidAudioEncodings.ENCODING_PCM_16BIT
+        C.ENCODING_PCM_FLOAT -> AndroidAudioEncodings.ENCODING_PCM_FLOAT
+        C.ENCODING_PCM_24BIT, LEGACY_MEDIA3_PCM_24BIT -> AndroidAudioEncodings.ENCODING_PCM_24BIT_PACKED
+        C.ENCODING_PCM_32BIT, LEGACY_MEDIA3_PCM_32BIT -> AndroidAudioEncodings.ENCODING_PCM_32BIT
+        else -> when (media3Encoding) {
+            AndroidAudioEncodings.ENCODING_PCM_16BIT -> AndroidAudioEncodings.ENCODING_PCM_16BIT
+            AndroidAudioEncodings.ENCODING_PCM_FLOAT -> AndroidAudioEncodings.ENCODING_PCM_FLOAT
+            AndroidAudioEncodings.ENCODING_PCM_24BIT_PACKED -> AndroidAudioEncodings.ENCODING_PCM_24BIT_PACKED
+            AndroidAudioEncodings.ENCODING_PCM_32BIT -> AndroidAudioEncodings.ENCODING_PCM_32BIT
+            else -> AndroidAudioEncodings.ENCODING_INVALID
+        }
     }
 
-    fun savePreviousDspMode(context: Context, mode: DspProcessingMode) {
-        if (mode == DspProcessingMode.BYPASS) return
-        (context.applicationContext ?: context)
-            .getSharedPreferences(ResamplerSettingsStore.OUTPUT_PREFS, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_PREV_DSP_MODE, mode.storageKey)
-            .apply()
-    }
-
-    fun loadPreviousDspMode(context: Context): DspProcessingMode {
-        val raw = (context.applicationContext ?: context)
-            .getSharedPreferences(ResamplerSettingsStore.OUTPUT_PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_PREV_DSP_MODE, null)
-        return if (raw.isNullOrBlank()) DspProcessingMode.NATIVE
-        else DspProcessingMode.fromStorageKey(raw)
+    fun androidToMedia3PcmEncoding(androidEncoding: Int): Int = when (androidEncoding) {
+        AndroidAudioEncodings.ENCODING_PCM_16BIT -> C.ENCODING_PCM_16BIT
+        AndroidAudioEncodings.ENCODING_PCM_FLOAT -> C.ENCODING_PCM_FLOAT
+        AndroidAudioEncodings.ENCODING_PCM_24BIT_PACKED, LEGACY_MEDIA3_PCM_24BIT -> C.ENCODING_PCM_24BIT
+        AndroidAudioEncodings.ENCODING_PCM_32BIT, LEGACY_MEDIA3_PCM_32BIT -> C.ENCODING_PCM_32BIT
+        else -> when (androidEncoding) {
+            C.ENCODING_PCM_16BIT -> C.ENCODING_PCM_16BIT
+            C.ENCODING_PCM_FLOAT -> C.ENCODING_PCM_FLOAT
+            C.ENCODING_PCM_24BIT -> C.ENCODING_PCM_24BIT
+            C.ENCODING_PCM_32BIT -> C.ENCODING_PCM_32BIT
+            else -> C.ENCODING_INVALID
+        }
     }
 }
 
@@ -219,15 +282,32 @@ object BitPerfectUsbController {
     @Volatile
     private var lastAppliedAudioAttributes: AndroidAudioAttributes? = null
 
+    private val snapshotRef = AtomicReference(BitPerfectRuntimeSnapshot.INITIAL)
+
     var runtimeSnapshot by mutableStateOf(BitPerfectRuntimeSnapshot.INITIAL)
         private set
 
     val isEnabled: Boolean
         get() = enabledFlag
 
+    /** Lock-free O(1) read of the latest snapshot, safe from audio and background threads. */
+    fun currentSnapshot(): BitPerfectRuntimeSnapshot = snapshotRef.get()
+
     private fun publish(next: BitPerfectRuntimeSnapshot) {
-        if (runtimeSnapshot != next) {
-            runtimeSnapshot = next
+        val prev = snapshotRef.getAndSet(next)
+        if (prev == next && runtimeSnapshot == next) return
+        val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull()
+        if (mainLooper == null || Looper.myLooper() == mainLooper) {
+            if (runtimeSnapshot != next) {
+                runtimeSnapshot = next
+            }
+        } else {
+            Handler(mainLooper).post {
+                val latest = snapshotRef.get()
+                if (runtimeSnapshot != latest) {
+                    runtimeSnapshot = latest
+                }
+            }
         }
     }
 
@@ -241,9 +321,9 @@ object BitPerfectUsbController {
     fun setEnabled(context: Context, enabled: Boolean) {
         val app = context.applicationContext ?: context
         appContext = app
-        enabledFlag = enabled
-        BitPerfectSettingsStore.setEnabled(app, enabled)
-        if (!enabled) {
+        enabledFlag = enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+        BitPerfectSettingsStore.setEnabled(app, enabledFlag)
+        if (!enabledFlag) {
             clearActivePreferredMixer(app)
             publish(BitPerfectRuntimeSnapshot.INITIAL)
         } else {
@@ -269,9 +349,11 @@ object BitPerfectUsbController {
     }
 
     fun isCurrentAppPathBitExact(context: Context): Boolean {
-        val dspMode = DspRuntimeState.uiStatus.requestedMode
+        val status = DspRuntimeState.currentStatus()
+        // A live resampler can be pending reconfiguration after switching to Bypass.
+        if (status.resampler.activeEngine != ActiveResamplerEngine.NONE) return false
         return BitPerfectMixerMatcher.isAppPathBitExact(
-            dspMode = dspMode,
+            dspMode = status.requestedMode,
             playbackSpeed = currentPlaybackSpeed,
             pitchSemitones = currentPitchSemitones
         )
@@ -281,8 +363,10 @@ object BitPerfectUsbController {
      * Queries whether the connected USB DAC wants a specific lossless PCM encoding
      * (e.g. `PCM_32BIT` or `PCM_24BIT_PACKED`) for `MIXER_BEHAVIOR_BIT_PERFECT`
      * so [BitPerfectOutputFormatProcessor] can pack samples losslessly before `AudioTrack`.
-     * Returns `null` when Bit-Perfect is disabled, unsupported, or not applicable.
+     * Returns a Media3 [C] PCM encoding constant, or `null` when Bit-Perfect is disabled,
+     * unsupported, or not applicable.
      */
+    @OptIn(UnstableApi::class)
     fun resolveTargetBitPerfectEncoding(
         inputEncoding: Int,
         sampleRateHz: Int,
@@ -293,18 +377,22 @@ object BitPerfectUsbController {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return null
         if (!isCurrentAppPathBitExact(ctx)) return null
 
+        val androidInputEncoding = BitPerfectEncodingBridge.media3ToAndroidPcmEncoding(inputEncoding)
+        if (androidInputEncoding == AndroidAudioEncodings.ENCODING_INVALID) return null
+
         val audioManager = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return null
         val usbDevice = findActiveUsbOutputDevice(audioManager) ?: return null
         val candidates = Api34MixerAttributesBridge.querySupportedCandidates(audioManager, usbDevice)
         val channelMask = standardChannelOutMask(channelCount)
         val matched = BitPerfectMixerMatcher.selectBestCandidate(
             candidates = candidates,
-            inputEncoding = inputEncoding,
+            inputEncoding = androidInputEncoding,
             sampleRateHz = sampleRateHz,
             channelCount = channelCount,
             preferredChannelMask = channelMask
         ) ?: return null
-        return matched.encoding
+        val media3Encoding = BitPerfectEncodingBridge.androidToMedia3PcmEncoding(matched.encoding)
+        return media3Encoding.takeIf { it != C.ENCODING_INVALID }
     }
 
     /**
@@ -366,19 +454,27 @@ object BitPerfectUsbController {
 
         val deviceName = usbDevice.productName?.toString()?.takeIf { it.isNotBlank() } ?: "USB DAC"
         val channelCount = Integer.bitCount(audioTrackConfig.channelConfig).coerceAtLeast(1)
+        val androidTrackEncoding = BitPerfectEncodingBridge.media3ToAndroidPcmEncoding(audioTrackConfig.encoding)
         val candidates = Api34MixerAttributesBridge.querySupportedCandidates(audioManager, usbDevice)
-        val exactMatch = BitPerfectMixerMatcher.selectBestCandidate(
-            candidates = candidates,
-            inputEncoding = audioTrackConfig.encoding,
-            sampleRateHz = audioTrackConfig.sampleRate,
-            channelCount = channelCount,
-            preferredChannelMask = audioTrackConfig.channelConfig
-        )?.takeIf { it.encoding == audioTrackConfig.encoding }
+        val exactMatch = if (androidTrackEncoding == AndroidAudioEncodings.ENCODING_INVALID) {
+            null
+        } else {
+            BitPerfectMixerMatcher.selectBestCandidate(
+                candidates = candidates,
+                inputEncoding = androidTrackEncoding,
+                sampleRateHz = audioTrackConfig.sampleRate,
+                channelCount = channelCount,
+                preferredChannelMask = audioTrackConfig.channelConfig
+            )?.takeIf { it.encoding == androidTrackEncoding }
+        }
 
         if (exactMatch == null) {
             clearActivePreferredMixer(app)
             val rateLabel = AudioCapabilityFormatter.formatRateHz(audioTrackConfig.sampleRate)
-            val encLabel = AudioCapabilityFormatter.encodingName(audioTrackConfig.encoding)
+            val encLabel = AudioCapabilityFormatter.encodingName(
+                if (androidTrackEncoding != AndroidAudioEncodings.ENCODING_INVALID) androidTrackEncoding
+                else audioTrackConfig.encoding
+            )
             val hasAnyBp = candidates.any { it.isBitPerfect }
             val detail = if (hasAnyBp) {
                 "$deviceName mendukung Bit-Perfect pada sebagian format, tetapi tidak untuk $rateLabel • $encLabel ($channelCount ch). Jatuh aman ke AudioTrack standar."
@@ -469,6 +565,9 @@ object BitPerfectUsbController {
         val audioManager = app.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         val usbDevice = audioManager?.let { findActiveUsbOutputDevice(it) }
         if (usbDevice == null) {
+            if (lastAppliedUsbDeviceId != null) {
+                clearActivePreferredMixer(app)
+            }
             publish(
                 BitPerfectRuntimeSnapshot(
                     enabled = true,
@@ -479,7 +578,7 @@ object BitPerfectUsbController {
             return
         }
         // Keep an already verified active session intact if the same USB DAC is still attached.
-        if (runtimeSnapshot.isActivelyBitPerfect && lastAppliedUsbDeviceId == usbDevice.id) {
+        if (snapshotRef.get().isActivelyBitPerfect && lastAppliedUsbDeviceId == usbDevice.id) {
             return
         }
         val deviceName = usbDevice.productName?.toString()?.takeIf { it.isNotBlank() } ?: "USB DAC"

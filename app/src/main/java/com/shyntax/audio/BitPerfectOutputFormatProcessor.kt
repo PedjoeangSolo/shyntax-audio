@@ -55,6 +55,24 @@ object BitPerfectPcmPacker {
         input.position(i)
     }
 
+    /** Zero-pads little-endian 24-bit packed signed PCM into MSB-aligned 32-bit little-endian PCM. */
+    fun packPcm24ToPcm32Le(input: ByteBuffer, output: ByteBuffer) {
+        val pos = input.position()
+        val limit = input.limit()
+        var i = pos
+        while (i + 2 < limit) {
+            val b0 = input.get(i)
+            val b1 = input.get(i + 1)
+            val b2 = input.get(i + 2)
+            output.put(0)
+            output.put(b0)
+            output.put(b1)
+            output.put(b2)
+            i += 3
+        }
+        input.position(i)
+    }
+
     /**
      * Converts native-endian Float32 samples from Media3's `ToFloatPcmAudioProcessor`
      * back to exact 24-bit packed little-endian signed integer PCM.
@@ -133,7 +151,7 @@ object BitPerfectPcmPacker {
  * Tail Media3 [AudioProcessor] that converts PCM encoding losslessly ONLY when Android 14+
  * USB Bit-Perfect mode is enabled and the connected USB DAC advertises `MIXER_BEHAVIOR_BIT_PERFECT`
  * for an integer encoding (`PCM_32BIT` or `PCM_24BIT_PACKED`) different from Media3's internal
- * encoding (`PCM_FLOAT` or `PCM_16BIT`).
+ * encoding (`PCM_FLOAT`, `PCM_24BIT`, or `PCM_16BIT`).
  *
  * Completely inactive (`NOT_SET`, zero CPU overhead) whenever Bit-Perfect mode is off, unsupported,
  * or already matches the DAC's exact bit-perfect encoding.
@@ -162,17 +180,19 @@ class BitPerfectOutputFormatProcessor(
         if (inputAudioFormat.sampleRate <= 0 || inputAudioFormat.channelCount <= 0) {
             return AudioProcessor.AudioFormat.NOT_SET
         }
-        if (inEnc != C.ENCODING_PCM_16BIT && inEnc != C.ENCODING_PCM_FLOAT) {
+        if (inEnc != C.ENCODING_PCM_16BIT && inEnc != C.ENCODING_PCM_24BIT && inEnc != C.ENCODING_PCM_FLOAT) {
             return AudioProcessor.AudioFormat.NOT_SET
         }
 
-        val targetEnc = targetEncodingResolver(inEnc, inputAudioFormat.sampleRate, inputAudioFormat.channelCount)
+        val rawTarget = targetEncodingResolver(inEnc, inputAudioFormat.sampleRate, inputAudioFormat.channelCount)
             ?: return AudioProcessor.AudioFormat.NOT_SET
-        if (targetEnc == inEnc) {
+        val targetEnc = BitPerfectEncodingBridge.androidToMedia3PcmEncoding(rawTarget)
+        if (targetEnc == C.ENCODING_INVALID || targetEnc == inEnc) {
             return AudioProcessor.AudioFormat.NOT_SET
         }
         val supportedConversion = when (inEnc) {
             C.ENCODING_PCM_16BIT -> targetEnc == C.ENCODING_PCM_24BIT || targetEnc == C.ENCODING_PCM_32BIT
+            C.ENCODING_PCM_24BIT -> targetEnc == C.ENCODING_PCM_32BIT
             C.ENCODING_PCM_FLOAT -> targetEnc == C.ENCODING_PCM_24BIT || targetEnc == C.ENCODING_PCM_32BIT
             else -> false
         }
@@ -206,6 +226,8 @@ class BitPerfectOutputFormatProcessor(
                 (remaining / 2) * 4
             activeSourceEncoding == C.ENCODING_PCM_16BIT && activeTargetEncoding == C.ENCODING_PCM_24BIT ->
                 (remaining / 2) * 3
+            activeSourceEncoding == C.ENCODING_PCM_24BIT && activeTargetEncoding == C.ENCODING_PCM_32BIT ->
+                (remaining / 3) * 4
             activeSourceEncoding == C.ENCODING_PCM_FLOAT && activeTargetEncoding == C.ENCODING_PCM_24BIT ->
                 (remaining / 4) * 3
             activeSourceEncoding == C.ENCODING_PCM_FLOAT && activeTargetEncoding == C.ENCODING_PCM_32BIT ->
@@ -221,6 +243,8 @@ class BitPerfectOutputFormatProcessor(
                 BitPerfectPcmPacker.packPcm16ToPcm32Le(inputBuffer, output)
             activeSourceEncoding == C.ENCODING_PCM_16BIT && activeTargetEncoding == C.ENCODING_PCM_24BIT ->
                 BitPerfectPcmPacker.packPcm16ToPcm24Le(inputBuffer, output)
+            activeSourceEncoding == C.ENCODING_PCM_24BIT && activeTargetEncoding == C.ENCODING_PCM_32BIT ->
+                BitPerfectPcmPacker.packPcm24ToPcm32Le(inputBuffer, output)
             activeSourceEncoding == C.ENCODING_PCM_FLOAT && activeTargetEncoding == C.ENCODING_PCM_24BIT ->
                 BitPerfectPcmPacker.packFloat32ToPcm24Le(inputBuffer, output)
             activeSourceEncoding == C.ENCODING_PCM_FLOAT && activeTargetEncoding == C.ENCODING_PCM_32BIT ->

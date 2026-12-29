@@ -1,6 +1,10 @@
 package com.shyntax.audio
 
 import android.content.Context
+import android.os.Build
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -118,7 +122,8 @@ fun ResamplerControlsSection(
 @Composable
 fun AudioOutputSettingsDialog(
     onDismiss: () -> Unit,
-    onBitPerfectToggle: ((Boolean) -> Unit)? = null
+    bitPerfectEnabled: Boolean,
+    onBitPerfectToggle: (Boolean) -> Unit
 ) {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences(ResamplerSettingsStore.OUTPUT_PREFS, Context.MODE_PRIVATE) }
@@ -131,9 +136,7 @@ fun AudioOutputSettingsDialog(
     var headroom by remember { mutableStateOf(prefs.getBoolean("headroom", false)) }
     var noEq by remember { mutableStateOf(prefs.getBoolean("no_eq", false)) }
     var gapless by remember { mutableStateOf(prefs.getBoolean("gapless", false)) }
-    var resamplerSettings by remember { mutableStateOf(ResamplerSettingsStore.load(context)) }
-    var bitPerfectEnabled by remember { mutableStateOf(BitPerfectSettingsStore.isEnabled(context)) }
-    val bitPerfectSnapshot = BitPerfectUsbController.runtimeSnapshot
+    var resamplerSettings by remember(bitPerfectEnabled) { mutableStateOf(ResamplerSettingsStore.load(context)) }
 
     fun savePreferencesOnly() {
         prefs.edit()
@@ -183,35 +186,13 @@ fun AudioOutputSettingsDialog(
 
                 HorizontalDivider(color = ShyntaxBorder)
                 ShyntaxSectionHeader("Mode Bit-Perfect USB (Android 14+)")
-                SettingSwitch(
-                    title = "USB DAC Bit-Perfect (API 34+)",
-                    description = "Melewati mixer AudioFlinger, EQ/DSP, resampler, ReplayGain, dan tempo/pitch saat USB DAC mendukung MIXER_BEHAVIOR_BIT_PERFECT.",
-                    checked = bitPerfectEnabled
-                ) { next ->
-                    bitPerfectEnabled = next
-                    if (onBitPerfectToggle != null) {
-                        onBitPerfectToggle(next)
-                    } else {
-                        BitPerfectUsbController.setEnabled(context, next)
-                    }
-                    if (next) {
-                        resamplerSettings = resamplerSettings.copy(mode = ResamplerMode.OFF)
-                    }
-                }
-                ShyntaxNoticeBanner(
-                    title = bitPerfectSnapshot.state.label,
-                    message = buildString {
-                        append(bitPerfectSnapshot.detailNote)
-                        if (bitPerfectEnabled && !bitPerfectSnapshot.isActivelyBitPerfect) {
-                            append(" Catatan volume: saat Bit-Perfect aktif, kontrol volume software dilewati — gunakan kontrol volume fisik USB DAC.")
-                        }
-                    },
-                    isWarning = bitPerfectEnabled && !bitPerfectSnapshot.isActivelyBitPerfect
-                )
+                BitPerfectUsbControls(bitPerfectEnabled, onBitPerfectToggle)
 
                 HorizontalDivider(color = ShyntaxBorder)
                 ShyntaxSectionHeader("Resampler PCM")
-                ResamplerControlsSection(
+                if (bitPerfectEnabled) {
+                    Text("Resampler nonaktif selama mode USB menyala.", color = ShyntaxMuted, fontSize = 12.sp)
+                } else ResamplerControlsSection(
                     settings = resamplerSettings,
                     onSettingsChange = ::updateResampler,
                     showTechnicalFootnote = true
@@ -313,5 +294,72 @@ private fun SettingSwitch(
             Switch(checked = checked, onCheckedChange = onCheckedChange)
         }
         Text(description, fontSize = 12.sp, color = ShyntaxMuted)
+    }
+}
+
+/** Both settings screens use the same confirmation and the same activity-owned state. */
+@Composable
+internal fun BitPerfectUsbControls(enabled: Boolean, onToggle: (Boolean) -> Unit) {
+    val supported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+    val snapshot = BitPerfectUsbController.runtimeSnapshot
+    var confirming by remember(enabled) { mutableStateOf(false) }
+
+    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+            Text("Bit-Perfect USB", color = ShyntaxText, fontWeight = FontWeight.SemiBold)
+            Text(
+                if (supported) snapshot.state.label else "Memerlukan Android 14 atau lebih baru",
+                color = if (snapshot.isActivelyBitPerfect) ShyntaxIce else ShyntaxMuted,
+                fontSize = 12.sp
+            )
+        }
+        Switch(
+            modifier = Modifier.testTag(ShyntaxTestTags.BIT_PERFECT_SWITCH)
+                .semantics { contentDescription = "Bit-Perfect USB" },
+            checked = enabled,
+            enabled = supported || enabled,
+            onCheckedChange = { next -> if (next) confirming = true else onToggle(false) }
+        )
+    }
+    if (supported) {
+        Text(snapshot.detailNote, color = ShyntaxMuted, fontSize = 12.sp)
+        if (enabled) {
+            snapshot.formatSummary?.let { ShyntaxInfoRow("Format terverifikasi", it, valueColor = ShyntaxIce) }
+            val context = LocalContext.current
+            val saved = remember(context) { PlaybackSettings.load(context, bitPerfect = false) }
+            ShyntaxNoticeBanner(
+                title = "Saat mode USB dimatikan",
+                message = "${saved.dspMode.label} • Resampler ${saved.resampler.summaryLabel()} • Tempo ${saved.speed}× • Pitch ${saved.pitch}",
+                isWarning = false
+            )
+        }
+    }
+
+    if (confirming) {
+        AlertDialog(
+            onDismissRequest = { confirming = false },
+            containerColor = ShyntaxPanel,
+            title = { Text("Turunkan volume DAC dulu", color = ShyntaxWarning) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        "Saat Bit-Perfect aktif, suara bisa keluar dengan volume penuh. Lepas headphone dan turunkan volume fisik DAC sebelum memutar musik.",
+                        color = ShyntaxText
+                    )
+                    Text(
+                        "Pemutaran akan dijeda. DSP dan resampler dinonaktifkan sementara, tempo menjadi 1× dan pitch 0. Pengaturan lama kembali saat mode ini dimatikan.",
+                        color = ShyntaxMuted
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirming = false }) { Text("Batal", color = ShyntaxText) }
+            },
+            confirmButton = {
+                TextButton(onClick = { confirming = false; onToggle(true) }) {
+                    Text("Jeda dan aktifkan", color = ShyntaxIce)
+                }
+            }
+        )
     }
 }

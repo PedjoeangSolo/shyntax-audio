@@ -1,6 +1,10 @@
 package com.shyntax.audio
 
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
@@ -149,6 +153,41 @@ class SoundEngineNavigationTest {
             composeRule, activity,
             composeRule.onNodeWithTag(ShyntaxTestTags.SOUND_ENGINE_MODE_BYPASS)
         ).assertIsDisplayed()
+    }
+
+    @Test
+    fun bitPerfectRequiresConfirmationAndRestoresPlaybackAfterTurningOff() {
+        val activity = launchSeededNowPlaying()
+        openSoundEngineFromMenu(activity)
+        val original = PlaybackSettings.load(activity)
+        val toggle = composeRule.onNodeWithTag(ShyntaxTestTags.BIT_PERFECT_SWITCH)
+        fun requestActivation() {
+            PendingFrame.scrollTo(composeRule, activity, toggle).assertIsDisplayed().assertIsOff()
+                .performSemanticsAction(SemanticsActions.OnClick)
+            // The test clock is paused. Render the new dialog window before checking it.
+            PendingFrame.await(composeRule, activity) {
+                composeRule.onAllNodesWithText("Turunkan volume DAC dulu").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText("Turunkan volume DAC dulu").assertIsDisplayed()
+        }
+        requestActivation()
+        assertFalse(BitPerfectSettingsStore.isEnabled(activity))
+        composeRule.onNodeWithText("Batal").performClick()
+        PendingFrame.settle(composeRule, activity)
+        composeRule.onNodeWithText("Turunkan volume DAC dulu").assertDoesNotExist()
+        toggle.assertIsOff()
+        assertEquals(original, PlaybackSettings.load(activity))
+
+        requestActivation()
+        composeRule.onNodeWithText("Jeda dan aktifkan").performClick()
+        PendingFrame.settle(composeRule, activity)
+        toggle.assertIsOn()
+        assertEquals(DspProcessingMode.BYPASS, PlaybackSettings.load(activity).dspMode)
+        PendingFrame.scrollTo(composeRule, activity, toggle).assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.OnClick)
+        PendingFrame.settle(composeRule, activity)
+        toggle.assertIsOff()
+        assertEquals(original, PlaybackSettings.load(activity))
     }
 
     @Test

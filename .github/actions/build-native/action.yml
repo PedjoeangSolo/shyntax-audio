@@ -1,0 +1,56 @@
+name: Build Android native libraries
+description: Prepare the same Media3 decoder, Rust DSP and Milkdrop engine for every APK.
+runs:
+  using: composite
+  steps:
+    - name: Install Android SDK packages
+      shell: bash
+      run: |
+        ndk="$(cat scripts/ndk-version.txt)"
+        "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" \
+          "platforms;android-35" "build-tools;35.0.0" "ndk;$ndk" "cmake;3.22.1"
+        echo "NDK_PATH=$ANDROID_HOME/ndk/$ndk" >> "$GITHUB_ENV"
+
+    - name: Restore Media3 FFmpeg cache
+      id: ffmpeg
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ runner.temp }}/androidx-media
+        key: media3-ffmpeg-${{ runner.os }}-${{ hashFiles('scripts/setup-media3-ffmpeg.sh', 'scripts/ndk-version.txt') }}
+
+    - name: Set up Media3 FFmpeg ALAC decoder
+      shell: bash
+      env:
+        CACHE_HIT: ${{ steps.ffmpeg.outputs.cache-hit }}
+      run: bash scripts/setup-media3-ffmpeg.sh
+
+    # Cache the prepared source tree before Gradle adds build outputs.
+    - name: Save Media3 FFmpeg cache
+      if: steps.ffmpeg.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ runner.temp }}/androidx-media
+        key: ${{ steps.ffmpeg.outputs.cache-primary-key }}
+
+    - name: Build Rust DSP and run host tests
+      shell: bash
+      run: bash scripts/build-rust-dsp.sh
+
+    - name: Restore projectM cache
+      id: projectm
+      uses: actions/cache/restore@v4
+      with:
+        path: .projectm-cache/outputs
+        key: projectm-${{ runner.os }}-${{ hashFiles('scripts/build-projectm.sh', 'scripts/ndk-version.txt', 'app/src/main/cpp/milkdrop_jni.cpp') }}
+
+    # Even on a cache hit this stages the three .so files in jniLibs for each ABI.
+    - name: Build and stage projectM Milkdrop
+      shell: bash
+      run: bash scripts/build-projectm.sh
+
+    - name: Save projectM cache
+      if: steps.projectm.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: .projectm-cache/outputs
+        key: ${{ steps.projectm.outputs.cache-primary-key }}

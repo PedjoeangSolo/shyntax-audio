@@ -87,45 +87,18 @@ jobs:
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" --licenses || true
 
-      - name: Install Android SDK packages
-        shell: bash
-        run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" \
-            "platforms;android-35" "build-tools;35.0.0" "ndk;26.1.10909125" "cmake;3.22.1"
-
-      - name: Restore Media3 FFmpeg cache
-        id: media3-ffmpeg-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/androidx-media
-          key: media3-1.5.1-ffmpeg-release6.0-ndk26.1.10909125-api26-alac-${{ runner.os }}-v1
-
-      - name: Set up Media3 FFmpeg ALAC decoder
-        shell: bash
-        env:
-          CACHE_HIT: ${{ steps.media3-ffmpeg-cache.outputs.cache-hit }}
-        run: NDK_PATH="$ANDROID_HOME/ndk/26.1.10909125" bash scripts/setup-media3-ffmpeg.sh
-
-      - name: Save Media3 FFmpeg cache
-        if: steps.media3-ffmpeg-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/androidx-media
-          key: media3-1.5.1-ffmpeg-release6.0-ndk26.1.10909125-api26-alac-${{ runner.os }}-v1
+      - name: Prepare Android SDK and native libraries
+        uses: ./.github/actions/build-native
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
 
-      - name: Build Rust DSP native libraries (arm64-v8a, armeabi-v7a, x86_64)
-        shell: bash
-        run: NDK_PATH="$ANDROID_HOME/ndk/26.1.10909125" bash scripts/build-rust-dsp.sh
-
       - name: Run unit tests and build signed release APK
         run: gradle :app:testDebugUnitTest :app:assembleRelease --stacktrace
 
-      - name: Verify Rust DSP native library in release APK
+      - name: Verify native libraries and 16 KB alignment in release APK
         shell: bash
         run: bash scripts/verify-native-in-apk.sh app/build/outputs/apk/release/app-release.apk
 
@@ -146,5 +119,5 @@ jobs:
           target_commitish: ${{ github.sha }}
           generate_release_notes: true
           draft: false
-          prerelease: false
+          prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
           files: app/build/outputs/apk/release/app-release.apk

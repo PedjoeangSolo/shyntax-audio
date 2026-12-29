@@ -29,20 +29,21 @@ class PlaybackService : MediaSessionService() {
     override fun onCreate() {
         super.onCreate()
         AudioOutputMonitor.start(this)
-        BitPerfectUsbController.initialize(this)
         val initialSettings = AudioEffectSettingsStore.load(this)
         val initialLimiter = AudioEffectSettingsStore.loadLimiterEnabled(this)
-        val initialMode = AudioEffectSettingsStore.loadDspMode(this)
-        val initialResampler = ResamplerSettingsStore.load(this)
+        BitPerfectSettingsStore.migrateLegacy(this)
+        val playback = PlaybackSettings.load(this)
 
         val effects = AudioEffectsController(initialSettings)
         val coordinator = DspEngineCoordinator(
             effectsController = effects,
-            initialMode = initialMode,
+            initialMode = playback.dspMode,
             initialSettings = initialSettings,
             initialLimiterEnabled = initialLimiter,
-            initialResamplerSettings = initialResampler
+            initialResamplerSettings = playback.resampler
         )
+        BitPerfectUsbController.updatePlaybackParameters(playback.speed, playback.pitch)
+        BitPerfectUsbController.initialize(this)
         val resampler = ShyntaxResamplerProcessor(this, coordinator)
         val rustProcessor = RustDspAudioProcessor(coordinator)
 

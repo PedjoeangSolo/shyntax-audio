@@ -215,6 +215,12 @@ object AppBackupManager {
                 }
                 map[key] = value
             }
+            // A backup cannot grant consent to bypass volume on a different device.
+            if (fileName == ResamplerSettingsStore.OUTPUT_PREFS) {
+                map.remove(BitPerfectSettingsStore.KEY_BIT_PERFECT_USB)
+                map.remove(BitPerfectSettingsStore.LEGACY_ENABLED)
+                map.remove(BitPerfectSettingsStore.LEGACY_DSP)
+            }
             validated[fileName] = map
         }
 
@@ -288,13 +294,16 @@ object AppBackupManager {
         // Phase 4: Synchronize restored audio/resampler settings with the live service bridge
         // so restored DSP, limiter, mode, and resampler configs take effect without requiring a
         // full service recreation (resampler rate/quality takes effect on next Media3 reconfigure).
-        if ("shyntax_output" in validated) {
-            AudioEffectsBridge.dispatchResamplerSettings(ResamplerSettingsStore.load(appContext))
-        }
-        if ("shyntax_dsp" in validated || "shyntax_eq" in validated) {
+        val restoredOutput = ResamplerSettingsStore.OUTPUT_PREFS in validated
+        val restoredEffects = "shyntax_dsp" in validated || "shyntax_eq" in validated
+        if (restoredEffects) {
             AudioEffectsBridge.dispatchSettings(AudioEffectSettingsStore.load(appContext))
             AudioEffectsBridge.dispatchLimiterEnabled(AudioEffectSettingsStore.loadLimiterEnabled(appContext))
-            AudioEffectsBridge.dispatchDspMode(AudioEffectSettingsStore.loadDspMode(appContext))
+        }
+        if (restoredOutput || restoredEffects) {
+            val playback = PlaybackSettings.load(appContext)
+            if (restoredOutput) AudioEffectsBridge.dispatchResamplerSettings(playback.resampler)
+            AudioEffectsBridge.dispatchDspMode(playback.dspMode)
         }
     }
 
