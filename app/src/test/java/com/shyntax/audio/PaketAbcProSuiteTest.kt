@@ -375,8 +375,9 @@ class PaketAbcProSuiteTest {
 
         val summary = SmartPlaylistEngine.computeSummary(visible, stats)
         assertEquals(2, summary.totalPlays)
-        assertEquals(600_000L, summary.totalListenMs)
-        assertEquals("Miles", summary.topArtist)
+        assertEquals(10L, summary.totalListenMinutes)
+        assertEquals(1, summary.ratedCount)
+        assertEquals("Miles", summary.topArtists.first().first)
     }
 
     // -------------------------------------------------------------------------
