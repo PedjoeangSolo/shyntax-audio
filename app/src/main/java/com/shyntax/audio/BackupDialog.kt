@@ -14,7 +14,8 @@ object AppBackupManager {
     private const val MAX_BACKUP_BYTES = 8 * 1024 * 1024
     private val preferenceFiles = listOf(
         "shyntax_library", "shyntax_lyrics", "shyntax_playback",
-        "shyntax_visualizer", "shyntax_dsp", "shyntax_eq"
+        "shyntax_visualizer", "shyntax_dsp", "shyntax_eq",
+        "shyntax_kotlin_pro_dsp", "shyntax_appearance"
     )
 
     fun export(context: Context, uri: Uri): Result<Unit> = runCatching {
@@ -133,8 +134,8 @@ fun BackupDialog(
 ) {
     androidx.compose.material3.AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = androidx.compose.ui.graphics.Color(0xFF0A0D11),
-        title = { androidx.compose.material3.Text("Backup & Pemulihan") },
+        containerColor = ShyntaxPanel,
+        title = { androidx.compose.material3.Text("Backup & Pemulihan", color = ShyntaxText) },
         text = {
             androidx.compose.foundation.layout.Column(
                 verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(10.dp)
@@ -149,7 +150,7 @@ fun BackupDialog(
                     "Setelah pemulihan, buka ulang aplikasi agar semua efek dan pengaturan diterapkan."
                 )
                 if (status.isNotBlank()) {
-                    androidx.compose.material3.Text(status, color = androidx.compose.ui.graphics.Color(0xFF62D9FF))
+                    androidx.compose.material3.Text(status, color = ShyntaxIce)
                 }
             }
         },

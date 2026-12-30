@@ -24,6 +24,7 @@ class ShyntaxAnalyzerProcessor(
         if (inputAudioFormat.sampleRate <= 0 || inputAudioFormat.channelCount <= 0) {
             return AudioProcessor.AudioFormat.NOT_SET
         }
+        PcmVisualizerFeed.sampleRateHz = inputAudioFormat.sampleRate
         return if (bytesPerSampleFor(inputAudioFormat.encoding) > 0) inputAudioFormat
         else AudioProcessor.AudioFormat.NOT_SET
     }

@@ -1,5 +1,6 @@
 package com.shyntax.audio
 
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -54,12 +55,12 @@ fun AudioOutputSettingsDialog(onDismiss: () -> Unit) {
 
     AlertDialog(
         onDismissRequest = { save(); onDismiss() },
-        containerColor = Color(0xFF0A0D11),
+        containerColor = ShyntaxPanel,
         title = {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text("SHYNTAX", color = OutputIce, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
-                Text("Pengaturan Output Audio", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                Text("Driver, resampler & format keluaran", color = OutputMuted, fontSize = 11.sp)
+                Text("SHYNTAX", color = ShyntaxIce, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
+                Text("Pengaturan Output Audio", color = ShyntaxText, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                Text("Driver, resampler & format keluaran", color = ShyntaxMuted, fontSize = 11.sp)
             }
         },
         text = {
@@ -68,34 +69,43 @@ fun AudioOutputSettingsDialog(onDismiss: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 OutputSectionHeader("Driver Output")
-                Text("Android AudioTrack / Media3", color = MaterialTheme.colorScheme.primary)
-                Text("Driver yang benar-benar aktif saat ini adalah AudioTrack melalui Media3. AAudio dan OpenSL ES belum tersedia sebagai pilihan driver.", style = MaterialTheme.typography.bodySmall)
+                Text("Android AudioTrack / Media3", color = ShyntaxIce)
+                Text("Driver yang aktif di edisi Kotlin adalah AudioTrack melalui Media3. AAudio Exclusive dan USB Bit-Perfect khusus tersedia di versi Rust.", style = MaterialTheme.typography.bodySmall, color = ShyntaxMuted)
 
-                HorizontalDivider()
+                HorizontalDivider(color = ShyntaxBorder)
                 OutputSectionHeader("Resampler PCM")
-                Text("Mode Otomatis mempertahankan laju sampel sumber. Mode Manual mengubah laju sampel PCM 16-bit sebelum dikirim ke AudioTrack.", style = MaterialTheme.typography.bodySmall)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Mode Otomatis mempertahankan laju sampel sumber. Mode Manual mengubah laju sampel PCM 16-bit sebelum dikirim ke AudioTrack.", style = MaterialTheme.typography.bodySmall, color = ShyntaxMuted)
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     listOf("Nonaktif", "Otomatis", "Manual").forEach { option ->
-                        FilterChip(selected = resamplerMode == option, onClick = { resamplerMode = option; save() }, label = { Text(option) })
+                        FilterChip(selected = resamplerMode == option, onClick = { resamplerMode = option; save() }, label = { Text(option, maxLines = 1, softWrap = false) })
                     }
                 }
                 if (resamplerMode == "Manual") {
                     Text("Target sample rate", style = MaterialTheme.typography.labelLarge)
                     resamplerRates.chunked(3).forEach { row ->
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
                             row.forEach { rate ->
                                 FilterChip(
                                     selected = resamplerRate == rate,
                                     onClick = { resamplerRate = rate; save() },
-                                    label = { Text(if (rate >= 100000) "${rate / 1000} kHz" else "${rate / 1000.0} kHz") }
+                                    label = { Text(if (rate >= 100000) "${rate / 1000} kHz" else "${rate / 1000.0} kHz", maxLines = 1, softWrap = false) }
                                 )
                             }
                         }
                     }
                     Text("Kualitas interpolasi", style = MaterialTheme.typography.labelLarge)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         listOf("Cepat", "Seimbang", "Tinggi").forEach { option ->
-                            FilterChip(selected = resamplerQuality == option, onClick = { resamplerQuality = option; save() }, label = { Text(option) })
+                            FilterChip(selected = resamplerQuality == option, onClick = { resamplerQuality = option; save() }, label = { Text(option, maxLines = 1, softWrap = false) })
                         }
                     }
                 }
@@ -105,26 +115,32 @@ fun AudioOutputSettingsDialog(onDismiss: () -> Unit) {
                 OutputSectionHeader("Nilai Sampel")
                 Text("Preferensi laju sampel (tidak memaksa DAC)", style = MaterialTheme.typography.bodySmall)
                 sampleRates.chunked(3).forEach { row ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         row.forEach { option ->
                             FilterChip(
                                 selected = sampleRate == option,
                                 onClick = { sampleRate = option; save() },
-                                label = { Text(option, maxLines = 1) }
+                                label = { Text(option, maxLines = 1, softWrap = false) }
                             )
                         }
                     }
                 }
 
-                HorizontalDivider()
+                HorizontalDivider(color = ShyntaxBorder)
                 OutputSectionHeader("Format Sampel")
                 sampleFormats.chunked(3).forEach { row ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         row.forEach { option ->
                             FilterChip(
                                 selected = sampleFormat == option,
                                 onClick = { sampleFormat = option; save() },
-                                label = { Text(option, maxLines = 1) }
+                                label = { Text(option, maxLines = 1, softWrap = false) }
                             )
                         }
                     }
@@ -160,16 +176,16 @@ fun AudioOutputSettingsDialog(onDismiss: () -> Unit) {
 
 @Composable
 private fun OutputSectionHeader(text: String) {
-    Text(text.uppercase(), color = OutputIce, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.4.sp)
+    Text(text.uppercase(), color = ShyntaxIce, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.4.sp)
 }
 
 @Composable
 private fun SettingSwitch(title: String, description: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
     Column {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(title, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+            Text(title, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, color = ShyntaxText)
             Switch(checked = checked, onCheckedChange = onCheckedChange)
         }
-        Text(description, style = MaterialTheme.typography.bodySmall, color = OutputMuted)
+        Text(description, style = MaterialTheme.typography.bodySmall, color = ShyntaxMuted)
     }
 }

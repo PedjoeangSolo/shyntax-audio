@@ -36,6 +36,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -52,6 +53,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -61,6 +63,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.Image
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.media3.common.MediaItem
@@ -71,11 +74,11 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.MoreExecutors
 
-private val Ice = Color(0xFF62D9FF)
-private val Background = Color(0xFF000000)
-private val Panel = Color(0xFF0A0D11)
-private val PanelRaised = Color(0xFF12181F)
-private val MutedText = Color(0xFF93A8BC)
+private val Ice: Color get() = ShyntaxIce
+private val Background: Color get() = ShyntaxBackground
+private val Panel: Color get() = ShyntaxPanel
+private val PanelRaised: Color get() = ShyntaxPanelRaised
+private val MutedText: Color get() = ShyntaxMuted
 private const val PREFS = "shyntax_library"
 private const val TRACK_URIS = "track_uris"
 private val artworkBitmapCache = object : LruCache<String, Bitmap>(12 * 1024 * 1024) {
@@ -189,6 +192,126 @@ class MainActivity : ComponentActivity() {
     private var currentOutputLabel by mutableStateOf("Speaker internal")
     private var outputDeviceCallback: AudioDeviceCallback? = null
     private var scanStatus by mutableStateOf("Menyiapkan pemindaian musik…")
+    private var themeMode by mutableStateOf(ShyntaxThemeMode.DARK)
+    private var autoEqFileStatus by mutableStateOf("")
+    private var pendingAutoEqExportText: String = ""
+    private var pendingDiagnosticExportText: String = ""
+    private var coverRefreshNonce by mutableIntStateOf(0)
+
+    private val autoEqImportPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@registerForActivityResult
+        lifecycleScope.launch(Dispatchers.IO) {
+            val raw = runCatching {
+                contentResolver.openInputStream(uri)?.use { stream ->
+                    val reader = stream.bufferedReader(Charsets.UTF_8)
+                    val buf = CharArray(4096)
+                    val sb = StringBuilder()
+                    while (sb.length < AutoEqTxtParser.MAX_INPUT_CHARS) {
+                        val read = reader.read(buf)
+                        if (read <= 0) break
+                        val take = minOf(read, AutoEqTxtParser.MAX_INPUT_CHARS - sb.length)
+                        sb.append(buf, 0, take)
+                    }
+                    sb.toString()
+                }
+            }.getOrNull()
+            val parsed = AutoEqTxtParser.parse(raw)
+            withContext(Dispatchers.Main) {
+                if (parsed == null) {
+                    autoEqFileStatus = "Berkas AutoEQ tidak valid atau rusak."
+                } else {
+                    parsed.preampDb?.let { p ->
+                        eqPreamp = p.coerceIn(-12f, 12f)
+                    }
+                    eqEnabled = true
+                    saveEqSettings()
+                    val nextPro = KotlinProDspController.state.copy(
+                        eqEnabled = true,
+                        proPeqEnabled = true,
+                        preampDb = eqPreamp,
+                        parametricBands = parsed.bands
+                    )
+                    KotlinProDspController.update(this@MainActivity, nextPro)
+                    syncAudioEffects()
+                    val overflowNote = if (parsed.skippedOverflowCount > 0) " (${parsed.skippedOverflowCount} filter ekstra dilewati)" else ""
+                    autoEqFileStatus = "Berhasil impor ${parsed.importedFilterCount} filter AutoEQ$overflowNote."
+                }
+            }
+        }
+    }
+
+    private val autoEqExportPicker = registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        if (uri == null || pendingAutoEqExportText.isBlank()) return@registerForActivityResult
+        val payload = pendingAutoEqExportText
+        lifecycleScope.launch(Dispatchers.IO) {
+            val ok = runCatching {
+                contentResolver.openOutputStream(uri)?.use { it.write(payload.toByteArray(Charsets.UTF_8)) } != null
+            }.getOrDefault(false)
+            withContext(Dispatchers.Main) {
+                autoEqFileStatus = if (ok) "Profil AutoEQ .txt berhasil disimpan." else "Gagal menyimpan profil AutoEQ .txt."
+            }
+        }
+    }
+
+    private val diagnosticExportPicker = registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        if (uri == null || pendingDiagnosticExportText.isBlank()) return@registerForActivityResult
+        val payload = pendingDiagnosticExportText
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching {
+                contentResolver.openOutputStream(uri)?.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+            }
+        }
+    }
+
+    private val manualCoverPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val activeTrack = tracks.getOrNull(currentTrackIndex) ?: return@registerForActivityResult
+        if (uri == null) return@registerForActivityResult
+        lifecycleScope.launch(Dispatchers.IO) {
+            val savedBitmap = runCatching {
+                val bytes = contentResolver.openInputStream(uri)?.use { stream ->
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(8192)
+                    var total = 0
+                    while (true) {
+                        val count = stream.read(buf)
+                        if (count <= 0) break
+                        total += count
+                        if (total > 8 * 1024 * 1024) return@runCatching null
+                        out.write(buf, 0, count)
+                    }
+                    out.toByteArray()
+                } ?: return@runCatching null
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+                var sample = 1
+                while (maxOf(bounds.outWidth / sample, bounds.outHeight / sample) > 768) sample *= 2
+                val decoded = BitmapFactory.decodeByteArray(
+                    bytes,
+                    0,
+                    bytes.size,
+                    BitmapFactory.Options().apply { inSampleSize = sample }
+                ) ?: return@runCatching null
+                val jpeg = java.io.ByteArrayOutputStream().use { bos ->
+                    decoded.compress(Bitmap.CompressFormat.JPEG, 90, bos)
+                    bos.toByteArray()
+                }
+                if (ManualCoverStore.saveCoverBytes(this@MainActivity, activeTrack.uri.toString(), jpeg)) {
+                    decoded
+                } else {
+                    null
+                }
+            }.getOrNull()
+            withContext(Dispatchers.Main) {
+                if (savedBitmap != null) {
+                    artworkBitmapCache.put(activeTrack.uri.toString(), savedBitmap)
+                    currentArtwork = savedBitmap
+                    coverRefreshNonce++
+                    updateHomeScreenWidget()
+                }
+            }
+        }
+    }
     private val musicFolderPicker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
             runCatching { contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }
@@ -245,10 +368,26 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        themeMode = ShyntaxThemeSettings.load(this)
+        KotlinProDspController.initialize(this)
         restoreLibrary()
         restorePlayHistory()
         limiterEnabled = getSharedPreferences("shyntax_dsp", MODE_PRIVATE).getBoolean("limiter_enabled", false)
         loadAudioEffectSettings()
+        KotlinProDspController.update(
+            this,
+            KotlinProDspController.state.copy(eqEnabled = eqEnabled, preampDb = eqPreamp)
+        )
+        PlaybackWidgetBridge.onToggleFavorite = {
+            runOnUiThread {
+                if (currentTrackIndex in tracks.indices) {
+                    tracks[currentTrackIndex] = tracks[currentTrackIndex].copy(isFavorite = !tracks[currentTrackIndex].isFavorite)
+                    saveLibrary()
+                    updateHomeScreenWidget()
+                }
+            }
+            true
+        }
         val audioSessionPrefs = getSharedPreferences("shyntax_audio", MODE_PRIVATE)
         audioSessionPrefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
             if (key == "audio_session_id") {
@@ -336,10 +475,9 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme(
-                primary = Ice, background = Background, surface = Panel,
-                onBackground = Color.White, onSurface = Color.White
-            )) {
+            ShyntaxTheme(mode = themeMode) { _ ->
+                val activeTrackForUi = tracks.getOrNull(currentTrackIndex)
+                val proDspState = KotlinProDspController.state
                 AudioHome(
                     tracks = tracks.toList(), libraryRestoreFinished = libraryRestoreFinished,
                     recentTrackUris = recentTrackUris.toList(), title = currentTitle, playing = playing,
@@ -363,6 +501,7 @@ class MainActivity : ComponentActivity() {
                         if (index in tracks.indices) {
                             tracks[index] = tracks[index].copy(isFavorite = !tracks[index].isFavorite)
                             saveLibrary()
+                            if (index == currentTrackIndex) updateHomeScreenWidget()
                         }
                     },
                     onPlayPause = { togglePlayback() },
@@ -421,6 +560,7 @@ class MainActivity : ComponentActivity() {
                     onEqToggle = { enabled ->
                         eqEnabled = enabled
                         saveEqSettings()
+                        KotlinProDspController.update(this, KotlinProDspController.state.copy(eqEnabled = enabled))
                         syncAudioEffects()
                     },
                     onEqBandCount = { count ->
@@ -432,6 +572,7 @@ class MainActivity : ComponentActivity() {
                     onEqPreampChange = { value ->
                         eqPreamp = value.coerceIn(-12f, 12f)
                         saveEqSettings()
+                        KotlinProDspController.update(this, KotlinProDspController.state.copy(preampDb = eqPreamp))
                         syncAudioEffects()
                     },
                     onEqBassBoostChange = { value ->
@@ -480,8 +621,57 @@ class MainActivity : ComponentActivity() {
                         parametricQs = qs
                         eqEnabled = true
                         saveEqSettings()
+                        KotlinProDspController.update(
+                            this,
+                            KotlinProDspController.state.copy(eqEnabled = true, proPeqEnabled = false, preampDb = eqPreamp)
+                        )
                         syncAudioEffects()
-                    }
+                    },
+                    themeMode = themeMode,
+                    onThemeModeChange = { nextMode ->
+                        themeMode = nextMode
+                        ShyntaxThemeSettings.save(this, nextMode)
+                    },
+                    proDspSettings = proDspState,
+                    onProDspChange = { nextPro ->
+                        val effectiveEnabled = nextPro.eqEnabled || eqEnabled
+                        if (nextPro.eqEnabled != eqEnabled && nextPro.eqEnabled) {
+                            eqEnabled = true
+                            saveEqSettings()
+                        }
+                        KotlinProDspController.update(
+                            this,
+                            nextPro.copy(eqEnabled = effectiveEnabled, preampDb = eqPreamp)
+                        )
+                        syncAudioEffects()
+                    },
+                    onImportAutoEqFile = { autoEqImportPicker.launch(arrayOf("text/plain", "text/*", "application/octet-stream")) },
+                    onExportAutoEqFile = { payload ->
+                        pendingAutoEqExportText = payload
+                        autoEqExportPicker.launch("shyntax-autoeq-10band.txt")
+                    },
+                    autoEqFileStatus = autoEqFileStatus,
+                    onClearAutoEqStatus = { autoEqFileStatus = "" },
+                    diagnosticReportText = buildDiagnosticReportText(),
+                    onExportDiagnosticTxt = { report ->
+                        pendingDiagnosticExportText = report
+                        diagnosticExportPicker.launch("shyntax-kotlin-diagnostics.txt")
+                    },
+                    hasManualCover = activeTrackForUi?.let {
+                        val unused = coverRefreshNonce
+                        ManualCoverStore.hasManualCover(this, it.uri.toString())
+                    } == true,
+                    onPickManualCover = { manualCoverPicker.launch(arrayOf("image/*")) },
+                    onClearManualCover = {
+                        tracks.getOrNull(currentTrackIndex)?.let { active ->
+                            ManualCoverStore.clearManualCover(this, active.uri.toString())
+                            artworkBitmapCache.remove(active.uri.toString())
+                            coverRefreshNonce++
+                            loadArtwork(active.uri, active.album, active.artist)
+                            updateHomeScreenWidget()
+                        }
+                    },
+                    coverRefreshNonce = coverRefreshNonce
                 )
             }
         }
@@ -827,6 +1017,7 @@ class MainActivity : ComponentActivity() {
                 visualizerController?.onPlayingChanged(isPlaying)
                 if (!isPlaying) persistLastPlayback(player)
                 syncAudioEffects()
+                updateHomeScreenWidget()
             }
             override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
                 currentTitle = mediaMetadata.title?.toString() ?: "SHYNTAX AUDIO"
@@ -872,6 +1063,7 @@ class MainActivity : ComponentActivity() {
                 tracks.getOrNull(currentTrackIndex)?.let { track ->
                     refreshAudioInfo(track.uri)
                     loadArtwork(track.uri, track.album, track.artist)
+                    updateHomeScreenWidget()
                 }
             }
         })
@@ -1141,7 +1333,8 @@ class MainActivity : ComponentActivity() {
             releaseDspEngine()
         }
 
-        if (sessionId > 0 && eqEnabled && hasNonFlatEq()) {
+        val proPeqActive = KotlinProDspController.state.isProPeqActive
+        if (sessionId > 0 && eqEnabled && !proPeqActive && hasNonFlatEq()) {
             runCatching {
                 if (eqEngine == null || attachedEqSessionId != sessionId) {
                     releaseEqEngine()
@@ -1181,6 +1374,17 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             val bitmap = withContext(Dispatchers.IO) {
                 val key = uri.toString()
+                // Manual user-selected cover takes top precedence over cache/embedded/folder/online art.
+                val manualBytes = ManualCoverStore.readCoverBytes(this@MainActivity, key)
+                if (manualBytes != null && manualBytes.isNotEmpty()) {
+                    val manualBmp = runCatching {
+                        BitmapFactory.decodeByteArray(manualBytes, 0, manualBytes.size)
+                    }.getOrNull()
+                    if (manualBmp != null) {
+                        artworkBitmapCache.put(key, manualBmp)
+                        return@withContext manualBmp
+                    }
+                }
                 artworkBitmapCache.get(key)?.let { return@withContext it }
                 val folder = File(cacheDir, "album_art").apply { mkdirs() }
                 val cached = File(folder, "${key.hashCode()}.jpg")
@@ -1263,8 +1467,60 @@ class MainActivity : ComponentActivity() {
                 }
             }
             if (bitmap != null) { artworkBitmapCache.put(uri.toString(), bitmap); runCatching { File(cacheDir, "album_art").listFiles()?.filter { it.isFile }?.let { files -> var total = files.sumOf { it.length() }; for (file in files.sortedBy { it.lastModified() }) { if (total <= 64L * 1024L * 1024L) break; val length = file.length(); if (file.delete()) total -= length } } } }
-            if (tracks.getOrNull(currentTrackIndex)?.uri == uri) currentArtwork = bitmap
+            if (tracks.getOrNull(currentTrackIndex)?.uri == uri) {
+                currentArtwork = bitmap
+                updateHomeScreenWidget()
+            }
         }
+    }
+
+    private fun buildDiagnosticReportText(): String {
+        val outputPrefs = getSharedPreferences("shyntax_output", MODE_PRIVATE)
+        val input = KotlinAudioDiagnosticInput(
+            appVersion = "${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})",
+            deviceModel = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim(),
+            mimeType = currentAudioInfo.mimeType,
+            sampleRateHz = currentAudioInfo.sampleRate,
+            channels = currentAudioInfo.channels,
+            bitrateBps = currentAudioInfo.bitrate,
+            pcmEncodingLabel = pcmEncodingLabel(currentAudioInfo.pcmEncoding),
+            eqEnabled = eqEnabled,
+            eqBandCount = eqBandCount,
+            proSettings = KotlinProDspController.state,
+            limiterEnabled = limiterEnabled,
+            resamplerMode = outputPrefs.getString("resampler_mode", "Otomatis") ?: "Otomatis",
+            resamplerRateHz = outputPrefs.getInt("resampler_rate", 48000),
+            resamplerQuality = outputPrefs.getString("resampler_quality", "Seimbang") ?: "Seimbang",
+            speed = playbackSpeed,
+            pitchSemitones = pitchSemitones,
+            peakDb = AudioAnalysisState.peakDb,
+            rmsDb = AudioAnalysisState.rmsDb,
+            clippingSamples = AudioAnalysisState.clippingSamples,
+            outputs = audioOutputs.map { it.name to (if (it.isUsb) "USB • ${it.type}" else it.type) }
+        )
+        return KotlinAudioDiagnostics.formatReport(input)
+    }
+
+    private fun updateHomeScreenWidget() {
+        val active = tracks.getOrNull(currentTrackIndex)
+        val srLabel = currentAudioInfo.sampleRate?.let { sr ->
+            if (sr >= 1000) "${sr / 1000} kHz" else "$sr Hz"
+        } ?: ""
+        val codecShort = currentAudioInfo.mimeType.substringAfter('/', "").uppercase(java.util.Locale.US)
+            .takeIf { it.isNotBlank() && it != "BELUM TERSEDIA" } ?: ""
+        val badge = listOf(codecShort, srLabel).filter { it.isNotBlank() }.joinToString(" • ")
+        ShyntaxWidgetProvider.updateAllWidgets(
+            context = this,
+            state = ShyntaxWidgetState(
+                title = active?.title ?: currentTitle,
+                artist = active?.artist ?: "",
+                isPlaying = playing,
+                formatBadge = badge,
+                isFavorite = active?.isFavorite == true,
+                trackUri = active?.uri?.toString() ?: ""
+            ),
+            artwork = currentArtwork
+        )
     }
 
     private fun readTrack(uri: Uri): Track {
@@ -1469,6 +1725,7 @@ class MainActivity : ComponentActivity() {
             getSharedPreferences("shyntax_audio", MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(it)
         }
         audioSessionPrefsListener = null
+        PlaybackWidgetBridge.onToggleFavorite = null
         releaseEqEngine()
         releaseDspEngine()
         visualizerController?.release()
@@ -1558,7 +1815,21 @@ private fun AudioHome(
     onEqPreampChange: (Float) -> Unit, onEqBassBoostChange: (Int) -> Unit,
     onEqCustomPresetApply: (List<Float>) -> Unit,
     onEqChange: (Int, Float) -> Unit, onEqPreset: (String) -> Unit,
-    onParametricApply: (List<Float>, List<Float>, List<Float>) -> Unit
+    onParametricApply: (List<Float>, List<Float>, List<Float>) -> Unit,
+    themeMode: ShyntaxThemeMode = ShyntaxThemeMode.DARK,
+    onThemeModeChange: (ShyntaxThemeMode) -> Unit = {},
+    proDspSettings: KotlinProDspSettings = KotlinProDspController.state,
+    onProDspChange: (KotlinProDspSettings) -> Unit = {},
+    onImportAutoEqFile: () -> Unit = {},
+    onExportAutoEqFile: (String) -> Unit = {},
+    autoEqFileStatus: String = "",
+    onClearAutoEqStatus: () -> Unit = {},
+    diagnosticReportText: String = "",
+    onExportDiagnosticTxt: (String) -> Unit = {},
+    hasManualCover: Boolean = false,
+    onPickManualCover: () -> Unit = {},
+    onClearManualCover: () -> Unit = {},
+    coverRefreshNonce: Int = 0
 ) {
     val screenHeightDp = LocalConfiguration.current.screenHeightDp
     val compactLayout = screenHeightDp < 760
@@ -1744,8 +2015,14 @@ private fun AudioHome(
         return
     }
     if (showHiResDialog) {
-        HiResAudioDialog(fileInfo = audioFileInfo, outputs = audioOutputs, onRefresh = onRefreshAudioInfo,
-            onDismiss = { onShowHiResDialog(false) })
+        HiResAudioDialog(
+            fileInfo = audioFileInfo,
+            outputs = audioOutputs,
+            onRefresh = onRefreshAudioInfo,
+            onDismiss = { onShowHiResDialog(false) },
+            diagnosticReportText = diagnosticReportText,
+            onExportDiagnosticTxt = onExportDiagnosticTxt
+        )
     }
     if (showBackupDialog) {
         BackupDialog(status = backupStatus, onExport = onExportBackup, onImport = onImportBackup,
@@ -1766,12 +2043,20 @@ private fun AudioHome(
             speed = playbackSpeed, pitchSemitones = pitchSemitones,
             onSpeedChange = onSpeedChange, onPitchChange = onPitchChange, onResetPlayback = onResetPlayback,
             dspBass = dspBass, dspTreble = dspTreble, dspWidth = dspWidth, dspLoudness = dspLoudness, reverb = reverb,
-            onDspChange = onDspChange, onReverbChange = onReverbChange
+            onDspChange = onDspChange, onReverbChange = onReverbChange,
+            proDspSettings = proDspSettings,
+            onProDspChange = onProDspChange,
+            onImportAutoEqFile = onImportAutoEqFile,
+            onExportAutoEqFile = onExportAutoEqFile,
+            autoEqFileStatus = autoEqFileStatus,
+            onClearAutoEqStatus = onClearAutoEqStatus
         )
     }
     if (showSettings) {
         ShyntaxSettingsDialog(
             versionName = BuildConfig.VERSION_NAME,
+            themeMode = themeMode,
+            onThemeModeChange = onThemeModeChange,
             onDismiss = { showSettings = false },
             onOpenLibrary = { showSettings = false; showLibraryChoice = true },
             onSleepTimer = { showSettings = false; showSleepTimer = true },
@@ -1819,30 +2104,57 @@ private fun AudioHome(
         )
     }
     if (showLibrary) {
-    Column(Modifier.fillMaxSize().background(
-        androidx.compose.ui.graphics.Brush.verticalGradient(listOf(Color(0xFF0B0F14), Color(0xFF000000), Background))
-    ).padding(horizontal = 14.dp, vertical = 10.dp)) {
+    Column(Modifier.fillMaxSize().background(shyntaxScreenBackdropBrush()).padding(horizontal = 14.dp, vertical = 10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.weight(1f)) {
+            Column(Modifier.weight(1f).padding(end = 6.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.GraphicEq, contentDescription = null, tint = Ice, modifier = Modifier.size(24.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("SHYNTAX", color = Color.White, fontSize = 23.sp, fontWeight = FontWeight.Black, letterSpacing = 1.5.sp)
-                    Text(" AUDIO", color = Ice, fontSize = 23.sp, fontWeight = FontWeight.Black, letterSpacing = 1.sp)
+                    ShyntaxBrandMark(size = 24.dp)
+                    Spacer(Modifier.width(7.dp))
+                    Text(
+                        "SHYNTAX",
+                        color = ShyntaxText,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Black,
+                        letterSpacing = 1.2.sp,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                    Text(
+                        " AUDIO",
+                        color = Ice,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Black,
+                        letterSpacing = 0.8.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
-                Text("MUSIC LIBRARY", color = MutedText, fontSize = 10.sp, letterSpacing = 1.6.sp)
+                Text("MUSIC LIBRARY", color = MutedText, fontSize = 9.5.sp, letterSpacing = 1.5.sp, maxLines = 1)
             }
-            IconButton(onClick = { showLibraryChoice = false }) {
-                Icon(Icons.Default.Album, "Kembali ke Now Playing", tint = Ice)
+            IconButton(onClick = { showLibraryChoice = false }, modifier = Modifier.size(38.dp)) {
+                Icon(Icons.Default.Album, "Kembali ke Now Playing", tint = Ice, modifier = Modifier.size(20.dp))
             }
-            IconButton(onClick = { onShowAudioOutputSettings(true) }) {
-                Icon(Icons.Default.Headphones, "Pengaturan output audio", tint = Ice)
+            IconButton(onClick = { onShowAudioOutputSettings(true) }, modifier = Modifier.size(38.dp)) {
+                Icon(Icons.Default.Headphones, "Pengaturan output audio", tint = Ice, modifier = Modifier.size(20.dp))
             }
-            IconButton(onClick = { showSettings = true }) {
-                Icon(Icons.Default.Settings, "Pengaturan", tint = Ice)
+            IconButton(onClick = { showSettings = true }, modifier = Modifier.size(38.dp)) {
+                Icon(Icons.Default.Settings, "Pengaturan", tint = Ice, modifier = Modifier.size(20.dp))
             }
-            Surface(color = PanelRaised, shape = RoundedCornerShape(50)) {
-                Text("v${BuildConfig.VERSION_NAME}", color = Ice, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp), fontSize = 10.sp, fontWeight = FontWeight.Bold)
+            Surface(
+                color = PanelRaised,
+                shape = RoundedCornerShape(50),
+                border = androidx.compose.foundation.BorderStroke(1.dp, ShyntaxBorder)
+            ) {
+                Text(
+                    "v${BuildConfig.VERSION_NAME}",
+                    color = Ice,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false
+                )
             }
         }
         Spacer(Modifier.height(8.dp))
@@ -1981,7 +2293,7 @@ private fun AudioHome(
                             val added = playlists[currentPlaylist].orEmpty().contains(track.uri.toString())
                             Surface(color = Color(0xFF0A0D11), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
                                 Row(Modifier.padding(start = 8.dp, end = 2.dp, top = 7.dp, bottom = 7.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    TrackArtwork(track.uri, Modifier.size(48.dp))
+                                    TrackArtwork(track.uri, Modifier.size(48.dp), refreshKey = coverRefreshNonce)
                                     Spacer(Modifier.width(11.dp))
                                     Column(Modifier.weight(1f)) {
                                         Text(track.title, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1)
@@ -2012,7 +2324,7 @@ private fun AudioHome(
                         items(playlistTracks, key = { it.uri.toString() }) { track ->
                             Surface(color = Color(0xFF0A0D11), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
                                 Row(Modifier.padding(start = 8.dp, end = 2.dp, top = 7.dp, bottom = 7.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    TrackArtwork(track.uri, Modifier.size(48.dp))
+                                    TrackArtwork(track.uri, Modifier.size(48.dp), refreshKey = coverRefreshNonce)
                                     Spacer(Modifier.width(11.dp))
                                     Column(Modifier.weight(1f).clickable {
                                         val idx = playlistTracks.indexOfFirst { it.uri == track.uri }
@@ -2155,7 +2467,7 @@ private fun AudioHome(
                                 Column(Modifier.padding(10.dp)) {
                                     val coverUri = groupTracks.firstOrNull()?.uri
                                     if (coverUri != null && tab == "Album") {
-                                        TrackArtwork(coverUri, Modifier.fillMaxWidth().aspectRatio(1f))
+                                        TrackArtwork(coverUri, Modifier.fillMaxWidth().aspectRatio(1f), refreshKey = coverRefreshNonce)
                                     } else {
                                         Box(Modifier.fillMaxWidth().aspectRatio(1f).background(
                                             androidx.compose.ui.graphics.Brush.linearGradient(listOf(Color(0xFF14425C), Color(0xFF0A0D11), Color(0xFF123240))),
@@ -2197,7 +2509,7 @@ private fun AudioHome(
                     val isActiveTrack = indexed.index == playingTrackIndex
                     Surface(color = if (isActiveTrack) PanelRaised else Color(0xFF0A0D11), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
                         Row(Modifier.padding(start = 8.dp, end = 2.dp, top = 7.dp, bottom = 7.dp), verticalAlignment = Alignment.CenterVertically) {
-                            TrackArtwork(track.uri, Modifier.size(48.dp))
+                            TrackArtwork(track.uri, Modifier.size(48.dp), refreshKey = coverRefreshNonce)
                             Spacer(Modifier.width(11.dp))
                             Column(Modifier.weight(1f).clickable { playIndexed(indexed) }.padding(vertical = 5.dp)) {
                                 Text(track.title, color = if (isActiveTrack) Ice else Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1)
@@ -2264,34 +2576,46 @@ private fun AudioHome(
             val total = (ms.coerceAtLeast(0L) / 1000L).toInt()
             return "%02d:%02d".format(total / 60, total % 60)
         }
-        Box(Modifier.fillMaxSize().background(Background)) {
+        Box(Modifier.fillMaxSize().background(shyntaxScreenBackdropBrush())) {
             if (dynamicBackground && artwork != null) {
                 Image(artwork.asImageBitmap(), null, Modifier.fillMaxSize().blur(42.dp), contentScale = ContentScale.Crop, alpha = 0.38f)
-                Box(Modifier.fillMaxSize().background(Color(0xCC000000)))
+                Box(Modifier.fillMaxSize().background(ShyntaxArtworkScrim))
             }
-            Column(Modifier.fillMaxSize().padding(horizontal = 18.dp, vertical = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
+                    Column(Modifier.weight(1f).padding(end = 6.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.GraphicEq, null, tint = Ice, modifier = Modifier.size(20.dp))
+                            ShyntaxBrandMark(size = 22.dp)
                             Spacer(Modifier.width(7.dp))
-                            Text("SHYNTAX", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Black, letterSpacing = 1.5.sp)
-                            Text(" AUDIO", color = Ice, fontSize = 18.sp, fontWeight = FontWeight.Black, letterSpacing = 1.sp)
+                            Text("SHYNTAX", color = ShyntaxText, fontSize = 17.sp, fontWeight = FontWeight.Black, letterSpacing = 1.3.sp, maxLines = 1, softWrap = false)
+                            Text(" AUDIO", color = Ice, fontSize = 17.sp, fontWeight = FontWeight.Black, letterSpacing = 0.9.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                         }
-                        Text("NOW PLAYING  •  HI-RES", color = MutedText, fontSize = 9.sp, letterSpacing = 1.3.sp)
+                        Text("NOW PLAYING  •  HI-RES", color = MutedText, fontSize = 9.sp, letterSpacing = 1.2.sp, maxLines = 1)
                     }
-                    IconButton(onClick = { dynamicBackground = !dynamicBackground }) {
+                    IconButton(onClick = { dynamicBackground = !dynamicBackground }, modifier = Modifier.size(40.dp)) {
                         Icon(if (dynamicBackground) Icons.Default.ColorLens else Icons.Default.DarkMode, "Ganti tampilan latar", tint = Ice)
                     }
                     Box {
                         var menuExpanded by remember { mutableStateOf(false) }
-                        IconButton(onClick = { menuExpanded = true }) { Icon(Icons.Default.MoreVert, "Menu", tint = Color.White) }
+                        IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(40.dp)) { Icon(Icons.Default.MoreVert, "Menu", tint = ShyntaxText) }
                         DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
                             DropdownMenuItem(text = { Text("Pustaka Musik") }, onClick = { menuExpanded = false; showLibraryChoice = true })
                             DropdownMenuItem(text = { Text("Pengaturan Output Audio") }, onClick = { menuExpanded = false; onShowAudioOutputSettings(true) })
                             DropdownMenuItem(text = { Text("Visualizer") }, onClick = { menuExpanded = false; onShowVisualizer(true) })
                             DropdownMenuItem(text = { Text("Equalizer") }, onClick = { menuExpanded = false; onShowEqualizer(true) })
                             DropdownMenuItem(text = { Text("Analyzer Hi-Res") }, onClick = { menuExpanded = false; onShowHiResDialog(true); onRefreshAudioInfo() })
+                            if (activeTrack != null) {
+                                DropdownMenuItem(
+                                    text = { Text("Ganti Sampul Manual") },
+                                    onClick = { menuExpanded = false; onPickManualCover() }
+                                )
+                                if (hasManualCover) {
+                                    DropdownMenuItem(
+                                        text = { Text("Hapus Sampul Manual") },
+                                        onClick = { menuExpanded = false; onClearManualCover() }
+                                    )
+                                }
+                            }
                             DropdownMenuItem(text = { Text("Pengaturan") }, onClick = { menuExpanded = false; showSettings = true })
                         }
                     }
@@ -2319,38 +2643,55 @@ private fun AudioHome(
                     onFullscreen = { onShowVisualizer(true) }
                 )
                 Spacer(Modifier.height(9.dp))
-                Surface(color = Color(0x990A0D11), shape = RoundedCornerShape(15.dp), modifier = Modifier.fillMaxWidth()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(15.dp))
+                        .background(shyntaxGlassCardBrush())
+                        .border(1.dp, shyntaxGlassBorderBrush(), RoundedCornerShape(15.dp))
+                ) {
                     Row(Modifier.padding(horizontal = 14.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            Text(activeTrack?.title ?: "Belum ada lagu", color = Color.White, fontSize = if (compactLayout) 17.sp else 19.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-                            Text(activeTrack?.artist ?: "Pilih lagu dari pustaka", color = MutedText, fontSize = 12.sp, maxLines = 1)
+                            Text(activeTrack?.title ?: "Belum ada lagu", color = ShyntaxText, fontSize = if (compactLayout) 16.sp else 18.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(activeTrack?.artist ?: "Pilih lagu dari pustaka", color = MutedText, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         IconButton(onClick = { if (activeIndex in tracks.indices) onFavorite(activeIndex) }) {
                             Icon(if (activeTrack?.isFavorite == true) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                                "Favorit", tint = if (activeTrack?.isFavorite == true) Ice else Color.LightGray)
+                                "Favorit", tint = if (activeTrack?.isFavorite == true) Ice else MutedText)
                         }
                     }
                 }
-                Spacer(Modifier.height(9.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                Spacer(Modifier.height(8.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     listOf(
-                        Triple("EQUALIZER", Icons.Default.Tune) { onShowEqualizer(true) },
+                        Triple("EQ", Icons.Default.Tune) { onShowEqualizer(true) },
                         Triple("DAFTAR", Icons.Default.QueueMusic) { showLibraryChoice = true },
                         Triple("LIRIK", Icons.Default.Lyrics) { onShowLyricsControls(true) },
                         Triple("TIMER", Icons.Default.Timer) { showSleepTimer = true },
                         Triple("VISUAL", Icons.Default.Waves) { onShowVisualizer(true) }
                     ).forEachIndexed { index, item ->
-                        val active = index == 3 && sleepTimerEndMs > 0L
-                        Surface(
-                            modifier = Modifier.weight(1f).clickable { item.third() },
-                            color = if (active) Color(0xFF123240) else Color(0xAA12181F),
-                            shape = RoundedCornerShape(50),
-                            border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.09f))
+                        val active = (index == 0 && eqEnabled) || (index == 3 && sleepTimerEndMs > 0L)
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(shyntaxGlassCardBrush(highlighted = active))
+                                .border(1.dp, shyntaxGlassBorderBrush(highlighted = active), RoundedCornerShape(12.dp))
+                                .clickable { item.third() }
+                                .padding(horizontal = 2.dp, vertical = 7.dp),
+                            contentAlignment = Alignment.Center
                         ) {
-                            Row(Modifier.padding(horizontal = 4.dp, vertical = 9.dp), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-                                Icon(item.second, null, tint = if (active) Ice else Color.LightGray, modifier = Modifier.size(15.dp))
-                                Spacer(Modifier.width(3.dp))
-                                Text(item.first, color = Color.White, fontSize = 8.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Icon(item.second, null, tint = if (active) Ice else MutedText, modifier = Modifier.size(15.dp))
+                                Text(
+                                    item.first,
+                                    color = if (active) Ice else ShyntaxText,
+                                    fontSize = 8.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                         }
                     }
@@ -2360,14 +2701,14 @@ private fun AudioHome(
                     value = if (duration > 0) sliderNow.coerceIn(0f, duration.toFloat()) else 0f,
                     onValueChange = { sliderNow = it }, onValueChangeFinished = { onSeek(sliderNow.toLong()) },
                     valueRange = 0f..duration.coerceAtLeast(1L).toFloat(),
-                    colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = Ice, inactiveTrackColor = Color(0xFF3A4652))
+                    colors = SliderDefaults.colors(thumbColor = ShyntaxText, activeTrackColor = Ice, inactiveTrackColor = ShyntaxInactiveTrack)
                 )
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Surface(color = Color(0xAA000000), shape = RoundedCornerShape(50)) {
-                        Text(timeLabel(position), color = Color.White, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp))
+                    Surface(color = PanelRaised.copy(alpha = 0.85f), shape = RoundedCornerShape(50)) {
+                        Text(timeLabel(position), color = ShyntaxText, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp))
                     }
-                    Surface(color = Color(0xAA000000), shape = RoundedCornerShape(50)) {
-                        Text(timeLabel(duration), color = Color.White, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp))
+                    Surface(color = PanelRaised.copy(alpha = 0.85f), shape = RoundedCornerShape(50)) {
+                        Text(timeLabel(duration), color = ShyntaxText, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp))
                     }
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
@@ -2378,35 +2719,41 @@ private fun AudioHome(
                         Text(if (abRepeatEnd == null) "B SET" else "B ${timeLabel(abRepeatEnd!!)}", color = Ice, fontSize = 9.sp)
                     }
                     TextButton(onClick = onClearAbRepeat, enabled = abRepeatStart != null || abRepeatEnd != null, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) {
-                        Text("RESET A–B", color = Color(0xFFFFA3A3), fontSize = 9.sp)
+                        Text("RESET A–B", color = ShyntaxDanger, fontSize = 9.sp)
                     }
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = onToggleShuffle, modifier = Modifier.size(48.dp)) {
-                        Icon(Icons.Default.Shuffle, "Acak", tint = if (shuffleEnabled) Ice else Color.LightGray, modifier = Modifier.size(24.dp))
+                    IconButton(onClick = onToggleShuffle, modifier = Modifier.size(46.dp)) {
+                        Icon(Icons.Default.Shuffle, "Acak", tint = if (shuffleEnabled) Ice else MutedText, modifier = Modifier.size(23.dp))
                     }
-                    IconButton(onClick = onPrevious, modifier = Modifier.size(54.dp)) {
-                        Icon(Icons.Default.SkipPrevious, "Sebelumnya", tint = Color.White, modifier = Modifier.size(34.dp))
+                    IconButton(onClick = onPrevious, modifier = Modifier.size(52.dp)) {
+                        Icon(Icons.Default.SkipPrevious, "Sebelumnya", tint = ShyntaxText, modifier = Modifier.size(32.dp))
                     }
-                    FilledIconButton(onClick = onPlayPause, modifier = Modifier.size(74.dp),
-                        colors = IconButtonDefaults.filledIconButtonColors(containerColor = Color(0xFFE5F8FF), contentColor = Color(0xFF0B141B))) {
-                        Icon(if (playing) Icons.Default.Pause else Icons.Default.PlayArrow, "Putar/Jeda", modifier = Modifier.size(42.dp))
+                    FilledIconButton(onClick = onPlayPause, modifier = Modifier.size(72.dp),
+                        colors = IconButtonDefaults.filledIconButtonColors(containerColor = ShyntaxPlayButton, contentColor = ShyntaxOnPlayButton)) {
+                        Icon(if (playing) Icons.Default.Pause else Icons.Default.PlayArrow, "Putar/Jeda", modifier = Modifier.size(40.dp))
                     }
-                    IconButton(onClick = onNext, modifier = Modifier.size(54.dp)) {
-                        Icon(Icons.Default.SkipNext, "Berikutnya", tint = Color.White, modifier = Modifier.size(34.dp))
+                    IconButton(onClick = onNext, modifier = Modifier.size(52.dp)) {
+                        Icon(Icons.Default.SkipNext, "Berikutnya", tint = ShyntaxText, modifier = Modifier.size(32.dp))
                     }
-                    IconButton(onClick = onCycleRepeat, modifier = Modifier.size(48.dp)) {
+                    IconButton(onClick = onCycleRepeat, modifier = Modifier.size(46.dp)) {
                         Icon(if (repeatMode == Player.REPEAT_MODE_ONE) Icons.Default.RepeatOne else Icons.Default.Repeat,
-                            "Ulang", tint = if (repeatMode != Player.REPEAT_MODE_OFF) Ice else Color.LightGray, modifier = Modifier.size(24.dp))
+                            "Ulang", tint = if (repeatMode != Player.REPEAT_MODE_OFF) Ice else MutedText, modifier = Modifier.size(23.dp))
                     }
                 }
                 Spacer(Modifier.height(7.dp))
-                Surface(color = Color(0xAA0A0D11), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(shyntaxGlassCardBrush())
+                        .border(1.dp, shyntaxGlassBorderBrush(), RoundedCornerShape(12.dp))
+                ) {
                     Row(Modifier.padding(horizontal = 12.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text("SUMBER", color = MutedText, fontSize = 8.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                Text(audioFileInfo.sampleRate?.let { "${it / 1000.0} kHz" } ?: "—", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                Text(audioFileInfo.sampleRate?.let { "${it / 1000.0} kHz" } ?: "—", color = ShyntaxText, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                                 // Hi-Res: above 48 kHz, or a 24/32-bit PCM encoding.
                                 val hiRes = (audioFileInfo.sampleRate ?: 0) > 48000 || (audioFileInfo.pcmEncoding ?: -1) in listOf(4, 21, 22)
                                 if (hiRes) {
@@ -2415,10 +2762,10 @@ private fun AudioHome(
                                 }
                             }
                         }
-                        Box(Modifier.width(1.dp).height(26.dp).background(PanelRaised))
+                        Box(Modifier.width(1.dp).height(26.dp).background(ShyntaxBorder))
                         Column(Modifier.weight(1f).padding(start = 10.dp)) {
                             Text("OUTPUT", color = MutedText, fontSize = 8.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
-                            Text(outputLabel, color = Ice, fontSize = 10.sp, maxLines = 1)
+                            Text(outputLabel, color = Ice, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         IconButton(onClick = { onShowHiResDialog(true); onRefreshAudioInfo() }, modifier = Modifier.size(34.dp)) {
                             Icon(Icons.Default.Info, "Detail audio", tint = Ice, modifier = Modifier.size(18.dp))
@@ -2437,6 +2784,8 @@ private fun AudioHome(
 @Composable
 private fun ShyntaxSettingsDialog(
     versionName: String,
+    themeMode: ShyntaxThemeMode,
+    onThemeModeChange: (ShyntaxThemeMode) -> Unit,
     onDismiss: () -> Unit,
     onOpenLibrary: () -> Unit,
     onSleepTimer: () -> Unit,
@@ -2457,7 +2806,7 @@ private fun ShyntaxSettingsDialog(
         title = {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text("SHYNTAX", color = Ice, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
-                Text("Pengaturan", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                Text("Pengaturan", color = ShyntaxText, fontSize = 22.sp, fontWeight = FontWeight.Bold)
                 Text("Pemutaran, audio, pustaka, dan cadangan", color = MutedText, fontSize = 11.sp)
             }
         },
@@ -2466,6 +2815,39 @@ private fun ShyntaxSettingsDialog(
                 Modifier.fillMaxWidth().heightIn(max = 560.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
+                SettingsSection("TAMPILAN BLACK ICE BLUE") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(
+                            ShyntaxThemeMode.DARK to "Gelap",
+                            ShyntaxThemeMode.LIGHT to "Terang",
+                            ShyntaxThemeMode.AUTO to "Otomatis"
+                        ).forEach { (mode, label) ->
+                            val selected = themeMode == mode
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (selected) ShyntaxIce.copy(alpha = 0.22f) else ShyntaxPanelRaised)
+                                    .border(1.dp, if (selected) ShyntaxIce else ShyntaxBorder, RoundedCornerShape(10.dp))
+                                    .clickable { onThemeModeChange(mode) }
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    label,
+                                    color = if (selected) ShyntaxIce else ShyntaxText,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                    }
+                }
                 SettingsSection("PEMUTARAN") {
                     SettingsRow(Icons.Default.QueueMusic, "Pustaka & Daftar Putar", "Jelajahi lagu, album, artis, folder, dan riwayat", onOpenLibrary)
                     SettingsRow(Icons.Default.Timer, "Timer Tidur", "Hentikan pemutaran secara otomatis", onSleepTimer)
@@ -2517,13 +2899,18 @@ private fun SettingsSection(title: String, content: @Composable ColumnScope.() -
 
 @Composable
 private fun SettingsRow(icon: ImageVector, title: String, subtitle: String, onClick: () -> Unit) {
-    Surface(color = PanelRaised, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth().clickable { onClick() }) {
+    Surface(
+        color = PanelRaised,
+        shape = RoundedCornerShape(12.dp),
+        border = androidx.compose.foundation.BorderStroke(1.dp, ShyntaxBorder),
+        modifier = Modifier.fillMaxWidth().clickable { onClick() }
+    ) {
         Row(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(icon, null, tint = Ice, modifier = Modifier.size(21.dp))
             Spacer(Modifier.width(11.dp))
             Column(Modifier.weight(1f)) {
-                Text(title, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                Text(subtitle, color = MutedText, fontSize = 10.sp)
+                Text(title, color = ShyntaxText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(subtitle, color = MutedText, fontSize = 10.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
             Icon(Icons.Default.ChevronRight, null, tint = MutedText, modifier = Modifier.size(18.dp))
         }
@@ -2531,10 +2918,15 @@ private fun SettingsRow(icon: ImageVector, title: String, subtitle: String, onCl
 }
 
 @Composable
-private fun TrackArtwork(uri: Uri, modifier: Modifier = Modifier) {
+private fun TrackArtwork(uri: Uri, modifier: Modifier = Modifier, refreshKey: Int = 0) {
     val context = LocalContext.current
-    val bitmap by produceState<Bitmap?>(initialValue = null, key1 = uri) {
+    val bitmap by produceState<Bitmap?>(initialValue = null, key1 = uri, key2 = refreshKey) {
         value = withContext(Dispatchers.IO) {
+            val manualBytes = ManualCoverStore.readCoverBytes(context, uri.toString())
+            if (manualBytes != null && manualBytes.isNotEmpty()) {
+                val manual = runCatching { BitmapFactory.decodeByteArray(manualBytes, 0, manualBytes.size) }.getOrNull()
+                if (manual != null) return@withContext manual
+            }
             val retriever = MediaMetadataRetriever()
             try {
                 retriever.setDataSource(context, uri)
@@ -2574,62 +2966,45 @@ private fun ShyntaxBottomBar(
     onAudio: () -> Unit
 ) {
     NavigationBar(
-        containerColor = Color(0xFF05080C),
-        contentColor = Color(0xFF62D9FF),
+        containerColor = ShyntaxBottomBar,
+        contentColor = ShyntaxIce,
         tonalElevation = 8.dp,
         modifier = Modifier.fillMaxWidth()
     ) {
+        val barColors = NavigationBarItemDefaults.colors(
+            selectedIconColor = ShyntaxOnIce,
+            selectedTextColor = ShyntaxIce,
+            indicatorColor = ShyntaxIce,
+            unselectedIconColor = ShyntaxMuted,
+            unselectedTextColor = ShyntaxMuted
+        )
         NavigationBarItem(
             selected = selected == "Pemutar",
             onClick = onPlayer,
             icon = { Icon(Icons.Default.Home, contentDescription = "Pemutar") },
-            label = { Text("Putar") },
-            colors = NavigationBarItemDefaults.colors(
-                selectedIconColor = Color(0xFF07131E),
-                selectedTextColor = Color(0xFF62D9FF),
-                indicatorColor = Color(0xFF62D9FF),
-                unselectedIconColor = Color(0xFF91A5B8),
-                unselectedTextColor = Color(0xFF91A5B8)
-            )
+            label = { Text("Putar", maxLines = 1, softWrap = false) },
+            colors = barColors
         )
         NavigationBarItem(
             selected = selected == "Pustaka",
             onClick = onLibrary,
             icon = { Icon(Icons.Default.LibraryMusic, contentDescription = "Pustaka") },
-            label = { Text("Pustaka") },
-            colors = NavigationBarItemDefaults.colors(
-                selectedIconColor = Color(0xFF07131E),
-                selectedTextColor = Color(0xFF62D9FF),
-                indicatorColor = Color(0xFF62D9FF),
-                unselectedIconColor = Color(0xFF91A5B8),
-                unselectedTextColor = Color(0xFF91A5B8)
-            )
+            label = { Text("Pustaka", maxLines = 1, softWrap = false) },
+            colors = barColors
         )
         NavigationBarItem(
             selected = selected == "Lirik",
             onClick = onLyrics,
             icon = { Icon(Icons.Default.Lyrics, contentDescription = "Lirik") },
-            label = { Text("Lirik") },
-            colors = NavigationBarItemDefaults.colors(
-                selectedIconColor = Color(0xFF07131E),
-                selectedTextColor = Color(0xFF62D9FF),
-                indicatorColor = Color(0xFF62D9FF),
-                unselectedIconColor = Color(0xFF91A5B8),
-                unselectedTextColor = Color(0xFF91A5B8)
-            )
+            label = { Text("Lirik", maxLines = 1, softWrap = false) },
+            colors = barColors
         )
         NavigationBarItem(
             selected = selected == "Audio",
             onClick = onAudio,
             icon = { Icon(Icons.Default.GraphicEq, contentDescription = "Audio") },
-            label = { Text("Audio") },
-            colors = NavigationBarItemDefaults.colors(
-                selectedIconColor = Color(0xFF07131E),
-                selectedTextColor = Color(0xFF62D9FF),
-                indicatorColor = Color(0xFF62D9FF),
-                unselectedIconColor = Color(0xFF91A5B8),
-                unselectedTextColor = Color(0xFF91A5B8)
-            )
+            label = { Text("Audio", maxLines = 1, softWrap = false) },
+            colors = barColors
         )
     }
 }
