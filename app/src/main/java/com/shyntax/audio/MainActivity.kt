@@ -3461,7 +3461,7 @@ private fun AudioHome(
                         items(featured.chunked(2)) { pair ->
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 pair.forEachIndexed { idxInRow, category ->
                                     val isPrimary = category.label == "Semua Lagu"
@@ -3472,7 +3472,7 @@ private fun AudioHome(
                                             .background(shyntaxGlassCardBrush(highlighted = isPrimary && isDarkTheme))
                                             .border(1.dp, shyntaxGlassBorderBrush(highlighted = isPrimary), RoundedCornerShape(16.dp))
                                             .clickable(onClick = category.action)
-                                            .padding(horizontal = 12.dp, vertical = 12.dp)
+                                            .padding(horizontal = 10.dp, vertical = 11.dp)
                                     ) {
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
@@ -3480,22 +3480,23 @@ private fun AudioHome(
                                         ) {
                                             Box(
                                                 modifier = Modifier
-                                                    .size(38.dp)
-                                                    .clip(RoundedCornerShape(11.dp))
+                                                    .size(34.dp)
+                                                    .clip(RoundedCornerShape(10.dp))
                                                     .background(category.color.copy(alpha = if (isDarkTheme) 0.16f else 0.14f))
-                                                    .border(1.dp, category.color.copy(alpha = 0.32f), RoundedCornerShape(11.dp)),
+                                                    .border(1.dp, category.color.copy(alpha = 0.32f), RoundedCornerShape(10.dp)),
                                                 contentAlignment = Alignment.Center
                                             ) {
-                                                Icon(category.icon, null, tint = category.color, modifier = Modifier.size(19.dp))
+                                                Icon(category.icon, null, tint = category.color, modifier = Modifier.size(17.dp))
                                             }
-                                            Spacer(Modifier.width(10.dp))
+                                            Spacer(Modifier.width(8.dp))
                                             Column(modifier = Modifier.weight(1f)) {
                                                 Text(
                                                     category.label,
                                                     color = ShyntaxText,
-                                                    fontSize = 13.5.sp,
+                                                    fontSize = 12.5.sp,
                                                     fontWeight = FontWeight.SemiBold,
                                                     maxLines = 1,
+                                                    softWrap = false,
                                                     overflow = TextOverflow.Ellipsis
                                                 )
                                                 Text(
@@ -3503,6 +3504,7 @@ private fun AudioHome(
                                                     color = MutedText,
                                                     fontSize = 11.sp,
                                                     maxLines = 1,
+                                                    softWrap = false,
                                                     overflow = TextOverflow.Ellipsis
                                                 )
                                             }
@@ -3510,7 +3512,7 @@ private fun AudioHome(
                                                 Icons.Default.ChevronRight,
                                                 null,
                                                 tint = Ice.copy(alpha = 0.65f),
-                                                modifier = Modifier.size(17.dp)
+                                                modifier = Modifier.size(15.dp)
                                             )
                                         }
                                     }

@@ -621,7 +621,7 @@ fun EqualizerScreen(
             }
 
             if (tab == 0) {
-                // Preset header + "Kustom" quick action
+                // Row 1: Preset label + 10B/31B band switch + Kustom quick action
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -650,93 +650,108 @@ fun EqualizerScreen(
                                             text = "${n}B",
                                             color = if (active) ShyntaxIce else ShyntaxMuted,
                                             fontSize = 10.5.sp,
-                                            fontWeight = FontWeight.Bold
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            softWrap = false
                                         )
                                     }
                                 }
                             }
                         }
                     }
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(
-                                    when {
-                                        autoPreampGuardEnabled -> ShyntaxIce.copy(alpha = 0.20f)
-                                        needsAutoPreamp -> ShyntaxWarning.copy(alpha = 0.14f)
-                                        else -> ShyntaxPanelRaised
-                                    }
-                                )
-                                .border(
-                                    1.dp,
-                                    when {
-                                        autoPreampGuardEnabled -> ShyntaxIce.copy(alpha = 0.65f)
-                                        needsAutoPreamp -> ShyntaxWarning.copy(alpha = 0.45f)
-                                        else -> ShyntaxBorder
-                                    },
-                                    RoundedCornerShape(8.dp)
-                                )
-                                .clickable {
-                                    val next = !autoPreampGuardEnabled
-                                    autoPreampGuardEnabled = next
-                                    EqHeadroomGuard.setEnabled(context, next)
-                                    if (next) onPreampChange(autoPreampTarget)
-                                }
-                                .padding(horizontal = 7.dp, vertical = 3.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp)
-                        ) {
-                            val tint = when {
-                                autoPreampGuardEnabled -> ShyntaxIce
-                                needsAutoPreamp -> ShyntaxWarning
-                                else -> ShyntaxMuted
-                            }
-                            Icon(Icons.Default.Bolt, null, tint = tint, modifier = Modifier.size(12.dp))
-                            Text(
-                                if (autoPreampGuardEnabled) "Auto-Preamp ON" else "Auto-Preamp",
-                                color = tint,
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.Bold
-                            )
+                    Text(
+                        text = if (custom.isEmpty()) "Kustom" else "Kustom (${custom.size})",
+                        color = ShyntaxIce,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.clickable {
+                            if (custom.isEmpty()) showSavePresetDialog = true else menu = true
                         }
-                        Text(
-                            text = "Headphone",
-                            color = ShyntaxIce,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(ShyntaxIce.copy(alpha = 0.14f))
-                                .border(1.dp, ShyntaxIce.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
-                                .clickable { showAutoEqCatalog = true }
-                                .padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
-                        Text(
-                            text = "Sync",
-                            color = ShyntaxIce,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(ShyntaxIce.copy(alpha = 0.14f))
-                                .border(1.dp, ShyntaxIce.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
-                                .clickable { showProfileSyncDialog = true }
-                                .padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
-                        Text(
-                            text = if (custom.isEmpty()) "Kustom" else "Kustom (${custom.size})",
-                            color = ShyntaxIce,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.clickable {
-                                if (custom.isEmpty()) showSavePresetDialog = true else menu = true
+                    )
+                }
+
+                // Row 2: Scrollable Audiophile quick tools (Auto-Preamp Guard, Headphone AutoEQ, Sync / Bundle)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(
+                                when {
+                                    autoPreampGuardEnabled -> ShyntaxIce.copy(alpha = 0.20f)
+                                    needsAutoPreamp -> ShyntaxWarning.copy(alpha = 0.14f)
+                                    else -> ShyntaxPanelRaised
+                                }
+                            )
+                            .border(
+                                1.dp,
+                                when {
+                                    autoPreampGuardEnabled -> ShyntaxIce.copy(alpha = 0.65f)
+                                    needsAutoPreamp -> ShyntaxWarning.copy(alpha = 0.45f)
+                                    else -> ShyntaxBorder
+                                },
+                                RoundedCornerShape(8.dp)
+                            )
+                            .clickable {
+                                val next = !autoPreampGuardEnabled
+                                autoPreampGuardEnabled = next
+                                EqHeadroomGuard.setEnabled(context, next)
+                                if (next) onPreampChange(autoPreampTarget)
                             }
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        val tint = when {
+                            autoPreampGuardEnabled -> ShyntaxIce
+                            needsAutoPreamp -> ShyntaxWarning
+                            else -> ShyntaxMuted
+                        }
+                        Icon(Icons.Default.Bolt, null, tint = tint, modifier = Modifier.size(12.dp))
+                        Text(
+                            if (autoPreampGuardEnabled) "Auto-Preamp ON" else "Auto-Preamp",
+                            color = tint,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
+                    Text(
+                        text = "Headphone (AutoEQ)",
+                        color = ShyntaxIce,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(ShyntaxIce.copy(alpha = 0.14f))
+                            .border(1.dp, ShyntaxIce.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                            .clickable { showAutoEqCatalog = true }
+                            .padding(horizontal = 9.dp, vertical = 4.dp)
+                    )
+                    Text(
+                        text = "Sync / Bundel",
+                        color = ShyntaxIce,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(ShyntaxIce.copy(alpha = 0.14f))
+                            .border(1.dp, ShyntaxIce.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                            .clickable { showProfileSyncDialog = true }
+                            .padding(horizontal = 9.dp, vertical = 4.dp)
+                    )
                 }
 
                 // Glowing preset pills row (matching Black Ice Blue mockup)
