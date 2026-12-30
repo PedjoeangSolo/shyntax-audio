@@ -651,7 +651,7 @@ class ProDspAndAAudioTest {
             override fun destroy(handle: Long) {}
         }
         val engine = RustDspEngine(99L, 48_000, 2, fakeBackend)
-        val snap = engine.readStudioMeter()
+        val snap = engine.readStudioMeter(FloatArray(StudioMeterSnapshot.FLOAT_COUNT))
         assertNotNull(snap)
         snap!!
         assertTrue(snap.hasSignal)
