@@ -35,7 +35,17 @@ enum class RustFilterType(val code: Int) {
     LOW_SHELF(2),
     HIGH_SHELF(3),
     LOW_PASS(4),
-    HIGH_PASS(5)
+    HIGH_PASS(5),
+    BAND_PASS(6),
+    NOTCH(7),
+    ALL_PASS(8);
+
+    val isUnityAtZeroDb: Boolean
+        get() = this == BYPASS || this == PEAKING || this == LOW_SHELF || this == HIGH_SHELF
+
+    companion object {
+        fun fromCode(code: Int): RustFilterType? = entries.firstOrNull { it.code == code }
+    }
 }
 
 /**
@@ -299,7 +309,8 @@ object RustDspSnapshotCodec {
         for (i in 0 until RustDspBridge.PARAMETRIC_BAND_COUNT) {
             val band = params.parametricBands[i]
             val base = 156 + i * 16
-            view.putInt(base, band.filterType.code)
+            val v2Code = if (band.filterType.code <= 5) band.filterType.code else RustFilterType.PEAKING.code
+            view.putInt(base, v2Code)
             view.putFloat(base + 4, band.frequencyHz)
             view.putFloat(base + 8, normalizeZero(band.gainDb))
             view.putFloat(base + 12, band.q)
@@ -363,6 +374,8 @@ internal interface RustDspBackend {
     fun setEnabled(handle: Long, enabled: Boolean): Int
     fun setGain(handle: Long, gain: Float): Int
     fun setAudiophileOptions(handle: Long, crossfeedPct: Float, mono: Boolean, ditherBits: Int): Int =
+        RustDspBridge.STATUS_OK
+    fun applyProExtension(handle: Long, payload: ByteBuffer, byteLength: Int): Int =
         RustDspBridge.STATUS_OK
     fun applySnapshot(handle: Long, snapshot: ByteBuffer, byteLength: Int): Int
     fun readMeter(handle: Long, outBuffer: ByteBuffer, byteLength: Int): Int
@@ -461,6 +474,8 @@ class RustDspEngine internal constructor(
     private val callState = AtomicInteger(if (handle == 0L) CLOSED_BIT else 0)
     private val snapshotBuffer: ByteBuffer =
         ByteBuffer.allocateDirect(RustDspBridge.SNAPSHOT_V2_BYTE_SIZE).order(ByteOrder.LITTLE_ENDIAN)
+    private val proExtBuffer: ByteBuffer =
+        ByteBuffer.allocateDirect(ProDspExtensionCodec.BYTE_SIZE).order(ByteOrder.LITTLE_ENDIAN)
     private val meterBuffer: ByteBuffer =
         ByteBuffer.allocateDirect(RustDspBridge.METER_V1_BYTE_SIZE).order(ByteOrder.LITTLE_ENDIAN)
 
@@ -509,6 +524,25 @@ class RustDspEngine internal constructor(
                     } else {
                         snapStatus
                     }
+                } catch (_: LinkageError) {
+                    RustDspBridge.STATUS_NATIVE_UNAVAILABLE
+                }
+            }
+        }
+    }
+
+    /**
+     * Encodes and atomically applies the 292-byte Pro DSP Extension V1 sideband
+     * (10-band Pro PEQ, 3-band Multiband Compressor, BS2B preset, 2x Oversampling, Float64 internal).
+     */
+    fun applyProExtension(settings: ProDspSettings): Int {
+        if (isClosed) return RustDspBridge.STATUS_INVALID_HANDLE
+        return withPinnedHandle(RustDspBridge.STATUS_INVALID_HANDLE) { handle ->
+            if (!ProDspExtensionCodec.encodeInto(settings, proExtBuffer)) {
+                RustDspBridge.STATUS_INVALID_SNAPSHOT
+            } else {
+                try {
+                    backend.applyProExtension(handle, proExtBuffer, ProDspExtensionCodec.BYTE_SIZE)
                 } catch (_: LinkageError) {
                     RustDspBridge.STATUS_NATIVE_UNAVAILABLE
                 }
@@ -976,6 +1010,9 @@ object RustDspBridge {
             ditherBits: Int
         ): Int = nativeSetAudiophileOptions(handle, crossfeedPct, mono, ditherBits)
 
+        override fun applyProExtension(handle: Long, payload: ByteBuffer, byteLength: Int): Int =
+            nativeApplyProExtension(handle, payload, byteLength)
+
         override fun applySnapshot(handle: Long, snapshot: ByteBuffer, byteLength: Int): Int =
             nativeApplySnapshot(handle, snapshot, byteLength)
 
@@ -1132,6 +1169,72 @@ object RustDspBridge {
         )
     }
 
+    // Safe AAudio Exclusive wrappers (never throw on host JVM or devices without libaaudio.so)
+    fun aaudioProbe(sampleRate: Int, channels: Int, outStats: IntArray): Int {
+        if (!loader.isAvailable()) return STATUS_NATIVE_UNAVAILABLE
+        return try {
+            nativeAAudioProbe(sampleRate, channels, outStats)
+        } catch (_: LinkageError) {
+            STATUS_NATIVE_UNAVAILABLE
+        }
+    }
+
+    fun aaudioOpen(
+        sampleRate: Int,
+        channels: Int,
+        format: Int,
+        requestExclusive: Boolean,
+        outStats: IntArray
+    ): Long {
+        if (!loader.isAvailable()) return 0L
+        return try {
+            nativeAAudioOpen(sampleRate, channels, format, requestExclusive, outStats)
+        } catch (_: LinkageError) {
+            0L
+        }
+    }
+
+    fun aaudioStart(handle: Long): Int {
+        if (!loader.isAvailable() || handle == 0L) return STATUS_NATIVE_UNAVAILABLE
+        return try { nativeAAudioStart(handle) } catch (_: LinkageError) { STATUS_NATIVE_UNAVAILABLE }
+    }
+
+    fun aaudioPause(handle: Long): Int {
+        if (!loader.isAvailable() || handle == 0L) return STATUS_NATIVE_UNAVAILABLE
+        return try { nativeAAudioPause(handle) } catch (_: LinkageError) { STATUS_NATIVE_UNAVAILABLE }
+    }
+
+    fun aaudioFlush(handle: Long): Int {
+        if (!loader.isAvailable() || handle == 0L) return STATUS_NATIVE_UNAVAILABLE
+        return try { nativeAAudioFlush(handle) } catch (_: LinkageError) { STATUS_NATIVE_UNAVAILABLE }
+    }
+
+    fun aaudioWrite(
+        handle: Long,
+        buffer: ByteBuffer,
+        byteOffset: Int,
+        numFrames: Int,
+        bytesPerFrame: Int,
+        timeoutNs: Long
+    ): Int {
+        if (!loader.isAvailable() || handle == 0L) return STATUS_NATIVE_UNAVAILABLE
+        return try {
+            nativeAAudioWrite(handle, buffer, byteOffset, numFrames, bytesPerFrame, timeoutNs)
+        } catch (_: LinkageError) {
+            STATUS_NATIVE_UNAVAILABLE
+        }
+    }
+
+    fun aaudioGetStats(handle: Long, outStats: IntArray): Int {
+        if (!loader.isAvailable() || handle == 0L) return STATUS_NATIVE_UNAVAILABLE
+        return try { nativeAAudioGetStats(handle, outStats) } catch (_: LinkageError) { STATUS_NATIVE_UNAVAILABLE }
+    }
+
+    fun aaudioClose(handle: Long) {
+        if (!loader.isAvailable() || handle == 0L) return
+        try { nativeAAudioClose(handle) } catch (_: LinkageError) {}
+    }
+
     private external fun nativeCreate(sampleRate: Int, channels: Int): Long
     private external fun nativeSetEnabled(handle: Long, enabled: Boolean): Int
     private external fun nativeSetGain(handle: Long, gain: Float): Int
@@ -1141,12 +1244,35 @@ object RustDspBridge {
         mono: Boolean,
         ditherBits: Int
     ): Int
+    private external fun nativeApplyProExtension(handle: Long, payload: ByteBuffer, byteLength: Int): Int
     private external fun nativeApplySnapshot(handle: Long, snapshot: ByteBuffer, byteLength: Int): Int
     private external fun nativeReadMeter(handle: Long, outBuffer: ByteBuffer, byteLength: Int): Int
     private external fun nativeResetMeter(handle: Long): Int
     private external fun nativeResetState(handle: Long): Int
     private external fun nativeProcess(handle: Long, buffer: ByteBuffer, sampleCount: Int): Int
     private external fun nativeDestroy(handle: Long)
+
+    private external fun nativeAAudioProbe(sampleRate: Int, channels: Int, outStats: IntArray): Int
+    private external fun nativeAAudioOpen(
+        sampleRate: Int,
+        channels: Int,
+        format: Int,
+        requestExclusive: Boolean,
+        outStats: IntArray
+    ): Long
+    private external fun nativeAAudioStart(handle: Long): Int
+    private external fun nativeAAudioPause(handle: Long): Int
+    private external fun nativeAAudioFlush(handle: Long): Int
+    private external fun nativeAAudioWrite(
+        handle: Long,
+        buffer: ByteBuffer,
+        byteOffset: Int,
+        numFrames: Int,
+        bytesPerFrame: Int,
+        timeoutNs: Long
+    ): Int
+    private external fun nativeAAudioGetStats(handle: Long, outStats: IntArray): Int
+    private external fun nativeAAudioClose(handle: Long)
 
     private external fun nativeResamplerCreate(
         inputRate: Int,

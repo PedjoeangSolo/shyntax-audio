@@ -77,7 +77,7 @@ private val builtInPresets = listOf(
 private const val PARAM_FREQ_MIN = 40f
 private const val PARAM_FREQ_MAX = 16000f
 
-private data class NumericEditRequest(
+internal data class NumericEditRequest(
     val title: String,
     val subtitle: String,
     val unit: String,
@@ -284,6 +284,12 @@ fun EqualizerScreen(
             !floatListsClose(q, parametricQs) ||
             filterTypes != parametricFilterTypes
         )
+    val proDspSettings = ProDspController.state
+    LaunchedEffect(context) {
+        if (ProDspController.current().version == 1L) {
+            ProDspController.initialize(context)
+        }
+    }
     val curveEqEnabled = if (tab == 1) true else enabled
 
     val responseCurve = remember(
@@ -299,28 +305,41 @@ fun EqualizerScreen(
         parametricGains,
         parametricQs,
         parametricFilterTypes,
+        proDspSettings.proPeqEnabled,
+        proDspSettings.parametricBands,
         bassBoost,
         dspTreble,
         evalSampleRateHz,
         tab
     ) {
-        val paramFreqsForCurve = if (tab == 1) freq else parametricFrequencies
-        val paramGainsForCurve = if (tab == 1) gain else parametricGains
-        val paramQsForCurve = if (tab == 1) q else parametricQs
-        val paramTypesForCurve = if (tab == 1) filterTypes else parametricFilterTypes
-        EqResponse.computeCurve(
-            mode = displayedCurveMode,
-            eqEnabled = curveEqEnabled,
-            preampDb = preamp,
-            graphicLevelsDb = levels,
-            parametricFrequenciesHz = paramFreqsForCurve,
-            parametricGainsDb = paramGainsForCurve,
-            parametricQs = paramQsForCurve,
-            bassBoostPercent = bassBoost,
-            trebleDb = dspTreble,
-            sampleRateHz = evalSampleRateHz,
-            parametricFilterTypes = paramTypesForCurve
-        )
+        if (displayedCurveMode == EqCurveMode.PARAMETRIC && proDspSettings.proPeqEnabled) {
+            EqResponse.computeProParametricCurve(
+                eqEnabled = curveEqEnabled,
+                preampDb = preamp,
+                bands = proDspSettings.parametricBands,
+                bassBoostPercent = bassBoost,
+                trebleDb = dspTreble,
+                sampleRateHz = evalSampleRateHz
+            )
+        } else {
+            val paramFreqsForCurve = if (tab == 1) freq else parametricFrequencies
+            val paramGainsForCurve = if (tab == 1) gain else parametricGains
+            val paramQsForCurve = if (tab == 1) q else parametricQs
+            val paramTypesForCurve = if (tab == 1) filterTypes else parametricFilterTypes
+            EqResponse.computeCurve(
+                mode = displayedCurveMode,
+                eqEnabled = curveEqEnabled,
+                preampDb = preamp,
+                graphicLevelsDb = levels,
+                parametricFrequenciesHz = paramFreqsForCurve,
+                parametricGainsDb = paramGainsForCurve,
+                parametricQs = paramQsForCurve,
+                bassBoostPercent = bassBoost,
+                trebleDb = dspTreble,
+                sampleRateHz = evalSampleRateHz,
+                parametricFilterTypes = paramTypesForCurve
+            )
+        }
     }
 
     val activeGraphicIndices = remember(bandCount) {
@@ -1116,6 +1135,37 @@ fun EqualizerScreen(
                     }
                 }
             } else if (tab == 1) {
+                ProParametricModeBar(
+                    proEnabled = proDspSettings.proPeqEnabled,
+                    onTogglePro = { enablePro ->
+                        ProDspController.update(context, proDspSettings.copy(proPeqEnabled = enablePro))
+                        if (enablePro) {
+                            if (onParametricApplyWithTypes != null) {
+                                onParametricApplyWithTypes(freq, gain, q, filterTypes)
+                            } else {
+                                onParametricApply(freq, gain, q)
+                            }
+                            onEnabledChange(true)
+                        }
+                    }
+                )
+                if (proDspSettings.proPeqEnabled) {
+                    ProParametric10BandEditor(
+                        proSettings = proDspSettings,
+                        onUpdateProSettings = { next ->
+                            ProDspController.update(context, next)
+                            if (!eqParametricActive) {
+                                if (onParametricApplyWithTypes != null) {
+                                    onParametricApplyWithTypes(freq, gain, q, filterTypes)
+                                } else {
+                                    onParametricApply(freq, gain, q)
+                                }
+                            }
+                            if (!enabled) onEnabledChange(true)
+                        },
+                        onRequestNumericEdit = { numericEdit = it }
+                    )
+                } else {
                 val safeBand = activeParamBand.coerceIn(0, (freq.size - 1).coerceAtLeast(0))
 
                 // 5-band interactive selector strip
@@ -1450,6 +1500,7 @@ fun EqualizerScreen(
                         }
                     }
                 }
+                }
             } else if (tab == 2 && bitPerfectUsbEnabled) {
                 ShyntaxNoticeBanner(
                     title = "Tempo 1× • Pitch 0",
@@ -1636,12 +1687,24 @@ fun EqualizerScreen(
                         }
                     }
                 }
+                MultibandCompressorCard(
+                    proSettings = proDspSettings,
+                    onUpdateProSettings = { next -> ProDspController.update(context, next) }
+                )
                 AudiophileDspCard(
                     crossfeed = dspCrossfeed,
+                    crossfeedPreset = proDspSettings.crossfeedPreset,
                     balance = dspBalance,
                     mono = dspMono,
                     ditherBits = dspDitherBits,
+                    onCrossfeedPresetChange = { preset ->
+                        ProDspController.update(context, proDspSettings.copy(crossfeedPreset = preset))
+                    },
                     onApply = onAudiophileDspChange
+                )
+                ProPrecisionAndOversamplingCard(
+                    proSettings = proDspSettings,
+                    onUpdateProSettings = { next -> ProDspController.update(context, next) }
                 )
                 ReverbPanel(reverb = reverb, onReverbChange = onReverbChange)
             }
@@ -1765,23 +1828,9 @@ data class EqAbSnapshot(
     }
 }
 
-private fun peqFilterShortLabel(type: RustFilterType): String = when (type) {
-    RustFilterType.PEAKING -> "PK"
-    RustFilterType.LOW_SHELF -> "LSC"
-    RustFilterType.HIGH_SHELF -> "HSC"
-    RustFilterType.LOW_PASS -> "LPF"
-    RustFilterType.HIGH_PASS -> "HPF"
-    RustFilterType.BYPASS -> "OFF"
-}
+private fun peqFilterShortLabel(type: RustFilterType): String = proFilterShortLabel(type)
 
-private fun peqFilterFullLabel(type: RustFilterType): String = when (type) {
-    RustFilterType.PEAKING -> "PEAKING FILTER"
-    RustFilterType.LOW_SHELF -> "LOW SHELF"
-    RustFilterType.HIGH_SHELF -> "HIGH SHELF"
-    RustFilterType.LOW_PASS -> "LOW PASS (LPF)"
-    RustFilterType.HIGH_PASS -> "HIGH PASS (HPF)"
-    RustFilterType.BYPASS -> "BYPASS"
-}
+private fun peqFilterFullLabel(type: RustFilterType): String = proFilterFullLabel(type)
 
 @Composable
 private fun EqAbCompareStrip(
@@ -1896,9 +1945,11 @@ private fun ParametricFilterTypeRow(
 @Composable
 private fun AudiophileDspCard(
     crossfeed: Int,
+    crossfeedPreset: CrossfeedPreset,
     balance: Float,
     mono: Boolean,
     ditherBits: Int,
+    onCrossfeedPresetChange: (CrossfeedPreset) -> Unit,
     onApply: (Int, Float, Boolean, Int) -> Unit
 ) {
     var cf by remember(crossfeed) { mutableFloatStateOf(crossfeed.toFloat()) }
@@ -1940,6 +1991,10 @@ private fun AudiophileDspCard(
                     onApply(cf.roundToInt(), bal, isMono, dither)
                 },
                 valueRange = 0f..100f
+            )
+            CrossfeedPresetRow(
+                selected = crossfeedPreset,
+                onSelect = onCrossfeedPresetChange
             )
 
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -2287,7 +2342,7 @@ private fun EqSegmentedTabs(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ShyntaxAudioSlider(
+internal fun ShyntaxAudioSlider(
     value: Float,
     onValueChange: (Float) -> Unit,
     valueRange: ClosedFloatingPointRange<Float>,
@@ -2388,7 +2443,7 @@ private fun ShyntaxAudioSlider(
 }
 
 @Composable
-private fun StepIconButton(
+internal fun StepIconButton(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     contentDescription: String,
     onClick: () -> Unit

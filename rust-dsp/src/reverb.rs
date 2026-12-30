@@ -612,11 +612,11 @@ impl StereoReverb {
         MAX_WET_GAIN * m * m
     }
 
-    /// Processes one interleaved frame in-place.
+    /// Processes one interleaved `f64` frame in-place.
     /// - 1-channel: mono reverb via Left tank.
     /// - >=2-channel: stereo reverb on channels 0 & 1 (additional channels untouched).
     #[inline]
-    pub fn process_frame(&mut self, frame: &mut [f32]) {
+    pub fn process_frame_f64(&mut self, frame: &mut [f64]) {
         if self.bypassed || frame.is_empty() {
             return;
         }
@@ -636,8 +636,6 @@ impl StereoReverb {
             return;
         }
 
-        // Refresh cached transcendental coefficients only when smoothed controls move
-        // past COEFF_CACHE_EPS or snap to their final target (0 powf/exp/sqrt in steady state).
         let need_decay = (decay_val - self.cached_decay).abs() > COEFF_CACHE_EPS
             || (decay_val == self.decay.target && decay_val != self.cached_decay);
         if need_decay {
@@ -693,11 +691,7 @@ impl StereoReverb {
         let wet_gain = Self::mix_to_wet_gain(w);
 
         if frame.len() == 1 {
-            let x = if frame[0].is_finite() {
-                frame[0] as f64
-            } else {
-                0.0
-            };
+            let x = if frame[0].is_finite() { frame[0] } else { 0.0 };
             let wet = self.left.process(
                 x,
                 filter_coeff,
@@ -706,20 +700,10 @@ impl StereoReverb {
                 size_scale,
                 damp_coeff,
             );
-            frame[0] = (x + wet_gain * wet) as f32;
+            frame[0] = x + wet_gain * wet;
         } else {
-            let xl = if frame[0].is_finite() {
-                frame[0] as f64
-            } else {
-                0.0
-            };
-            let xr = if frame[1].is_finite() {
-                frame[1] as f64
-            } else {
-                0.0
-            };
-            // Cross-coupled stereo input (75% own + 25% opposite) preserves stereo imaging
-            // while feeding a rich stereo diffuse tail even for hard-panned sources.
+            let xl = if frame[0].is_finite() { frame[0] } else { 0.0 };
+            let xr = if frame[1].is_finite() { frame[1] } else { 0.0 };
             let in_l = 0.75 * xl + 0.25 * xr;
             let in_r = 0.75 * xr + 0.25 * xl;
             let wet_l = self.left.process(
@@ -738,8 +722,28 @@ impl StereoReverb {
                 size_scale,
                 damp_coeff,
             );
-            frame[0] = (xl + wet_gain * wet_l) as f32;
-            frame[1] = (xr + wet_gain * wet_r) as f32;
+            frame[0] = xl + wet_gain * wet_l;
+            frame[1] = xr + wet_gain * wet_r;
+        }
+    }
+
+    /// Processes one interleaved frame in-place.
+    /// - 1-channel: mono reverb via Left tank.
+    /// - >=2-channel: stereo reverb on channels 0 & 1 (additional channels untouched).
+    #[inline]
+    pub fn process_frame(&mut self, frame: &mut [f32]) {
+        if self.bypassed || frame.is_empty() {
+            return;
+        }
+        if frame.len() == 1 {
+            let mut f = [frame[0] as f64];
+            self.process_frame_f64(&mut f);
+            frame[0] = f[0] as f32;
+        } else {
+            let mut f = [frame[0] as f64, frame[1] as f64];
+            self.process_frame_f64(&mut f);
+            frame[0] = f[0] as f32;
+            frame[1] = f[1] as f32;
         }
     }
 }

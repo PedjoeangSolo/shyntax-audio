@@ -237,9 +237,19 @@ impl DynamicLoudness {
         (target_db - reduction).clamp(MAX_ATTENUATION_DB, target_db)
     }
 
-    /// Processes a single interleaved frame in-place (linked across all channels).
+    /// Updates detector time constants when internal processing sample rate changes (e.g. 2x oversampling).
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        let fs = (sample_rate.max(1)) as f64;
+        self.param_alpha = one_pole_alpha(fs, PARAM_SMOOTH_TAU_S);
+        self.rms_alpha = one_pole_alpha(fs, RMS_TAU_S);
+        self.peak_release_coeff = (-1.0 / (fs * PEAK_RELEASE_TAU_S)).exp();
+        self.attack_alpha = one_pole_alpha(fs, ATTACK_TAU_S);
+        self.release_alpha = one_pole_alpha(fs, RELEASE_TAU_S);
+    }
+
+    /// Processes a single interleaved `f64` frame in-place (linked across all channels).
     #[inline]
-    pub fn process_frame(&mut self, frame: &mut [f32]) {
+    pub fn process_frame_f64(&mut self, frame: &mut [f64]) {
         if frame.is_empty() || self.is_settled_neutral() {
             self.last_gain_db = 0.0;
             return;
@@ -268,9 +278,8 @@ impl DynamicLoudness {
         // 2. Linked-channel RMS power detector + linked instant-attack peak envelope.
         let mut power_sum = 0.0_f64;
         let mut frame_peak = 0.0_f64;
-        for &s in frame.iter() {
-            if s.is_finite() {
-                let d = s as f64;
+        for &d in frame.iter() {
+            if d.is_finite() {
                 power_sum += d * d;
                 let a = d.abs();
                 if a > frame_peak {
@@ -311,9 +320,6 @@ impl DynamicLoudness {
         };
 
         // 4. Peak-safety boost cap (skips log10 when peak * target_linear <= 0 dBFS).
-        // Caps ONLY positive loudness boost into [0, target_db_current], so steady
-        // sines <= 0 dBFS are controlled 100% by the smooth RMS path while sudden
-        // quiet-to-loud transients are caught immediately at <= 0 dBFS (1.0 linear).
         let desired_peak_gain_db = if self.target_db_current <= 1.0e-6 {
             0.0
         } else if self.peak_env * self.cached_target_linear <= PEAK_CEILING_LINEAR {
@@ -332,7 +338,6 @@ impl DynamicLoudness {
         // 5. Gain follower: instant downward pull for peak-safety guard, smooth
         //    8 ms attack for RMS compression, smooth 250 ms release for recovery.
         let mut next_gain = if self.gain_db > desired_peak_gain_db {
-            // Instant peak guard catches transient overshoot before clipping.
             desired_peak_gain_db
         } else {
             let diff_gain = desired_gain_db - self.gain_db;
@@ -385,10 +390,28 @@ impl DynamicLoudness {
         for sample in frame.iter_mut() {
             let s = *sample;
             if s.is_finite() {
-                *sample = ((s as f64) * linear) as f32;
+                *sample = s * linear;
             } else {
                 *sample = 0.0;
             }
+        }
+    }
+
+    /// Processes a single interleaved frame in-place (linked across all channels).
+    #[inline]
+    pub fn process_frame(&mut self, frame: &mut [f32]) {
+        if frame.is_empty() || self.is_settled_neutral() {
+            self.last_gain_db = 0.0;
+            return;
+        }
+        let n = frame.len().min(8);
+        let mut buf = [0.0_f64; 8];
+        for i in 0..n {
+            buf[i] = frame[i] as f64;
+        }
+        self.process_frame_f64(&mut buf[..n]);
+        for i in 0..n {
+            frame[i] = buf[i] as f32;
         }
     }
 }

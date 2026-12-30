@@ -193,6 +193,10 @@ fun AudioOutputSettingsDialog(
                 BitPerfectUsbControls(bitPerfectEnabled, onBitPerfectToggle)
 
                 HorizontalDivider(color = ShyntaxBorder)
+                ShyntaxSectionHeader("AAudio Eksklusif (NDK Latensi Rendah)")
+                AAudioExclusiveSettingsSection(bitPerfectEnabled = bitPerfectEnabled)
+
+                HorizontalDivider(color = ShyntaxBorder)
                 ShyntaxSectionHeader("Resampler PCM")
                 if (bitPerfectEnabled) {
                     Text("Resampler nonaktif selama mode USB menyala.", color = ShyntaxMuted, fontSize = 12.sp)

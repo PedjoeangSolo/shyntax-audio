@@ -39,6 +39,9 @@ object EqProfileCodec {
         RustFilterType.HIGH_SHELF -> "HSC"
         RustFilterType.LOW_PASS -> "LPF"
         RustFilterType.HIGH_PASS -> "HPF"
+        RustFilterType.BAND_PASS -> "BPF"
+        RustFilterType.NOTCH -> "NOTCH"
+        RustFilterType.ALL_PASS -> "APF"
         RustFilterType.BYPASS -> "OFF"
         RustFilterType.PEAKING -> "PK"
     }
@@ -48,6 +51,9 @@ object EqProfileCodec {
         "HSC", "HS", "HIGH_SHELF", "HIGHSHELF" -> RustFilterType.HIGH_SHELF
         "LPF", "LP", "LPQ", "LOW_PASS", "LOWPASS" -> RustFilterType.LOW_PASS
         "HPF", "HP", "HPQ", "HIGH_PASS", "HIGHPASS" -> RustFilterType.HIGH_PASS
+        "BPF", "BP", "BAND_PASS", "BANDPASS" -> RustFilterType.BAND_PASS
+        "NO", "NOTCH", "BAND_REJECT" -> RustFilterType.NOTCH
+        "APF", "AP", "ALL_PASS", "ALLPASS" -> RustFilterType.ALL_PASS
         "OFF", "BYPASS" -> RustFilterType.BYPASS
         else -> RustFilterType.PEAKING
     }

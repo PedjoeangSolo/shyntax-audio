@@ -52,10 +52,15 @@ use crate::biquad::{is_representable_frequency, BiquadCoeffs, BiquadState, Filte
 use crate::limiter::PeakLimiter;
 use crate::loudness::DynamicLoudness;
 use crate::meter::{MeterSnapshot, PostDspMeter};
+use crate::multiband::{MultibandCompressor, MULTIBAND_BAND_COUNT};
+use crate::oversample::Oversampler2x;
 use crate::params::{
     DspParams, EqMode, ParametricBandParams, DEFAULT_PARAMETRIC_FREQS_HZ, GRAPHIC_10_BAND_COUNT,
     GRAPHIC_10_FREQS_HZ, GRAPHIC_10_Q, GRAPHIC_31_BAND_COUNT, GRAPHIC_31_FREQS_HZ, GRAPHIC_31_Q,
     PARAMETRIC_BAND_COUNT,
+};
+use crate::pro_ext::{
+    ProDspExtension, ProParametricBand, DEFAULT_PRO_PEQ_FREQS_HZ, PRO_PARAMETRIC_BAND_COUNT,
 };
 use crate::reverb::StereoReverb;
 use crate::stereo::StereoProcessor;
@@ -143,6 +148,12 @@ impl OnePoleSmoother {
     }
 
     #[inline]
+    fn set_sample_rate(&mut self, sample_rate: u32) {
+        let fs = (sample_rate.max(1)) as f64;
+        self.alpha = 1.0 - (-1.0 / (fs * SMOOTH_TAU_SECONDS)).exp();
+    }
+
+    #[inline]
     fn set_target(&mut self, target: f64) {
         self.target = target;
     }
@@ -207,6 +218,28 @@ impl SmoothedFixedBand {
         }
     }
 
+    fn set_sample_rate(&mut self, sample_rate: u32) {
+        self.representable = is_representable_frequency(self.freq_hz, sample_rate);
+        self.gain_db.set_sample_rate(sample_rate);
+        self.reset_states();
+        if !self.representable || self.gain_db.is_settled_at(0.0) {
+            self.coeffs = BiquadCoeffs::IDENTITY;
+            if !self.representable {
+                self.gain_db.snap(0.0);
+                self.bypassed = true;
+            }
+        } else {
+            self.coeffs = BiquadCoeffs::design(
+                self.filter_type,
+                sample_rate,
+                self.freq_hz,
+                self.q,
+                self.gain_db.current,
+            );
+            self.bypassed = false;
+        }
+    }
+
     #[inline]
     fn is_bypassed(&self) -> bool {
         self.bypassed
@@ -263,18 +296,16 @@ impl SmoothedFixedBand {
     }
 
     #[inline]
-    fn process_frame(&mut self, sample_rate: u32, frame: &mut [f32]) {
+    fn prepare_coeffs(&mut self, sample_rate: u32) -> bool {
         if self.bypassed || !self.representable {
-            return;
+            return false;
         }
         if self.gain_db.advance() {
             if self.gain_db.is_settled_at(0.0) {
-                // At snap_eps = 1e-4 dB, TDF-II states have already decayed below ~-110 dB;
-                // zeroing guarantees exact clean state if this band is turned on again later.
                 self.reset_states();
                 self.coeffs = BiquadCoeffs::IDENTITY;
                 self.bypassed = true;
-                return;
+                return false;
             }
             self.coeffs = BiquadCoeffs::design(
                 self.filter_type,
@@ -287,12 +318,29 @@ impl SmoothedFixedBand {
             self.reset_states();
             self.coeffs = BiquadCoeffs::IDENTITY;
             self.bypassed = true;
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    fn process_frame(&mut self, sample_rate: u32, frame: &mut [f32]) {
+        if !self.prepare_coeffs(sample_rate) {
             return;
         }
-
         for (ch, sample) in frame.iter_mut().enumerate() {
             let y = self.states[ch].process_sample(&self.coeffs, *sample as f64);
             *sample = y as f32;
+        }
+    }
+
+    #[inline]
+    fn process_frame_f64(&mut self, sample_rate: u32, frame: &mut [f64]) {
+        if !self.prepare_coeffs(sample_rate) {
+            return;
+        }
+        for (ch, sample) in frame.iter_mut().enumerate() {
+            *sample = self.states[ch].process_sample(&self.coeffs, *sample);
         }
     }
 }
@@ -324,6 +372,27 @@ impl SmoothedParametricBand {
         }
     }
 
+    fn set_sample_rate(&mut self, sample_rate: u32) {
+        self.freq_hz.set_sample_rate(sample_rate);
+        self.gain_db.set_sample_rate(sample_rate);
+        self.q.set_sample_rate(sample_rate);
+        self.wet.set_sample_rate(sample_rate);
+        self.reset_states();
+        if !self.bypassed {
+            self.coeffs = BiquadCoeffs::design(
+                self.filter_type,
+                sample_rate,
+                self.freq_hz.current,
+                self.q.current,
+                if self.filter_type.is_unity_at_zero_db() {
+                    self.gain_db.current
+                } else {
+                    0.0
+                },
+            );
+        }
+    }
+
     #[inline]
     fn is_bypassed(&self) -> bool {
         self.bypassed
@@ -336,7 +405,6 @@ impl SmoothedParametricBand {
         if self.filter_type.is_unity_at_zero_db() {
             self.gain_db.set_target(0.0);
         } else {
-            // LowPass / HighPass cannot reach unity via gain_db; fade wet smoothly to 0.
             self.wet.set_target(0.0);
         }
     }
@@ -357,8 +425,6 @@ impl SmoothedParametricBand {
 
         if band.filter_type.is_unity_at_zero_db() {
             if self.bypassed || self.filter_type != band.filter_type {
-                // Entering from bypassed or switching topology: snap freq/Q so we
-                // do not sweep across unrelated frequencies while ramping gain from 0 dB.
                 if self.filter_type != band.filter_type {
                     self.reset_states();
                     self.gain_db.snap(0.0);
@@ -387,29 +453,26 @@ impl SmoothedParametricBand {
                 self.gain_db.set_target(target_gain);
                 self.wet.snap(1.0);
             }
+        } else if self.bypassed || self.filter_type != band.filter_type {
+            self.reset_states();
+            self.filter_type = band.filter_type;
+            self.freq_hz.snap(target_freq);
+            self.q.snap(target_q);
+            self.gain_db.snap(0.0);
+            self.coeffs = BiquadCoeffs::design(
+                self.filter_type,
+                sample_rate,
+                self.freq_hz.current,
+                self.q.current,
+                0.0,
+            );
+            self.wet.snap(0.0);
+            self.wet.set_target(1.0);
+            self.bypassed = false;
         } else {
-            // LowPass / HighPass: active regardless of gain_db, crossfade wet 0 -> 1 on enable.
-            if self.bypassed || self.filter_type != band.filter_type {
-                self.reset_states();
-                self.filter_type = band.filter_type;
-                self.freq_hz.snap(target_freq);
-                self.q.snap(target_q);
-                self.gain_db.snap(0.0);
-                self.coeffs = BiquadCoeffs::design(
-                    self.filter_type,
-                    sample_rate,
-                    self.freq_hz.current,
-                    self.q.current,
-                    0.0,
-                );
-                self.wet.snap(0.0);
-                self.wet.set_target(1.0);
-                self.bypassed = false;
-            } else {
-                self.freq_hz.set_target(target_freq);
-                self.q.set_target(target_q);
-                self.wet.set_target(1.0);
-            }
+            self.freq_hz.set_target(target_freq);
+            self.q.set_target(target_q);
+            self.wet.set_target(1.0);
         }
     }
 
@@ -450,6 +513,22 @@ impl SmoothedParametricBand {
         if self.bypassed {
             return;
         }
+        let n = frame.len().min(MAX_CHANNELS_USIZE);
+        let mut buf = [0.0_f64; MAX_CHANNELS_USIZE];
+        for i in 0..n {
+            buf[i] = frame[i] as f64;
+        }
+        self.process_frame_f64(sample_rate, &mut buf[..n]);
+        for i in 0..n {
+            frame[i] = buf[i] as f32;
+        }
+    }
+
+    #[inline]
+    fn process_frame_f64(&mut self, sample_rate: u32, frame: &mut [f64]) {
+        if self.bypassed {
+            return;
+        }
 
         let moved_freq = self.freq_hz.advance();
         let moved_q = self.q.advance();
@@ -473,8 +552,7 @@ impl SmoothedParametricBand {
                 );
             }
             for (ch, sample) in frame.iter_mut().enumerate() {
-                let y = self.states[ch].process_sample(&self.coeffs, *sample as f64);
-                *sample = y as f32;
+                *sample = self.states[ch].process_sample(&self.coeffs, *sample);
             }
         } else {
             if self.wet.is_settled_at(0.0) {
@@ -495,14 +573,278 @@ impl SmoothedParametricBand {
             let wet = self.wet.current;
             let dry = 1.0 - wet;
             for (ch, sample) in frame.iter_mut().enumerate() {
-                let x = *sample as f64;
+                let x = *sample;
                 let filtered = self.states[ch].process_sample(&self.coeffs, x);
-                let out = if wet >= 1.0 {
+                *sample = if wet >= 1.0 {
                     filtered
                 } else {
                     dry * x + wet * filtered
                 };
-                *sample = out as f32;
+            }
+        }
+    }
+}
+
+/// Pro 10-band cascaded parametric band supporting all 9 topologies (`0..=8`)
+/// and 12 / 24 / 36 / 48 dB/oct cascade orders (`slope_order` in `1..=4`).
+#[derive(Debug, Clone)]
+struct SmoothedProParametricBand {
+    filter_type: FilterType,
+    slope_order: u8,
+    freq_hz: OnePoleSmoother,
+    gain_db: OnePoleSmoother,
+    q: OnePoleSmoother,
+    wet: OnePoleSmoother,
+    stages: [BiquadCoeffs; 4],
+    stage_count: usize,
+    states: [[BiquadState; 4]; MAX_CHANNELS_USIZE],
+    bypassed: bool,
+}
+
+impl SmoothedProParametricBand {
+    fn new(default_freq_hz: f32, sample_rate: u32) -> Self {
+        Self {
+            filter_type: FilterType::Peaking,
+            slope_order: 1,
+            freq_hz: OnePoleSmoother::new(default_freq_hz as f64, sample_rate, FREQ_SNAP_EPS),
+            gain_db: OnePoleSmoother::new(0.0, sample_rate, GAIN_DB_SNAP_EPS),
+            q: OnePoleSmoother::new(1.0, sample_rate, Q_SNAP_EPS),
+            wet: OnePoleSmoother::new(0.0, sample_rate, LINEAR_SNAP_EPS),
+            stages: [BiquadCoeffs::IDENTITY; 4],
+            stage_count: 0,
+            states: [[BiquadState::default(); 4]; MAX_CHANNELS_USIZE],
+            bypassed: true,
+        }
+    }
+
+    fn set_sample_rate(&mut self, sample_rate: u32) {
+        self.freq_hz.set_sample_rate(sample_rate);
+        self.gain_db.set_sample_rate(sample_rate);
+        self.q.set_sample_rate(sample_rate);
+        self.wet.set_sample_rate(sample_rate);
+        self.reset_states();
+        if !self.bypassed {
+            let (stages, count) = BiquadCoeffs::design_cascade(
+                self.filter_type,
+                sample_rate,
+                self.freq_hz.current,
+                self.q.current,
+                if self.filter_type.is_unity_at_zero_db() {
+                    self.gain_db.current
+                } else {
+                    0.0
+                },
+                self.slope_order,
+            );
+            self.stages = stages;
+            self.stage_count = count;
+        }
+    }
+
+    #[inline]
+    fn is_bypassed(&self) -> bool {
+        self.bypassed
+    }
+
+    #[inline]
+    fn reset_states(&mut self) {
+        for ch_states in &mut self.states {
+            for s in ch_states {
+                s.reset();
+            }
+        }
+    }
+
+    fn set_inactive(&mut self) {
+        if self.bypassed {
+            return;
+        }
+        if self.filter_type.is_unity_at_zero_db() {
+            self.gain_db.set_target(0.0);
+        } else {
+            self.wet.set_target(0.0);
+        }
+    }
+
+    fn set_target(&mut self, sample_rate: u32, band: ProParametricBand) {
+        if matches!(band.filter_type, FilterType::Bypass) {
+            self.set_inactive();
+            return;
+        }
+        let target_slope = band.slope_order.clamp(1, 4);
+        let target_freq = band.freq_hz as f64;
+        let target_q = band.q as f64;
+        let target_gain = if band.gain_db.abs() < 1.0e-5 {
+            0.0
+        } else {
+            band.gain_db as f64
+        };
+        let topology_changed =
+            self.filter_type != band.filter_type || self.slope_order != target_slope;
+
+        if band.filter_type.is_unity_at_zero_db() {
+            if self.bypassed || topology_changed {
+                if topology_changed {
+                    self.reset_states();
+                    self.gain_db.snap(0.0);
+                }
+                self.filter_type = band.filter_type;
+                self.slope_order = target_slope;
+                self.freq_hz.snap(target_freq);
+                self.q.snap(target_q);
+                self.wet.snap(1.0);
+                self.gain_db.set_target(target_gain);
+                if target_gain != 0.0 || self.gain_db.current != 0.0 {
+                    let (stages, count) = BiquadCoeffs::design_cascade(
+                        self.filter_type,
+                        sample_rate,
+                        self.freq_hz.current,
+                        self.q.current,
+                        self.gain_db.current,
+                        self.slope_order,
+                    );
+                    self.stages = stages;
+                    self.stage_count = count;
+                    self.bypassed = false;
+                } else {
+                    self.stages = [BiquadCoeffs::IDENTITY; 4];
+                    self.stage_count = 0;
+                    self.bypassed = true;
+                }
+            } else {
+                self.freq_hz.set_target(target_freq);
+                self.q.set_target(target_q);
+                self.gain_db.set_target(target_gain);
+                self.wet.snap(1.0);
+            }
+        } else if self.bypassed || topology_changed {
+            self.reset_states();
+            self.filter_type = band.filter_type;
+            self.slope_order = target_slope;
+            self.freq_hz.snap(target_freq);
+            self.q.snap(target_q);
+            self.gain_db.snap(0.0);
+            let (stages, count) = BiquadCoeffs::design_cascade(
+                self.filter_type,
+                sample_rate,
+                self.freq_hz.current,
+                self.q.current,
+                0.0,
+                self.slope_order,
+            );
+            self.stages = stages;
+            self.stage_count = count;
+            self.wet.snap(0.0);
+            self.wet.set_target(1.0);
+            self.bypassed = false;
+        } else {
+            self.freq_hz.set_target(target_freq);
+            self.q.set_target(target_q);
+            self.wet.set_target(1.0);
+        }
+    }
+
+    fn reset_and_snap(&mut self, sample_rate: u32) {
+        self.reset_states();
+        self.freq_hz.snap_to_target();
+        self.q.snap_to_target();
+        self.gain_db.snap_to_target();
+        self.wet.snap_to_target();
+
+        if matches!(self.filter_type, FilterType::Bypass)
+            || (self.filter_type.is_unity_at_zero_db() && self.gain_db.current == 0.0)
+            || (!self.filter_type.is_unity_at_zero_db() && self.wet.current == 0.0)
+        {
+            self.stages = [BiquadCoeffs::IDENTITY; 4];
+            self.stage_count = 0;
+            self.bypassed = true;
+        } else {
+            let (stages, count) = BiquadCoeffs::design_cascade(
+                self.filter_type,
+                sample_rate,
+                self.freq_hz.current,
+                self.q.current,
+                self.gain_db.current,
+                self.slope_order,
+            );
+            self.stages = stages;
+            self.stage_count = count;
+            self.bypassed = count == 0;
+        }
+    }
+
+    #[inline]
+    fn process_frame_f64(&mut self, sample_rate: u32, frame: &mut [f64]) {
+        if self.bypassed {
+            return;
+        }
+        let moved_freq = self.freq_hz.advance();
+        let moved_q = self.q.advance();
+        let moved_gain = self.gain_db.advance();
+        let _moved_wet = self.wet.advance();
+
+        if self.filter_type.is_unity_at_zero_db() {
+            if self.gain_db.is_settled_at(0.0) {
+                self.reset_states();
+                self.stages = [BiquadCoeffs::IDENTITY; 4];
+                self.stage_count = 0;
+                self.bypassed = true;
+                return;
+            }
+            if moved_freq || moved_q || moved_gain {
+                let (stages, count) = BiquadCoeffs::design_cascade(
+                    self.filter_type,
+                    sample_rate,
+                    self.freq_hz.current,
+                    self.q.current,
+                    self.gain_db.current,
+                    self.slope_order,
+                );
+                self.stages = stages;
+                self.stage_count = count;
+            }
+            let count = self.stage_count;
+            for (ch, sample) in frame.iter_mut().enumerate() {
+                let mut y = *sample;
+                for st in 0..count {
+                    y = self.states[ch][st].process_sample(&self.stages[st], y);
+                }
+                *sample = y;
+            }
+        } else {
+            if self.wet.is_settled_at(0.0) {
+                self.reset_states();
+                self.stages = [BiquadCoeffs::IDENTITY; 4];
+                self.stage_count = 0;
+                self.bypassed = true;
+                return;
+            }
+            if moved_freq || moved_q {
+                let (stages, count) = BiquadCoeffs::design_cascade(
+                    self.filter_type,
+                    sample_rate,
+                    self.freq_hz.current,
+                    self.q.current,
+                    0.0,
+                    self.slope_order,
+                );
+                self.stages = stages;
+                self.stage_count = count;
+            }
+            let count = self.stage_count;
+            let wet = self.wet.current;
+            let dry = 1.0 - wet;
+            for (ch, sample) in frame.iter_mut().enumerate() {
+                let x = *sample;
+                let mut filtered = x;
+                for st in 0..count {
+                    filtered = self.states[ch][st].process_sample(&self.stages[st], filtered);
+                }
+                *sample = if wet >= 1.0 {
+                    filtered
+                } else {
+                    dry * x + wet * filtered
+                };
             }
         }
     }
@@ -524,17 +866,22 @@ pub struct DspEngine {
     /// Kept separate from smoothed `preamp_db` so Stage 2 contracts stay intact.
     legacy_gain: f32,
     params: DspParams,
+    pro_ext: ProDspExtension,
+    effective_oversample: bool,
     preamp_linear: OnePoleSmoother,
     graphic31: [SmoothedFixedBand; GRAPHIC_31_BAND_COUNT],
     graphic10: [SmoothedFixedBand; GRAPHIC_10_BAND_COUNT],
     parametric: [SmoothedParametricBand; PARAMETRIC_BAND_COUNT],
+    pro_parametric: [SmoothedProParametricBand; PRO_PARAMETRIC_BAND_COUNT],
     bass_shelf: SmoothedFixedBand,
     bass_user_gain_db: f64,
     bass_detector_coeffs: BiquadCoeffs,
     bass_detector_states: [BiquadState; MAX_CHANNELS_USIZE],
     bass_envelope: f64,
     treble_shelf: SmoothedFixedBand,
+    multiband: MultibandCompressor,
     loudness: DynamicLoudness,
+    oversampler: Oversampler2x,
     reverb: StereoReverb,
     stereo: StereoProcessor,
     limiter: PeakLimiter,
@@ -566,6 +913,9 @@ impl DspEngine {
         let parametric = std::array::from_fn(|i| {
             SmoothedParametricBand::new(DEFAULT_PARAMETRIC_FREQS_HZ[i], fs)
         });
+        let pro_parametric = std::array::from_fn(|i| {
+            SmoothedProParametricBand::new(DEFAULT_PRO_PEQ_FREQS_HZ[i], fs)
+        });
         let bass_shelf =
             SmoothedFixedBand::new(FilterType::LowShelf, BASS_SHELF_FREQ_HZ, TONE_SHELF_Q, fs);
         let treble_shelf =
@@ -577,10 +927,13 @@ impl DspEngine {
             enabled: true,
             legacy_gain: 1.0,
             params: DspParams::default(),
+            pro_ext: ProDspExtension::default(),
+            effective_oversample: false,
             preamp_linear: OnePoleSmoother::new(1.0, fs, LINEAR_SNAP_EPS),
             graphic31,
             graphic10,
             parametric,
+            pro_parametric,
             bass_shelf,
             bass_user_gain_db: 0.0,
             bass_detector_coeffs: BiquadCoeffs::design(
@@ -593,7 +946,9 @@ impl DspEngine {
             bass_detector_states: [BiquadState::default(); MAX_CHANNELS_USIZE],
             bass_envelope: 0.0,
             treble_shelf,
+            multiband: MultibandCompressor::new(fs),
             loudness: DynamicLoudness::new(fs),
+            oversampler: Oversampler2x::new(),
             reverb: StereoReverb::new(fs),
             stereo: StereoProcessor::new(fs),
             limiter: PeakLimiter::new(fs),
@@ -607,6 +962,22 @@ impl DspEngine {
     #[inline]
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
+    }
+
+    /// Effective internal sample rate of oversampled core stages (`sample_rate` or `2 * sample_rate`).
+    #[inline]
+    pub fn core_sample_rate(&self) -> u32 {
+        if self.effective_oversample {
+            self.sample_rate.saturating_mul(2)
+        } else {
+            self.sample_rate
+        }
+    }
+
+    /// Returns `true` when 2× oversampling is active (requested and `sample_rate <= 96 kHz`).
+    #[inline]
+    pub fn is_oversample_2x_active(&self) -> bool {
+        self.effective_oversample
     }
 
     /// Configured channel count.
@@ -631,6 +1002,18 @@ impl DspEngine {
     #[inline]
     pub fn params(&self) -> &DspParams {
         &self.params
+    }
+
+    /// Current applied Pro DSP extension snapshot.
+    #[inline]
+    pub fn pro_extension(&self) -> &ProDspExtension {
+        &self.pro_ext
+    }
+
+    /// Latest per-band gain reduction in dB (`<= 0.0`) for `[Bass, Mid, Treble]`.
+    #[inline]
+    pub fn multiband_gain_reduction_db(&self) -> [f32; MULTIBAND_BAND_COUNT] {
+        self.multiband.last_gain_reduction_db()
     }
 
     /// Enables or disables total DSP processing (Stage 2 & Stage 3).
@@ -680,6 +1063,93 @@ impl DspEngine {
         STATUS_OK
     }
 
+    /// Validates and atomically applies a [`ProDspExtension`] configuration.
+    pub fn apply_pro_extension(&mut self, ext: &ProDspExtension) -> i32 {
+        let encoded = ext.to_le_bytes();
+        self.apply_pro_extension_bytes(&encoded)
+    }
+
+    /// Decodes, validates, and atomically applies a 292-byte Pro DSP Extension V1 payload.
+    pub fn apply_pro_extension_bytes(&mut self, bytes: &[u8]) -> i32 {
+        match ProDspExtension::from_le_bytes(bytes) {
+            Ok(ext) => {
+                self.apply_validated_pro_extension(ext);
+                STATUS_OK
+            }
+            Err(code) => code,
+        }
+    }
+
+    fn apply_validated_pro_extension(&mut self, ext: ProDspExtension) {
+        self.pro_ext = ext;
+        let next_oversample = ext.oversample_2x && self.sample_rate <= 96_000;
+        if next_oversample != self.effective_oversample {
+            self.effective_oversample = next_oversample;
+            self.sync_core_sample_rate();
+        }
+        self.stereo.set_crossfeed_preset(ext.crossfeed_preset);
+        self.multiband.apply_params(ext.multiband);
+        self.sync_parametric_banks();
+    }
+
+    fn sync_core_sample_rate(&mut self) {
+        let core_fs = self.core_sample_rate();
+        for band in &mut self.graphic31 {
+            band.set_sample_rate(core_fs);
+        }
+        for band in &mut self.graphic10 {
+            band.set_sample_rate(core_fs);
+        }
+        for band in &mut self.parametric {
+            band.set_sample_rate(core_fs);
+        }
+        for band in &mut self.pro_parametric {
+            band.set_sample_rate(core_fs);
+        }
+        self.bass_shelf.set_sample_rate(core_fs);
+        self.treble_shelf.set_sample_rate(core_fs);
+        self.bass_detector_coeffs = BiquadCoeffs::design(
+            FilterType::LowPass,
+            core_fs,
+            BASS_SHELF_FREQ_HZ,
+            TONE_SHELF_Q,
+            0.0,
+        );
+        for state in &mut self.bass_detector_states {
+            state.reset();
+        }
+        self.multiband.set_sample_rate(core_fs);
+        self.loudness.set_sample_rate(core_fs);
+        self.oversampler.reset();
+    }
+
+    fn sync_parametric_banks(&mut self) {
+        let core_fs = self.core_sample_rate();
+        let param_active = self.params.eq_enabled && self.params.eq_mode == EqMode::Parametric;
+        if param_active && self.pro_ext.pro_peq_enabled {
+            for band in &mut self.parametric {
+                band.set_inactive();
+            }
+            for i in 0..PRO_PARAMETRIC_BAND_COUNT {
+                self.pro_parametric[i].set_target(core_fs, self.pro_ext.parametric_bands[i]);
+            }
+        } else if param_active {
+            for i in 0..PARAMETRIC_BAND_COUNT {
+                self.parametric[i].set_target(core_fs, self.params.parametric_bands[i]);
+            }
+            for band in &mut self.pro_parametric {
+                band.set_inactive();
+            }
+        } else {
+            for band in &mut self.parametric {
+                band.set_inactive();
+            }
+            for band in &mut self.pro_parametric {
+                band.set_inactive();
+            }
+        }
+    }
+
     /// Validates and atomically applies a complete [`DspParams`] snapshot.
     ///
     /// Returns [`STATUS_INVALID_SNAPSHOT`] without mutating any state if any
@@ -692,7 +1162,7 @@ impl DspEngine {
         STATUS_OK
     }
 
-    /// Decodes, validates, and atomically applies a V1 binary snapshot slice.
+    /// Decodes, validates, and atomically applies a V1/V2 binary snapshot slice.
     pub fn apply_snapshot_bytes(&mut self, bytes: &[u8]) -> i32 {
         match DspParams::from_le_bytes(bytes) {
             Ok(params) => {
@@ -716,7 +1186,6 @@ impl DspEngine {
 
         let g31_active = params.eq_enabled && params.eq_mode == EqMode::Graphic31;
         let g10_active = params.eq_enabled && params.eq_mode == EqMode::Graphic10;
-        let param_active = params.eq_enabled && params.eq_mode == EqMode::Parametric;
 
         for i in 0..GRAPHIC_31_BAND_COUNT {
             let target = if g31_active {
@@ -736,13 +1205,7 @@ impl DspEngine {
             self.graphic10[i].set_target_gain_db(target);
         }
 
-        for i in 0..PARAMETRIC_BAND_COUNT {
-            if param_active {
-                self.parametric[i].set_target(self.sample_rate, params.parametric_bands[i]);
-            } else {
-                self.parametric[i].set_inactive();
-            }
-        }
+        self.sync_parametric_banks();
 
         // Tone controls (DSP panel): active whenever master `enabled == true`, independent of `eq_enabled`.
         self.bass_user_gain_db = (params.bass_boost as f64) * BASS_MAX_GAIN_DB;
@@ -775,28 +1238,34 @@ impl DspEngine {
         STATUS_OK
     }
 
-    /// Clears filter delay lines, reverb tanks, loudness detector, limiter gain
-    /// and meter, and snaps parameter smoothers to their current targets
-    /// (intended for seek / track boundary resets).
+    /// Clears filter delay lines, reverb tanks, multiband crossover, oversampler,
+    /// loudness detector, limiter gain and meter, and snaps parameter smoothers
+    /// to their current targets (intended for seek / track boundary resets).
     pub fn reset_state(&mut self) -> i32 {
+        let core_fs = self.core_sample_rate();
         self.preamp_linear.snap_to_target();
         for band in &mut self.graphic31 {
-            band.reset_and_snap(self.sample_rate);
+            band.reset_and_snap(core_fs);
         }
         for band in &mut self.graphic10 {
-            band.reset_and_snap(self.sample_rate);
+            band.reset_and_snap(core_fs);
         }
         for band in &mut self.parametric {
-            band.reset_and_snap(self.sample_rate);
+            band.reset_and_snap(core_fs);
+        }
+        for band in &mut self.pro_parametric {
+            band.reset_and_snap(core_fs);
         }
         self.bass_envelope = 0.0;
         for state in &mut self.bass_detector_states {
             state.reset();
         }
         self.bass_shelf.set_target_gain_db(self.bass_user_gain_db);
-        self.bass_shelf.reset_and_snap(self.sample_rate);
-        self.treble_shelf.reset_and_snap(self.sample_rate);
+        self.bass_shelf.reset_and_snap(core_fs);
+        self.treble_shelf.reset_and_snap(core_fs);
+        self.multiband.reset();
         self.loudness.reset();
+        self.oversampler.reset();
         self.reverb.reset();
         self.stereo.snap_to_targets();
         self.limiter.reset();
@@ -823,7 +1292,9 @@ impl DspEngine {
             || self.params.bass_boost != 0.0
             || !self.bass_shelf.is_bypassed()
             || !self.treble_shelf.is_bypassed()
+            || self.multiband.is_enabled()
             || !self.loudness.is_settled_neutral()
+            || self.effective_oversample
             || !self.reverb.is_settled_neutral()
             || self.limiter.is_enabled()
             || self.dither_bits != 0
@@ -848,7 +1319,111 @@ impl DspEngine {
                 return false;
             }
         }
+        for band in &self.pro_parametric {
+            if !band.is_bypassed() {
+                return false;
+            }
+        }
         true
+    }
+
+    /// Core EQ -> Tone/Harmonics -> Multiband -> Loudness stage in `f64`, runnable
+    /// at either base `fs` or `2 * fs` inside the polyphase oversampler.
+    #[inline]
+    fn process_core_frame_f64(&mut self, frame: &mut [f64], core_fs: u32, quantize_f32: bool) {
+        for band in &mut self.graphic31 {
+            if !band.is_bypassed() {
+                band.process_frame_f64(core_fs, frame);
+                if quantize_f32 {
+                    quantize_frame_f32(frame);
+                }
+            }
+        }
+        for band in &mut self.graphic10 {
+            if !band.is_bypassed() {
+                band.process_frame_f64(core_fs, frame);
+                if quantize_f32 {
+                    quantize_frame_f32(frame);
+                }
+            }
+        }
+        for band in &mut self.parametric {
+            if !band.is_bypassed() {
+                band.process_frame_f64(core_fs, frame);
+                if quantize_f32 {
+                    quantize_frame_f32(frame);
+                }
+            }
+        }
+        for band in &mut self.pro_parametric {
+            if !band.is_bypassed() {
+                band.process_frame_f64(core_fs, frame);
+                if quantize_f32 {
+                    quantize_frame_f32(frame);
+                }
+            }
+        }
+
+        // Dynamic Bass Boost + low-band harmonics + Treble HighShelf.
+        let mut bass_harmonic_drive = 0.0_f64;
+        let mut bass_low = [0.0_f64; MAX_CHANNELS_USIZE];
+        if self.bass_user_gain_db > 0.0 {
+            let mut level = 0.0_f64;
+            for (ch, &sample) in frame.iter().enumerate() {
+                let low = self.bass_detector_states[ch]
+                    .process_sample(&self.bass_detector_coeffs, sample);
+                bass_low[ch] = low;
+                level = level.max(low.abs());
+            }
+            let tau = if level > self.bass_envelope { 0.005 } else { 0.200 };
+            let alpha = 1.0 - (-1.0 / (core_fs as f64 * tau)).exp();
+            self.bass_envelope += (level - self.bass_envelope) * alpha;
+            let allowed_db = if self.bass_envelope > 1.0e-6 {
+                (20.0 * (BASS_DYNAMIC_CEILING / self.bass_envelope).log10())
+                    .clamp(0.0, self.bass_user_gain_db)
+            } else {
+                self.bass_user_gain_db
+            };
+            self.bass_shelf.set_target_gain_db(allowed_db);
+            bass_harmonic_drive =
+                ((self.bass_user_gain_db - allowed_db) / BASS_MAX_GAIN_DB).clamp(0.0, 1.0);
+        }
+        if !self.bass_shelf.is_bypassed() {
+            self.bass_shelf.process_frame_f64(core_fs, frame);
+            if quantize_f32 {
+                quantize_frame_f32(frame);
+            }
+        }
+        if bass_harmonic_drive > 0.0 {
+            for (ch, sample) in frame.iter_mut().enumerate() {
+                *sample += 0.15 * bass_harmonic_drive * (2.5 * bass_low[ch]).tanh();
+            }
+            if quantize_f32 {
+                quantize_frame_f32(frame);
+            }
+        }
+        if !self.treble_shelf.is_bypassed() {
+            self.treble_shelf.process_frame_f64(core_fs, frame);
+            if quantize_f32 {
+                quantize_frame_f32(frame);
+            }
+        }
+
+        // 3-band Linkwitz-Riley 24 dB/oct Multiband Compressor.
+        if self.multiband.is_enabled() {
+            self.multiband.process_frame_f64(frame);
+            if quantize_f32 {
+                quantize_frame_f32(frame);
+            }
+        }
+
+        // Dynamic Loudness (linked-channel soft-knee compressor + target makeup).
+        if !self.loudness.is_settled_neutral() {
+            self.loudness.process_frame_f64(frame);
+            if quantize_f32 {
+                quantize_frame_f32(frame);
+            }
+        }
     }
 
     /// Processes a single interleaved frame (`frame.len() == self.channels`).
@@ -859,113 +1434,188 @@ impl DspEngine {
             *sample = sanitize_sample(*sample);
         }
 
+        let use_pro_path = self.pro_ext.float64_internal
+            || self.effective_oversample
+            || self.multiband.is_enabled()
+            || self.pro_ext.pro_peq_enabled
+            || self.pro_parametric.iter().any(|b| !b.is_bypassed());
+
+        if !use_pro_path {
+            // Fast Stage 3 f32 inter-stage path (0% overhead when Pro DSP features are off).
+            self.preamp_linear.advance();
+            let preamp = self.preamp_linear.current;
+            if preamp != 1.0 {
+                for sample in frame.iter_mut() {
+                    *sample = ((*sample as f64) * preamp) as f32;
+                }
+            }
+            if self.legacy_gain != 1.0_f32 {
+                let lg = self.legacy_gain;
+                for sample in frame.iter_mut() {
+                    *sample *= lg;
+                }
+            }
+
+            let fs = self.sample_rate;
+            for band in &mut self.graphic31 {
+                if !band.is_bypassed() {
+                    band.process_frame(fs, frame);
+                }
+            }
+            for band in &mut self.graphic10 {
+                if !band.is_bypassed() {
+                    band.process_frame(fs, frame);
+                }
+            }
+            for band in &mut self.parametric {
+                if !band.is_bypassed() {
+                    band.process_frame(fs, frame);
+                }
+            }
+
+            let mut bass_harmonic_drive = 0.0_f64;
+            let mut bass_low = [0.0_f64; MAX_CHANNELS_USIZE];
+            if self.bass_user_gain_db > 0.0 {
+                let mut level = 0.0_f64;
+                for (ch, sample) in frame.iter().enumerate() {
+                    let low = self.bass_detector_states[ch]
+                        .process_sample(&self.bass_detector_coeffs, *sample as f64);
+                    bass_low[ch] = low;
+                    level = level.max(low.abs());
+                }
+                let tau = if level > self.bass_envelope { 0.005 } else { 0.200 };
+                let alpha = 1.0 - (-1.0 / (fs as f64 * tau)).exp();
+                self.bass_envelope += (level - self.bass_envelope) * alpha;
+                let allowed_db = if self.bass_envelope > 1.0e-6 {
+                    (20.0 * (BASS_DYNAMIC_CEILING / self.bass_envelope).log10())
+                        .clamp(0.0, self.bass_user_gain_db)
+                } else {
+                    self.bass_user_gain_db
+                };
+                self.bass_shelf.set_target_gain_db(allowed_db);
+                bass_harmonic_drive =
+                    ((self.bass_user_gain_db - allowed_db) / BASS_MAX_GAIN_DB).clamp(0.0, 1.0);
+            }
+            if !self.bass_shelf.is_bypassed() {
+                self.bass_shelf.process_frame(fs, frame);
+            }
+            if bass_harmonic_drive > 0.0 {
+                for (ch, sample) in frame.iter_mut().enumerate() {
+                    *sample = (*sample as f64
+                        + 0.15 * bass_harmonic_drive * (2.5 * bass_low[ch]).tanh())
+                        as f32;
+                }
+            }
+            if !self.treble_shelf.is_bypassed() {
+                self.treble_shelf.process_frame(fs, frame);
+            }
+
+            if !self.loudness.is_settled_neutral() {
+                self.loudness.process_frame(frame);
+            }
+            if !self.reverb.is_settled_neutral() {
+                self.reverb.process_frame(frame);
+            }
+            if self.channels == 2 && !self.stereo.is_settled_neutral() {
+                self.stereo.process_frame(frame);
+            }
+            let limiter_gain = self.limiter.process_frame(frame);
+
+            if self.dither_bits != 0 {
+                let lsb = if self.dither_bits == 16 {
+                    1.0_f32 / 32_768.0
+                } else {
+                    1.0_f32 / 8_388_608.0
+                };
+                for sample in frame.iter_mut() {
+                    let r1 = self.next_uniform_f32();
+                    let r2 = self.next_uniform_f32();
+                    *sample = (*sample + (r1 - r2) * lsb).clamp(-1.0, 1.0);
+                }
+            }
+
+            self.meter.observe_frame(frame, limiter_gain);
+            return;
+        }
+
+        // Pro DSP pipeline (full f64 internal precision, optional 2x oversampling,
+        // 10-band cascaded PEQ, 3-band LR4 multiband compressor).
+        let channels = frame.len().min(MAX_CHANNELS_USIZE);
+        let quantize_f32 = !self.pro_ext.float64_internal;
+        let mut f64_buf = [0.0_f64; MAX_CHANNELS_USIZE];
+        for ch in 0..channels {
+            f64_buf[ch] = frame[ch] as f64;
+        }
+        let work = &mut f64_buf[..channels];
+
         // 2. Smoothed preamp + Stage 2 immediate linear trim.
         self.preamp_linear.advance();
         let preamp = self.preamp_linear.current;
         if preamp != 1.0 {
-            for sample in frame.iter_mut() {
-                *sample = ((*sample as f64) * preamp) as f32;
+            for sample in work.iter_mut() {
+                *sample *= preamp;
+            }
+            if quantize_f32 {
+                quantize_frame_f32(work);
             }
         }
         if self.legacy_gain != 1.0_f32 {
-            let lg = self.legacy_gain;
-            for sample in frame.iter_mut() {
+            let lg = self.legacy_gain as f64;
+            for sample in work.iter_mut() {
                 *sample *= lg;
             }
-        }
-
-        // 3. Equalizer banks (inactive/settled-flat bands skip in O(1)).
-        let fs = self.sample_rate;
-        for band in &mut self.graphic31 {
-            if !band.is_bypassed() {
-                band.process_frame(fs, frame);
-            }
-        }
-        for band in &mut self.graphic10 {
-            if !band.is_bypassed() {
-                band.process_frame(fs, frame);
-            }
-        }
-        for band in &mut self.parametric {
-            if !band.is_bypassed() {
-                band.process_frame(fs, frame);
+            if quantize_f32 {
+                quantize_frame_f32(work);
             }
         }
 
-        // 4. Tone controls: dynamic Bass Boost (LowShelf 100 Hz, gain limited
-        // by low-band headroom) + Treble (HighShelf 6300 Hz).
-        let mut bass_harmonic_drive = 0.0_f64;
-        let mut bass_low = [0.0_f64; MAX_CHANNELS_USIZE];
-        if self.bass_user_gain_db > 0.0 {
-            let mut level = 0.0_f64;
-            for (ch, sample) in frame.iter().enumerate() {
-                let low = self.bass_detector_states[ch]
-                    .process_sample(&self.bass_detector_coeffs, *sample as f64);
-                bass_low[ch] = low;
-                level = level.max(low.abs());
-            }
-            // Fast attack (5 ms) so peaks are caught, slow release (200 ms)
-            // so gain does not pump with the bass waveform.
-            let tau = if level > self.bass_envelope { 0.005 } else { 0.200 };
-            let alpha = 1.0 - (-1.0 / (fs as f64 * tau)).exp();
-            self.bass_envelope += (level - self.bass_envelope) * alpha;
-            let allowed_db = if self.bass_envelope > 1.0e-6 {
-                (20.0 * (BASS_DYNAMIC_CEILING / self.bass_envelope).log10())
-                    .clamp(0.0, self.bass_user_gain_db)
-            } else {
-                self.bass_user_gain_db
-            };
-            self.bass_shelf.set_target_gain_db(allowed_db);
-            // Gain the headroom cap withheld returns as gentle low-band
-            // harmonics, so the slider keeps working on loud masters and
-            // small speakers hear the bass without higher peaks.
-            bass_harmonic_drive =
-                ((self.bass_user_gain_db - allowed_db) / BASS_MAX_GAIN_DB).clamp(0.0, 1.0);
-        }
-        if !self.bass_shelf.is_bypassed() {
-            self.bass_shelf.process_frame(fs, frame);
-        }
-        if bass_harmonic_drive > 0.0 {
-            for (ch, sample) in frame.iter_mut().enumerate() {
-                *sample = (*sample as f64
-                    + 0.15 * bass_harmonic_drive * (2.5 * bass_low[ch]).tanh())
-                    as f32;
-            }
-        }
-        if !self.treble_shelf.is_bypassed() {
-            self.treble_shelf.process_frame(fs, frame);
+        // 3..5. Core EQ + Tone/Harmonics + Multiband + Loudness (1x or 2x oversampled).
+        let core_fs = self.core_sample_rate();
+        if self.effective_oversample {
+            let (mut f0, mut f1) = self.oversampler.upsample_frame(work);
+            self.process_core_frame_f64(&mut f0[..channels], core_fs, quantize_f32);
+            self.process_core_frame_f64(&mut f1[..channels], core_fs, quantize_f32);
+            self.oversampler
+                .downsample_frame(&f0[..channels], &f1[..channels], work);
+        } else {
+            self.process_core_frame_f64(work, core_fs, quantize_f32);
         }
 
-        // 5. Dynamic Loudness (linked-channel soft-knee compressor + target makeup).
-        if !self.loudness.is_settled_neutral() {
-            self.loudness.process_frame(frame);
-        }
-
-        // 6. Stereo Reverb (pre-delay, early reflections, damped combs + allpasses).
+        // 6. Stereo Reverb (base sample rate).
         if !self.reverb.is_settled_neutral() {
-            self.reverb.process_frame(frame);
+            self.reverb.process_frame_f64(work);
+            if quantize_f32 {
+                quantize_frame_f32(work);
+            }
         }
 
-        // 7. Stereo width -> BS2B crossfeed -> balance (2-channel only).
-        if self.channels == 2 && !self.stereo.is_settled_neutral() {
-            self.stereo.process_frame(frame);
+        // 7. Stereo width -> BS2B crossfeed (Bauer / Chu Moy / Jan Meier) -> balance.
+        if channels == 2 && !self.stereo.is_settled_neutral() {
+            self.stereo.process_frame_f64(work);
+            if quantize_f32 {
+                quantize_frame_f32(work);
+            }
         }
 
-        // 8. Linked-channel peak limiter.
-        let limiter_gain = self.limiter.process_frame(frame);
+        // 8. Linked-channel peak limiter at output sample rate (guarantees strict ceiling).
+        let limiter_gain = self.limiter.process_frame_f64(work);
 
-        // 9. TPDF Dither (sub-LSB triangular noise for 16-bit / 24-bit DAC output).
+        // 9. TPDF Dither in f64 before single final cast to f32.
         if self.dither_bits != 0 {
             let lsb = if self.dither_bits == 16 {
-                1.0_f32 / 32_768.0
+                1.0_f64 / 32_768.0
             } else {
-                1.0_f32 / 8_388_608.0
+                1.0_f64 / 8_388_608.0
             };
-            for sample in frame.iter_mut() {
-                let r1 = self.next_uniform_f32();
-                let r2 = self.next_uniform_f32();
+            for sample in work.iter_mut() {
+                let r1 = self.next_uniform_f32() as f64;
+                let r2 = self.next_uniform_f32() as f64;
                 *sample = (*sample + (r1 - r2) * lsb).clamp(-1.0, 1.0);
             }
+        }
+
+        for ch in 0..channels {
+            frame[ch] = work[ch] as f32;
         }
 
         // 10. Post-DSP meter.
@@ -1065,6 +1715,13 @@ fn sanitize_sample(sample: f32) -> f32 {
         }
     } else {
         sample
+    }
+}
+
+#[inline]
+fn quantize_frame_f32(frame: &mut [f64]) {
+    for sample in frame.iter_mut() {
+        *sample = (*sample as f32) as f64;
     }
 }
 
@@ -2434,5 +3091,230 @@ mod tests {
                 "Cascaded parametric EQ @ {f} Hz: measured={measured_db:.4} dB vs analytic={expected_db:.4} dB"
             );
         }
+    }
+
+    #[test]
+    fn pro_peq_10band_notch_bandpass_allpass_and_48db_slope_work_end_to_end() {
+        let fs = 48_000_u32;
+        let mut engine = DspEngine::create(fs as i32, 2).unwrap();
+        let mut params = DspParams::default();
+        params.eq_enabled = true;
+        params.eq_mode = EqMode::Parametric;
+        assert_eq!(engine.apply_params(&params), STATUS_OK);
+
+        // Configure Pro PEQ: Band 0 = 48 dB/oct HighPass @ 200 Hz, Band 5 = deep Notch @ 2 kHz,
+        // Band 8 = Peaking +6 dB @ 8 kHz, Band 9 = AllPass @ 1 kHz (unity magnitude).
+        let mut ext = ProDspExtension::default();
+        ext.pro_peq_enabled = true;
+        ext.parametric_bands[0] = ProParametricBand {
+            filter_type: FilterType::HighPass,
+            slope_order: 4,
+            freq_hz: 200.0,
+            gain_db: 0.0,
+            q: 0.7071,
+        };
+        ext.parametric_bands[5] = ProParametricBand {
+            filter_type: FilterType::Notch,
+            slope_order: 1,
+            freq_hz: 2_000.0,
+            gain_db: 0.0,
+            q: 6.0,
+        };
+        ext.parametric_bands[8] = ProParametricBand {
+            filter_type: FilterType::Peaking,
+            slope_order: 1,
+            freq_hz: 8_000.0,
+            gain_db: 6.0,
+            q: 2.0,
+        };
+        ext.parametric_bands[9] = ProParametricBand {
+            filter_type: FilterType::AllPass,
+            slope_order: 1,
+            freq_hz: 1_000.0,
+            gain_db: 0.0,
+            q: 1.0,
+        };
+        assert_eq!(engine.apply_pro_extension(&ext), STATUS_OK);
+        engine.reset_state();
+
+        let measure = |eng: &mut DspEngine, freq: f64| -> f64 {
+            eng.reset_state();
+            let settle = 4_800;
+            let meas = 4_800;
+            let input = generate_stereo_sine(fs, freq, 0.25, settle + meas);
+            let mut buf = input.clone();
+            assert_eq!(eng.process(&mut buf), STATUS_OK);
+            let mut in_sq = 0.0_f64;
+            let mut out_sq = 0.0_f64;
+            for f in settle..(settle + meas) {
+                let x = input[f * 2] as f64;
+                let y = buf[f * 2] as f64;
+                in_sq += x * x;
+                out_sq += y * y;
+            }
+            10.0 * (out_sq / in_sq).log10()
+        };
+
+        // 1 octave below 200 Hz (100 Hz) with 48 dB/oct HPF -> steep > 40 dB cut!
+        let gain_100 = measure(&mut engine, 100.0);
+        assert!(gain_100 < -40.0, "48 dB/oct HPF @ 100 Hz should cut > 40 dB, got {gain_100:.2} dB");
+
+        // 1 kHz passband (AllPass is unity magnitude!)
+        let gain_1k = measure(&mut engine, 1_000.0);
+        assert!(gain_1k.abs() < 0.3, "1 kHz passband with AllPass must stay ~0 dB, got {gain_1k:.2} dB");
+
+        // 2 kHz Notch -> deep attenuation (> 25 dB cut)
+        let gain_2k = measure(&mut engine, 2_000.0);
+        assert!(gain_2k < -25.0, "Notch @ 2 kHz must cut deeply, got {gain_2k:.2} dB");
+
+        // 8 kHz Peaking +6 dB
+        let gain_8k = measure(&mut engine, 8_000.0);
+        assert!((gain_8k - 6.0).abs() < 0.35, "Band 8 +6 dB @ 8 kHz got {gain_8k:.2} dB");
+    }
+
+    #[test]
+    fn multiband_in_engine_protects_vocals_under_heavy_bass() {
+        let fs = 48_000_u32;
+        let mut engine = DspEngine::create(fs as i32, 2).unwrap();
+        let mut ext = ProDspExtension::default();
+        ext.multiband.enabled = true;
+        ext.multiband.bands[0].threshold_db = -18.0;
+        ext.multiband.bands[0].ratio = 6.0;
+        ext.multiband.bands[1].threshold_db = -6.0;
+        ext.multiband.bands[1].ratio = 1.5;
+        assert_eq!(engine.apply_pro_extension(&ext), STATUS_OK);
+
+        let frames = 14_400;
+        let mut buf = Vec::with_capacity(frames * 2);
+        for n in 0..frames {
+            let t = (n as f64) / (fs as f64);
+            let s = (0.75 * (2.0 * PI * 70.0 * t).sin() + 0.12 * (2.0 * PI * 1_200.0 * t).sin()) as f32;
+            buf.push(s);
+            buf.push(s);
+        }
+        assert_eq!(engine.process(&mut buf), STATUS_OK);
+
+        let gr = engine.multiband_gain_reduction_db();
+        assert!(gr[0] < -4.0, "Bass band should compress heavily, got {:.2} dB", gr[0]);
+        assert!(gr[1].abs() < 0.25, "Mid vocal band must stay uncompressed, got {:.2} dB", gr[1]);
+    }
+
+    #[test]
+    fn crossfeed_bs2b_presets_differ_measurably() {
+        use crate::pro_ext::CrossfeedPreset;
+        let fs = 48_000_u32;
+
+        let run_preset = |preset: CrossfeedPreset| -> f64 {
+            let mut engine = DspEngine::create(fs as i32, 2).unwrap();
+            assert_eq!(engine.set_audiophile_options(100.0, false, 0), STATUS_OK);
+            let mut ext = ProDspExtension::default();
+            ext.crossfeed_preset = preset;
+            assert_eq!(engine.apply_pro_extension(&ext), STATUS_OK);
+            engine.reset_state();
+
+            // Hard-panned left 200 Hz tone -> measure right-channel crossfeed bleed RMS.
+            let frames = 9_600;
+            let mut buf = Vec::with_capacity(frames * 2);
+            for n in 0..frames {
+                let l = (0.5 * (2.0 * PI * 200.0 * (n as f64) / (fs as f64)).sin()) as f32;
+                buf.push(l);
+                buf.push(0.0);
+            }
+            assert_eq!(engine.process(&mut buf), STATUS_OK);
+            let mut r_sq = 0.0_f64;
+            for f in 4_800..frames {
+                let r = buf[f * 2 + 1] as f64;
+                r_sq += r * r;
+            }
+            (r_sq / 4_800.0).sqrt()
+        };
+
+        let bauer = run_preset(CrossfeedPreset::Bauer);
+        let chumoy = run_preset(CrossfeedPreset::ChuMoy);
+        let meier = run_preset(CrossfeedPreset::JanMeier);
+        assert!(
+            bauer > chumoy && chumoy > meier && meier > 0.02,
+            "Expected Bauer ({bauer:.4}) > ChuMoy ({chumoy:.4}) > JanMeier ({meier:.4}) > 0.02"
+        );
+    }
+
+    #[test]
+    fn oversampling_2x_runs_core_at_2x_and_auto_bypasses_above_96khz() {
+        // 48 kHz -> effective core rate 96 kHz; peaking +6 dB @ 16 kHz is far less Nyquist-cramped
+        let mut engine48 = DspEngine::create(48_000, 2).unwrap();
+        let mut ext = ProDspExtension::default();
+        ext.oversample_2x = true;
+        assert_eq!(engine48.apply_pro_extension(&ext), STATUS_OK);
+        assert!(engine48.is_oversample_2x_active());
+        assert_eq!(engine48.core_sample_rate(), 96_000);
+
+        let mut params = DspParams::default();
+        params.eq_enabled = true;
+        params.eq_mode = EqMode::Parametric;
+        params.parametric_bands[0] = ParametricBandParams::peaking(16_000.0, 6.0, 2.0);
+        assert_eq!(engine48.apply_params(&params), STATUS_OK);
+        engine48.reset_state();
+
+        let input = generate_stereo_sine(48_000, 16_000.0, 0.2, 4_800);
+        let mut buf = input.clone();
+        assert_eq!(engine48.process(&mut buf), STATUS_OK);
+        let mut in_sq = 0.0_f64;
+        let mut out_sq = 0.0_f64;
+        for f in 1_000..4_800 {
+            let x = input[f * 2] as f64;
+            let y = buf[f * 2] as f64;
+            assert!(y.is_finite());
+            in_sq += x * x;
+            out_sq += y * y;
+        }
+        let gain_db = 10.0 * (out_sq / in_sq).log10();
+        assert!((gain_db - 6.0).abs() < 0.3, "2x oversampled 16 kHz +6 dB boost got {gain_db:.2} dB");
+
+        // 192 kHz -> auto-bypassed (remains at 192 kHz)
+        let mut engine192 = DspEngine::create(192_000, 2).unwrap();
+        assert_eq!(engine192.apply_pro_extension(&ext), STATUS_OK);
+        assert!(!engine192.is_oversample_2x_active());
+        assert_eq!(engine192.core_sample_rate(), 192_000);
+    }
+
+    #[test]
+    fn float64_internal_keeps_higher_precision_through_deep_eq_cascade() {
+        let fs = 48_000_u32;
+        let mut params = DspParams::default();
+        params.eq_enabled = true;
+        params.eq_mode = EqMode::Graphic10;
+        params.preamp_db = -12.0;
+        // Alternate complementary boosts & cuts to accumulate inter-stage quantization in f32
+        for i in 0..10 {
+            params.graphic_gains_db[i] = if i % 2 == 0 { 6.0 } else { -6.0 };
+        }
+
+        let mut eng32 = DspEngine::create(fs as i32, 2).unwrap();
+        let mut eng64 = DspEngine::create(fs as i32, 2).unwrap();
+        let mut ext32 = ProDspExtension::default();
+        ext32.float64_internal = false;
+        let mut ext64 = ProDspExtension::default();
+        ext64.float64_internal = true;
+
+        assert_eq!(eng32.apply_params(&params), STATUS_OK);
+        assert_eq!(eng32.apply_pro_extension(&ext32), STATUS_OK);
+        assert_eq!(eng64.apply_params(&params), STATUS_OK);
+        assert_eq!(eng64.apply_pro_extension(&ext64), STATUS_OK);
+        eng32.reset_state();
+        eng64.reset_state();
+
+        let input = generate_stereo_sine(fs, 1_000.0, 0.25, 4_096);
+        let mut out32 = input.clone();
+        let mut out64 = input.clone();
+        assert_eq!(eng32.process(&mut out32), STATUS_OK);
+        assert_eq!(eng64.process(&mut out64), STATUS_OK);
+
+        let mut max_diff = 0.0_f32;
+        for (a, b) in out32.iter().zip(out64.iter()) {
+            assert!(a.is_finite() && b.is_finite());
+            max_diff = max_diff.max((a - b).abs());
+        }
+        // Signals match audibly (< -100 dB) yet measurably differ in the LSB due to true f64 inter-stage accumulation!
+        assert!(max_diff > 0.0 && max_diff < 1.0e-4, "Expected subtle f64 vs f32 LSB difference, got {max_diff:e}");
     }
 }

@@ -26,17 +26,23 @@
 //!    - If `balance < 0.0`:  `g_L = 1.0`, `g_R = 1.0 + balance`
 //!    - Never boosts either channel above unity (`g_L, g_R in [0.0, 1.0]`).
 
+use crate::pro_ext::CrossfeedPreset;
+
 /// Per-frame smoothed stereo width + BS2B crossfeed + mono + balance processor.
 #[derive(Debug, Clone)]
 pub struct StereoProcessor {
+    sample_rate: u32,
     width_current: f64,
     width_target: f64,
     balance_current: f64,
     balance_target: f64,
     crossfeed_current: f64,
     crossfeed_target: f64,
+    crossfeed_preset: CrossfeedPreset,
     mono: bool,
     cf_lp_alpha: f64,
+    cf_bleed_scale: f64,
+    cf_direct_attenuation: f64,
     cf_lp_l: f64,
     cf_lp_r: f64,
     alpha: f64,
@@ -44,25 +50,52 @@ pub struct StereoProcessor {
 
 const SNAP_EPS: f64 = 1.0e-6;
 const SMOOTH_TAU_SECONDS: f64 = 0.010;
-const BS2B_CUTOFF_HZ: f64 = 700.0;
 
 impl StereoProcessor {
     pub fn new(sample_rate: u32) -> Self {
         let fs = (sample_rate.max(1)) as f64;
         let alpha = 1.0 - (-1.0 / (fs * SMOOTH_TAU_SECONDS)).exp();
-        let cf_lp_alpha = 1.0 - (-2.0 * std::f64::consts::PI * BS2B_CUTOFF_HZ / fs).exp();
-        Self {
+        let mut s = Self {
+            sample_rate: sample_rate.max(1),
             width_current: 0.0,
             width_target: 0.0,
             balance_current: 0.0,
             balance_target: 0.0,
             crossfeed_current: 0.0,
             crossfeed_target: 0.0,
+            crossfeed_preset: CrossfeedPreset::Bauer,
             mono: false,
-            cf_lp_alpha,
+            cf_lp_alpha: 0.0,
+            cf_bleed_scale: 0.38,
+            cf_direct_attenuation: 0.19,
             cf_lp_l: 0.0,
             cf_lp_r: 0.0,
             alpha,
+        };
+        s.apply_crossfeed_preset_coeffs();
+        s
+    }
+
+    fn apply_crossfeed_preset_coeffs(&mut self) {
+        let fs = (self.sample_rate.max(1)) as f64;
+        let (cutoff_hz, bleed, direct_atten) = match self.crossfeed_preset {
+            // Bauer standard: 700 Hz, 4.5 dB feed
+            CrossfeedPreset::Bauer => (700.0, 0.38, 0.19),
+            // Chu Moy: 700 Hz, 6.0 dB feed (slightly gentler cross-bleed)
+            CrossfeedPreset::ChuMoy => (700.0, 0.30, 0.15),
+            // Jan Meier: 650 Hz, 9.5 dB feed (warm, subtle long-listening crossfeed)
+            CrossfeedPreset::JanMeier => (650.0, 0.22, 0.11),
+        };
+        self.cf_lp_alpha = 1.0 - (-2.0 * std::f64::consts::PI * cutoff_hz / fs).exp();
+        self.cf_bleed_scale = bleed;
+        self.cf_direct_attenuation = direct_atten;
+    }
+
+    #[inline]
+    pub fn set_crossfeed_preset(&mut self, preset: CrossfeedPreset) {
+        if self.crossfeed_preset != preset {
+            self.crossfeed_preset = preset;
+            self.apply_crossfeed_preset_coeffs();
         }
     }
 
@@ -100,11 +133,9 @@ impl StereoProcessor {
             && !self.mono
     }
 
-    /// Processes a single interleaved frame. Non-stereo frames are left untouched.
+    /// Processes a single interleaved `f64` frame in-place. Non-stereo frames are left untouched.
     #[inline]
-    pub fn process_frame(&mut self, frame: &mut [f32]) {
-        // Advance smoothers every frame even if neutral check runs externally,
-        // keeping timing strictly sample-accurate.
+    pub fn process_frame_f64(&mut self, frame: &mut [f64]) {
         let w = advance_one_pole(&mut self.width_current, self.width_target, self.alpha);
         let b = advance_one_pole(&mut self.balance_current, self.balance_target, self.alpha);
         let cf = advance_one_pole(&mut self.crossfeed_current, self.crossfeed_target, self.alpha);
@@ -113,8 +144,8 @@ impl StereoProcessor {
             return;
         }
 
-        let mut left = frame[0] as f64;
-        let mut right = frame[1] as f64;
+        let mut left = frame[0];
+        let mut right = frame[1];
 
         if self.mono {
             let m = 0.5 * (left + right);
@@ -132,12 +163,11 @@ impl StereoProcessor {
             }
 
             if cf > 0.0 {
-                // BS2B-inspired headphone crossfeed: 700 Hz 1-pole low-pass opposite-ear bleed
-                // with direct attenuation so overall loudness remains neutral.
+                // BS2B headphone crossfeed (Bauer / Chu Moy / Jan Meier preset)
                 self.cf_lp_l += self.cf_lp_alpha * (left - self.cf_lp_l);
                 self.cf_lp_r += self.cf_lp_alpha * (right - self.cf_lp_r);
-                let bleed = 0.38 * cf;
-                let direct = 1.0 - 0.19 * cf;
+                let bleed = self.cf_bleed_scale * cf;
+                let direct = 1.0 - self.cf_direct_attenuation * cf;
                 let out_l = left * direct + self.cf_lp_r * bleed;
                 let out_r = right * direct + self.cf_lp_l * bleed;
                 left = out_l;
@@ -153,8 +183,23 @@ impl StereoProcessor {
             }
         }
 
-        frame[0] = left as f32;
-        frame[1] = right as f32;
+        frame[0] = left;
+        frame[1] = right;
+    }
+
+    /// Processes a single interleaved `f32` frame. Non-stereo frames are left untouched.
+    #[inline]
+    pub fn process_frame(&mut self, frame: &mut [f32]) {
+        if frame.len() != 2 {
+            let _ = advance_one_pole(&mut self.width_current, self.width_target, self.alpha);
+            let _ = advance_one_pole(&mut self.balance_current, self.balance_target, self.alpha);
+            let _ = advance_one_pole(&mut self.crossfeed_current, self.crossfeed_target, self.alpha);
+            return;
+        }
+        let mut f64_frame = [frame[0] as f64, frame[1] as f64];
+        self.process_frame_f64(&mut f64_frame);
+        frame[0] = f64_frame[0] as f32;
+        frame[1] = f64_frame[1] as f32;
     }
 }
 

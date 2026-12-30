@@ -36,7 +36,9 @@ object AppBackupManager {
         "shyntax_search",
         DeviceAudioProfileStore.PREFS,
         TrackStatsAndRatingsStore.PREFS,
-        FolderBlacklistStore.PREFS
+        FolderBlacklistStore.PREFS,
+        ProDspSettingsStore.PREFS,
+        AAudioExclusiveSettingsStore.PREFS
     )
 
     private fun sha256Hex(bytes: ByteArray): String {

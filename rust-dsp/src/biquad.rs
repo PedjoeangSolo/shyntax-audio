@@ -57,10 +57,16 @@ pub enum FilterType {
     LowPass = 4,
     /// Second-order high-pass filter.
     HighPass = 5,
+    /// Constant 0 dB peak-gain band-pass filter (Pro PEQ).
+    BandPass = 6,
+    /// Band-reject notch filter (Pro PEQ).
+    Notch = 7,
+    /// Phase-shift all-pass filter (Pro PEQ).
+    AllPass = 8,
 }
 
 impl FilterType {
-    /// Converts a snapshot wire discriminant into a [`FilterType`].
+    /// Converts a Snapshot V2 wire discriminant (`0..=5`) into a [`FilterType`].
     #[inline]
     pub const fn from_u32(code: u32) -> Option<Self> {
         match code {
@@ -70,6 +76,23 @@ impl FilterType {
             3 => Some(Self::HighShelf),
             4 => Some(Self::LowPass),
             5 => Some(Self::HighPass),
+            _ => None,
+        }
+    }
+
+    /// Converts a Pro DSP extension wire discriminant (`0..=8`) into a [`FilterType`].
+    #[inline]
+    pub const fn from_u32_pro(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(Self::Bypass),
+            1 => Some(Self::Peaking),
+            2 => Some(Self::LowShelf),
+            3 => Some(Self::HighShelf),
+            4 => Some(Self::LowPass),
+            5 => Some(Self::HighPass),
+            6 => Some(Self::BandPass),
+            7 => Some(Self::Notch),
+            8 => Some(Self::AllPass),
             _ => None,
         }
     }
@@ -189,6 +212,30 @@ impl BiquadCoeffs {
                     1.0 - alpha,
                 )
             }
+            FilterType::BandPass => (
+                alpha,
+                0.0,
+                -alpha,
+                1.0 + alpha,
+                -2.0 * cos_w0,
+                1.0 - alpha,
+            ),
+            FilterType::Notch => (
+                1.0,
+                -2.0 * cos_w0,
+                1.0,
+                1.0 + alpha,
+                -2.0 * cos_w0,
+                1.0 - alpha,
+            ),
+            FilterType::AllPass => (
+                1.0 - alpha,
+                -2.0 * cos_w0,
+                1.0 + alpha,
+                1.0 + alpha,
+                -2.0 * cos_w0,
+                1.0 - alpha,
+            ),
             FilterType::Peaking => {
                 let a = 10.0_f64.powf(gain_db / 40.0);
                 let alpha_mul_a = alpha * a;
@@ -252,6 +299,54 @@ impl BiquadCoeffs {
         } else {
             Self::IDENTITY
         }
+    }
+
+    /// Designs a cascaded multi-stage biquad filter (`slope_order` in `1..=4`,
+    /// corresponding to 12 / 24 / 36 / 48 dB/oct roll-off for LP/HP or steeper
+    /// mastering shelves/bells). Returns `(stages, active_stage_count)`.
+    pub fn design_cascade(
+        filter_type: FilterType,
+        sample_rate: u32,
+        freq_hz: f64,
+        q: f64,
+        gain_db: f64,
+        slope_order: u8,
+    ) -> ([Self; 4], usize) {
+        let mut stages = [Self::IDENTITY; 4];
+        let count = (slope_order.clamp(1, 4)) as usize;
+        if matches!(filter_type, FilterType::Bypass)
+            || (filter_type.is_unity_at_zero_db() && gain_db.abs() < 1.0e-9)
+        {
+            return (stages, 0);
+        }
+        if count == 1 {
+            stages[0] = Self::design(filter_type, sample_rate, freq_hz, q, gain_db);
+            return (stages, if stages[0].is_identity() { 0 } else { 1 });
+        }
+        let bw_scale = (q / std::f64::consts::FRAC_1_SQRT_2).clamp(0.25, 4.0);
+        let stage_gain = if filter_type.is_unity_at_zero_db() {
+            gain_db / (count as f64)
+        } else {
+            0.0
+        };
+        for k in 0..count {
+            let stage_q = match filter_type {
+                FilterType::LowPass | FilterType::HighPass => {
+                    // Butterworth N-stage pole Q distribution (2*count total poles)
+                    let angle = (2.0 * (k as f64) + 1.0) * PI / (4.0 * (count as f64));
+                    let butter_q = 1.0 / (2.0 * angle.cos().max(1.0e-4));
+                    // Apply user resonance trim gently on the sharpest pole stage
+                    if k + 1 == count {
+                        (butter_q * bw_scale).clamp(MIN_FILTER_Q, MAX_FILTER_Q)
+                    } else {
+                        butter_q.clamp(MIN_FILTER_Q, MAX_FILTER_Q)
+                    }
+                }
+                _ => q,
+            };
+            stages[k] = Self::design(filter_type, sample_rate, freq_hz, stage_q, stage_gain);
+        }
+        (stages, count)
     }
 }
 

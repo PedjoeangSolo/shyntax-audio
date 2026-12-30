@@ -189,6 +189,30 @@ data class EqBiquadCoeffs(
                     rawA1 = -2.0 * cosW0
                     rawA2 = 1.0 - alpha
                 }
+                RustFilterType.BAND_PASS -> {
+                    rawB0 = alpha
+                    rawB1 = 0.0
+                    rawB2 = -alpha
+                    rawA0 = 1.0 + alpha
+                    rawA1 = -2.0 * cosW0
+                    rawA2 = 1.0 - alpha
+                }
+                RustFilterType.NOTCH -> {
+                    rawB0 = 1.0
+                    rawB1 = -2.0 * cosW0
+                    rawB2 = 1.0
+                    rawA0 = 1.0 + alpha
+                    rawA1 = -2.0 * cosW0
+                    rawA2 = 1.0 - alpha
+                }
+                RustFilterType.ALL_PASS -> {
+                    rawB0 = 1.0 - alpha
+                    rawB1 = -2.0 * cosW0
+                    rawB2 = 1.0 + alpha
+                    rawA0 = 1.0 + alpha
+                    rawA1 = -2.0 * cosW0
+                    rawA2 = 1.0 - alpha
+                }
                 RustFilterType.PEAKING -> {
                     val a = 10.0.pow(gainDb / 40.0)
                     val alphaMulA = alpha * a
@@ -242,6 +266,58 @@ data class EqBiquadCoeffs(
                 a2 = rawA2 * invA0
             )
             return if (coeffs.isStable()) coeffs else IDENTITY
+        }
+
+        /**
+         * Designs a cascaded multi-stage biquad (`slopeOrder` in `1..4` -> 12/24/36/48 dB/oct),
+         * mirroring `BiquadCoeffs::design_cascade` in `rust-dsp/src/biquad.rs`.
+         */
+        fun designCascade(
+            filterType: RustFilterType,
+            sampleRateHz: Int,
+            freqHz: Double,
+            q: Double,
+            gainDb: Double,
+            slopeOrder: Int
+        ): List<EqBiquadCoeffs> {
+            val count = slopeOrder.coerceIn(1, 4)
+            if (filterType == RustFilterType.BYPASS ||
+                (filterType.isUnityAtZeroDb && abs(gainDb) < 1.0e-9)
+            ) {
+                return emptyList()
+            }
+            if (count == 1) {
+                val c = design(filterType, sampleRateHz, freqHz, q, gainDb)
+                return if (c.isIdentity()) emptyList() else listOf(c)
+            }
+            val out = ArrayList<EqBiquadCoeffs>(count)
+            when (filterType) {
+                RustFilterType.LOW_PASS, RustFilterType.HIGH_PASS -> {
+                    val totalPoles = (count * 2).toDouble()
+                    val qScale = (q / (1.0 / sqrt(2.0))).coerceIn(0.25, 4.0)
+                    for (k in 0 until count) {
+                        val theta = PI * (2.0 * k + 1.0) / (2.0 * totalPoles)
+                        val butterQ = 1.0 / (2.0 * cos(theta))
+                        val stageQ = if (k == count - 1) butterQ * qScale else butterQ
+                        val c = design(filterType, sampleRateHz, freqHz, stageQ, 0.0)
+                        if (!c.isIdentity()) out.add(c)
+                    }
+                }
+                RustFilterType.PEAKING, RustFilterType.LOW_SHELF, RustFilterType.HIGH_SHELF -> {
+                    val perStageGain = gainDb / count.toDouble()
+                    for (k in 0 until count) {
+                        val c = design(filterType, sampleRateHz, freqHz, q, perStageGain)
+                        if (!c.isIdentity()) out.add(c)
+                    }
+                }
+                else -> {
+                    for (k in 0 until count) {
+                        val c = design(filterType, sampleRateHz, freqHz, q, 0.0)
+                        if (!c.isIdentity()) out.add(c)
+                    }
+                }
+            }
+            return out
         }
     }
 }
@@ -514,6 +590,78 @@ object EqResponse {
             minDb = minDb,
             maxDb = maxDb,
             scaleHalfRangeDb = selectScaleHalfRangeDb(extreme)
+        )
+    }
+
+    /**
+     * Computes the analytical magnitude response curve for the 10-band Pro Parametric EQ
+     * (all 9 topologies + 12/24/36/48 dB/oct cascade slopes + bass/treble shelves).
+     */
+    fun computeProParametricCurve(
+        eqEnabled: Boolean,
+        preampDb: Float = 0f,
+        bands: List<ProParametricBandConfig> = ProDspSettings.DEFAULT_PRO_PEQ_BANDS,
+        bassBoostPercent: Int = 0,
+        trebleDb: Int = 0,
+        sampleRateHz: Int = DEFAULT_SAMPLE_RATE_HZ,
+        pointCount: Int = DEFAULT_POINT_COUNT
+    ): EqResponseCurve {
+        val fs = normalizeSampleRate(sampleRateHz)
+        val safePreamp = sanitizeGainDb(preampDb)
+        val filters = ArrayList<EqBiquadCoeffs>(44)
+        val centers = ArrayList<Double>(12)
+
+        if (eqEnabled) {
+            val maxF = fs.toDouble() * NYQUIST_SAFETY_RATIO
+            for (b in bands.take(ProDspSettings.PRO_PARAMETRIC_BAND_COUNT)) {
+                if (b.filterType == RustFilterType.BYPASS) continue
+                val f = b.frequencyHz.toDouble()
+                val q = b.q.toDouble()
+                val g = if (b.gainDb.isFinite()) b.gainDb.toDouble().coerceIn(-18.0, 18.0) else 0.0
+                if (!f.isFinite() || !q.isFinite()) continue
+                val stages = EqBiquadCoeffs.designCascade(b.filterType, fs, f, q, g, b.slopeOrder)
+                if (stages.isNotEmpty()) {
+                    filters.addAll(stages)
+                    val clamped = f.coerceIn(MIN_FILTER_FREQ_HZ, max(maxF, MIN_FILTER_FREQ_HZ))
+                    if (clamped in MIN_CURVE_FREQ_HZ..MAX_CURVE_FREQ_HZ) centers.add(clamped)
+                }
+            }
+        }
+
+        val bassGainDb = bassBoostPercent.coerceIn(0, 100) / 100.0 * BASS_MAX_GAIN_DB
+        if (abs(bassGainDb) >= 1.0e-5 && isRepresentableFrequency(BASS_SHELF_FREQ_HZ, fs)) {
+            val c = EqBiquadCoeffs.design(RustFilterType.LOW_SHELF, fs, BASS_SHELF_FREQ_HZ, TONE_SHELF_Q, bassGainDb)
+            if (!c.isIdentity()) filters.add(c)
+        }
+        val trebleGainDb = trebleDb.coerceIn(-12, 12).toDouble()
+        if (abs(trebleGainDb) >= 1.0e-5 && isRepresentableFrequency(TREBLE_SHELF_FREQ_HZ, fs)) {
+            val c = EqBiquadCoeffs.design(RustFilterType.HIGH_SHELF, fs, TREBLE_SHELF_FREQ_HZ, TONE_SHELF_Q, trebleGainDb)
+            if (!c.isIdentity()) filters.add(c)
+        }
+
+        val frequencies = buildEvaluationFrequencies(pointCount.coerceAtLeast(32), centers)
+        val points = ArrayList<EqResponsePoint>(frequencies.size)
+        var minDb = Double.POSITIVE_INFINITY
+        var maxDb = Double.NEGATIVE_INFINITY
+        for (f in frequencies) {
+            var totalDb = safePreamp
+            for (filter in filters) {
+                totalDb += filter.magnitudeDb(f, fs)
+            }
+            val safeDb = if (totalDb.isFinite()) totalDb.coerceIn(-48.0, 48.0) else 0.0
+            if (safeDb < minDb) minDb = safeDb
+            if (safeDb > maxDb) maxDb = safeDb
+            points.add(EqResponsePoint(f, logPositionFor(f), safeDb))
+        }
+        if (!minDb.isFinite()) minDb = 0.0
+        if (!maxDb.isFinite()) maxDb = 0.0
+        val extreme = max(abs(minDb), abs(maxDb))
+        return EqResponseCurve(
+            sampleRateHz = fs,
+            points = points,
+            minDb = minDb,
+            maxDb = maxDb,
+            scaleHalfRangeDb = selectScaleHalfRangeDb(extreme.coerceAtMost(36.0))
         )
     }
 

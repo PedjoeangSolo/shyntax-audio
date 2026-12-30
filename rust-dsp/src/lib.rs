@@ -24,12 +24,16 @@
 //! - Pointer alignment is NOT assumed: Rust reads/writes via `&[u8]`/`&mut [u8]`
 //!   and explicit `from_*_bytes` / `to_*_bytes`.
 
+pub mod aaudio;
 pub mod biquad;
 pub mod engine;
 pub mod limiter;
 pub mod loudness;
 pub mod meter;
+pub mod multiband;
+pub mod oversample;
 pub mod params;
+pub mod pro_ext;
 pub mod resampler;
 pub mod reverb;
 pub mod stereo;
@@ -37,10 +41,11 @@ pub mod stereo;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 
-use jni::objects::{JByteBuffer, JObject};
+use jni::objects::{JByteBuffer, JIntArray, JObject};
 use jni::sys::{jboolean, jfloat, jint, jlong, JNI_FALSE};
 use jni::JNIEnv;
 
+use crate::aaudio::{AAUDIO_ERR_INVALID_HANDLE, AAUDIO_OK};
 use crate::engine::{
     DspEngine, STATUS_BUFFER_TOO_SMALL, STATUS_INTERNAL_PANIC, STATUS_INVALID_CONFIG,
     STATUS_INVALID_HANDLE, STATUS_INVALID_SAMPLE_COUNT, STATUS_INVALID_SNAPSHOT,
@@ -48,6 +53,7 @@ use crate::engine::{
 };
 use crate::meter::METER_V1_BYTE_SIZE;
 use crate::params::SNAPSHOT_V2_BYTE_SIZE;
+use crate::pro_ext::PRO_EXT_BYTE_SIZE;
 use crate::resampler::{Resampler, ResamplerQuality};
 
 #[inline]
@@ -795,6 +801,227 @@ pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeResamplerDestr
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
         destroy_resampler_handle(handle);
+    }));
+}
+
+// =============================================================================
+// Pro DSP Extension V1 (292-byte sideband) & AAudio Exclusive Output JNI
+// =============================================================================
+
+/// Pure-Rust handle `apply_pro_extension` helper over a raw 292-byte V1 payload.
+///
+/// # Safety
+/// Same requirements as [`apply_snapshot_handle_raw_bytes`].
+pub(crate) unsafe fn apply_pro_extension_handle_raw_bytes(
+    handle: i64,
+    ptr: *const u8,
+    capacity_bytes: usize,
+    byte_length: i32,
+) -> i32 {
+    let Some(engine_ptr) = handle_to_ptr(handle) else {
+        return STATUS_INVALID_HANDLE;
+    };
+    if byte_length != PRO_EXT_BYTE_SIZE as i32 {
+        return STATUS_INVALID_SNAPSHOT;
+    }
+    if capacity_bytes < PRO_EXT_BYTE_SIZE {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    if ptr.is_null() {
+        return STATUS_NULL_BUFFER;
+    }
+    let engine = &mut *engine_ptr;
+    let bytes = slice::from_raw_parts(ptr, PRO_EXT_BYTE_SIZE);
+    engine.apply_pro_extension_bytes(bytes)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeApplyProExtension<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    payload: JByteBuffer<'local>,
+    byte_length: jint,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle_to_ptr(handle).is_none() {
+            return STATUS_INVALID_HANDLE;
+        }
+        if payload.is_null() {
+            return STATUS_NULL_BUFFER;
+        }
+        if byte_length != PRO_EXT_BYTE_SIZE as i32 {
+            return STATUS_INVALID_SNAPSHOT;
+        }
+        let capacity_bytes = match env.get_direct_buffer_capacity(&payload) {
+            Ok(cap) => cap,
+            Err(_) => return STATUS_NOT_DIRECT_BUFFER,
+        };
+        if capacity_bytes < PRO_EXT_BYTE_SIZE {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        let ptr = match env.get_direct_buffer_address(&payload) {
+            Ok(addr) if !addr.is_null() => addr,
+            _ => return STATUS_NOT_DIRECT_BUFFER,
+        };
+        unsafe {
+            apply_pro_extension_handle_raw_bytes(handle, ptr as *const u8, capacity_bytes, byte_length)
+        }
+    }))
+    .unwrap_or(STATUS_INTERNAL_PANIC)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeAAudioProbe<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    sample_rate: jint,
+    channels: jint,
+    out_stats: JIntArray<'local>,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| {
+        let stats = aaudio::probe_exclusive(sample_rate, channels);
+        if !out_stats.is_null() {
+            let _ = env.set_int_array_region(&out_stats, 0, &stats.to_i32_array());
+        }
+        stats.open_result
+    }))
+    .unwrap_or(STATUS_INTERNAL_PANIC)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeAAudioOpen<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    sample_rate: jint,
+    channels: jint,
+    format: jint,
+    request_exclusive: jboolean,
+    out_stats: JIntArray<'local>,
+) -> jlong {
+    catch_unwind(AssertUnwindSafe(|| {
+        match aaudio::open_stream(sample_rate, channels, format, request_exclusive != JNI_FALSE) {
+            Ok((handle, stats)) => {
+                if !out_stats.is_null() {
+                    let _ = env.set_int_array_region(&out_stats, 0, &stats.to_i32_array());
+                }
+                handle
+            }
+            Err(err_stats) => {
+                if !out_stats.is_null() {
+                    let _ = env.set_int_array_region(&out_stats, 0, &err_stats.to_i32_array());
+                }
+                0
+            }
+        }
+    }))
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeAAudioStart<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| unsafe { aaudio::start_stream(handle) }))
+        .unwrap_or(STATUS_INTERNAL_PANIC)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeAAudioPause<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| unsafe { aaudio::pause_stream(handle) }))
+        .unwrap_or(STATUS_INTERNAL_PANIC)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeAAudioFlush<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| unsafe { aaudio::flush_stream(handle) }))
+        .unwrap_or(STATUS_INTERNAL_PANIC)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeAAudioWrite<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    buffer: JByteBuffer<'local>,
+    byte_offset: jint,
+    num_frames: jint,
+    bytes_per_frame: jint,
+    timeout_ns: jlong,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle == 0 {
+            return AAUDIO_ERR_INVALID_HANDLE;
+        }
+        if buffer.is_null() {
+            return STATUS_NULL_BUFFER;
+        }
+        if byte_offset < 0 || num_frames < 0 || bytes_per_frame <= 0 {
+            return STATUS_INVALID_SAMPLE_COUNT;
+        }
+        if num_frames == 0 {
+            return AAUDIO_OK;
+        }
+        let capacity_bytes = match env.get_direct_buffer_capacity(&buffer) {
+            Ok(cap) => cap,
+            Err(_) => return STATUS_NOT_DIRECT_BUFFER,
+        };
+        let Some(needed_bytes) = (num_frames as usize).checked_mul(bytes_per_frame as usize) else {
+            return STATUS_INVALID_SAMPLE_COUNT;
+        };
+        let Some(end_offset) = (byte_offset as usize).checked_add(needed_bytes) else {
+            return STATUS_INVALID_SAMPLE_COUNT;
+        };
+        if end_offset > capacity_bytes {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        let base_ptr = match env.get_direct_buffer_address(&buffer) {
+            Ok(addr) if !addr.is_null() => addr,
+            _ => return STATUS_NOT_DIRECT_BUFFER,
+        };
+        unsafe {
+            let ptr = (base_ptr as *const u8).add(byte_offset as usize);
+            aaudio::write_stream(handle, ptr, num_frames, timeout_ns)
+        }
+    }))
+    .unwrap_or(STATUS_INTERNAL_PANIC)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeAAudioGetStats<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    out_stats: JIntArray<'local>,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| {
+        let stats = unsafe { aaudio::get_stats(handle) };
+        if !out_stats.is_null() {
+            let _ = env.set_int_array_region(&out_stats, 0, &stats.to_i32_array());
+        }
+        stats.open_result
+    }))
+    .unwrap_or(STATUS_INTERNAL_PANIC)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeAAudioClose<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+        aaudio::close_stream(handle);
     }));
 }
 

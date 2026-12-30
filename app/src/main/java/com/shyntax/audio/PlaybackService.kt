@@ -41,6 +41,8 @@ class PlaybackService : MediaLibraryService() {
         super.onCreate()
         AudioOutputMonitor.start(this)
         AntiPopRampSettingsStore.load(this)
+        ProDspController.initialize(this)
+        AAudioExclusiveController.initialize(this)
         val initialSettings = AudioEffectSettingsStore.load(this)
         val initialLimiter = AudioEffectSettingsStore.loadLimiterEnabled(this)
         BitPerfectSettingsStore.migrateLegacy(this)
@@ -81,7 +83,16 @@ class PlaybackService : MediaLibraryService() {
                 enableFloatOutput: Boolean,
                 enableAudioOutputPlaybackParams: Boolean
             ): AudioSink {
-                return DefaultAudioSink.Builder(context)
+                val limiterProcessor = ShyntaxLimiterProcessor(context) { coordinator.shouldRunLegacyLimiter() }
+                val analyzerProcessor = ShyntaxAnalyzerProcessor()
+                val dspPipeline = listOf(
+                    resampler,
+                    rustProcessor,
+                    limiterProcessor,
+                    analyzerProcessor,
+                    antiPop
+                )
+                val defaultSink = DefaultAudioSink.Builder(context)
                     .setEnableFloatOutput(enableFloatOutput)
                     .setAudioTrackProvider(
                         ObservingAudioTrackProvider(
@@ -95,17 +106,14 @@ class PlaybackService : MediaLibraryService() {
                     // patched DefaultAudioSink can run this chain for high-res float streams too.
                     .setAudioProcessorChain(
                         ShyntaxAudioProcessorChain(
-                            listOf(
-                                resampler,
-                                rustProcessor,
-                                ShyntaxLimiterProcessor(context) { coordinator.shouldRunLegacyLimiter() },
-                                ShyntaxAnalyzerProcessor(),
-                                antiPop,
-                                BitPerfectOutputFormatProcessor()
-                            )
+                            dspPipeline + BitPerfectOutputFormatProcessor()
                         )
                     )
                     .build()
+                return ShyntaxAAudioExclusiveSink(
+                    delegateSink = defaultSink,
+                    dspProcessors = dspPipeline
+                )
             }
         }
         // Media3 1.5.1 ships no AIFF extractor, so append the app's own AiffExtractor to the

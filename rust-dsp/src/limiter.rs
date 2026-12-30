@@ -65,9 +65,76 @@ impl PeakLimiter {
         self.current_gain as f32
     }
 
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        let fs = sample_rate.max(1);
+        if fs != self.sample_rate {
+            self.sample_rate = fs;
+            self.recompute_release_coeff();
+        }
+    }
+
     #[inline]
     pub fn reset(&mut self) {
         self.current_gain = 1.0;
+    }
+
+    /// Processes a single interleaved `f64` frame in-place and returns the linear
+    /// gain applied to this frame (`1.0` when disabled or below threshold).
+    #[inline]
+    pub fn process_frame_f64(&mut self, frame: &mut [f64]) -> f32 {
+        if !self.enabled {
+            self.current_gain = 1.0;
+            return 1.0;
+        }
+
+        let ceiling = self.ceiling as f64;
+        let mut frame_peak = 0.0_f64;
+        for &s in frame.iter() {
+            if s.is_finite() {
+                let mag = s.abs();
+                if mag > frame_peak {
+                    frame_peak = mag;
+                }
+            }
+        }
+
+        let target_gain = if frame_peak > ceiling {
+            let ratio = ceiling / frame_peak;
+            if ratio.is_finite() && ratio > 0.0 {
+                ratio
+            } else {
+                1.0
+            }
+        } else {
+            1.0
+        };
+
+        let released_gain = 1.0 - (1.0 - self.current_gain) * self.release_coeff;
+        let next_gain = target_gain.min(released_gain);
+        self.current_gain = if next_gain.is_finite() {
+            next_gain.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+
+        let gain_f64 = self.current_gain;
+        for sample in frame.iter_mut() {
+            let s = *sample;
+            if s.is_nan() {
+                *sample = 0.0;
+            } else if s.is_infinite() {
+                *sample = if s.is_sign_positive() { ceiling } else { -ceiling };
+            } else if gain_f64 < 1.0 {
+                let scaled = s * gain_f64;
+                *sample = if scaled.is_finite() {
+                    scaled.clamp(-ceiling, ceiling)
+                } else {
+                    0.0
+                };
+            }
+        }
+
+        self.current_gain as f32
     }
 
     /// Processes a single interleaved frame in-place and returns the linear

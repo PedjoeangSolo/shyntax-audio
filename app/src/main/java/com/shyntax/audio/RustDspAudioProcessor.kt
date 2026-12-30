@@ -50,6 +50,7 @@ class RustDspAudioProcessor internal constructor(
 
     private var engine: RustDspEngine? = null
     private var lastAppliedVersion: Long = 0L
+    private var lastAppliedProVersion: Long = 0L
     private var wasProcessingNative: Boolean = false
     private var workBuffer: ByteBuffer? = null
     private var workBufferCapacityBytes: Int = 0
@@ -146,6 +147,14 @@ class RustDspAudioProcessor internal constructor(
                 return
             }
             lastAppliedVersion = snapshot.version
+        }
+
+        val proSnap = ProDspController.current()
+        if (proSnap.version != lastAppliedProVersion) {
+            val proStatus = safeApplyProExtension(activeEngine, proSnap.settings)
+            if (proStatus == RustDspBridge.STATUS_OK) {
+                lastAppliedProVersion = proSnap.version
+            }
         }
 
         if (reenteringNative) {
@@ -264,6 +273,7 @@ class RustDspAudioProcessor internal constructor(
         }
         engine = created
         lastAppliedVersion = 0L
+        lastAppliedProVersion = 0L
         coordinator.onNativeEngineActiveChanged(true)
         return created
     }
@@ -291,6 +301,16 @@ class RustDspAudioProcessor internal constructor(
     private fun safeApplyParams(target: RustDspEngine, params: RustDspParams): Int {
         return try {
             target.applyParams(params)
+        } catch (_: LinkageError) {
+            RustDspBridge.STATUS_NATIVE_UNAVAILABLE
+        } catch (_: RuntimeException) {
+            RustDspBridge.STATUS_INTERNAL_PANIC
+        }
+    }
+
+    private fun safeApplyProExtension(target: RustDspEngine, settings: ProDspSettings): Int {
+        return try {
+            target.applyProExtension(settings)
         } catch (_: LinkageError) {
             RustDspBridge.STATUS_NATIVE_UNAVAILABLE
         } catch (_: RuntimeException) {
