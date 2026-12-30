@@ -575,7 +575,11 @@ fun EqualizerScreen(
                                 .padding(horizontal = 7.dp, vertical = 2.dp)
                         ) {
                             Text(
-                                text = if (tab == 1) "5 Band" else "$bandCount Band",
+                                text = when {
+                                    tab == 1 && proDspSettings.proPeqEnabled -> "10 Band"
+                                    tab == 1 -> "5 Band"
+                                    else -> "$bandCount Band"
+                                },
                                 color = ShyntaxIce,
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,

@@ -352,6 +352,176 @@ class ProDspAndAAudioTest {
         engine.close()
     }
 
+    @Test
+    fun aaudioExclusiveSink_regressionPrePlayGuardHalMismatchAndZeroCorruptionFallback() {
+        val format96I16 = Format.Builder()
+            .setSampleMimeType(MimeTypes.AUDIO_RAW)
+            .setSampleRate(96_000)
+            .setChannelCount(2)
+            .setPcmEncoding(C.ENCODING_PCM_16BIT)
+            .build()
+        val format48Float = Format.Builder()
+            .setSampleMimeType(MimeTypes.AUDIO_RAW)
+            .setSampleRate(48_000)
+            .setChannelCount(2)
+            .setPcmEncoding(C.ENCODING_PCM_FLOAT)
+            .build()
+
+        // 1. HAL rate mismatch (requested 96 kHz, HAL grants 48 kHz) -> immediate clean fallback preserving play()
+        val mismatchCalls = mutableListOf<String>()
+        val mismatchDelegate = createRecordingAudioSink(mismatchCalls)
+        var mismatchClosed = 0
+        val mismatchBackend = object : AAudioNativeBackend {
+            override fun probe(sampleRate: Int, channels: Int, outStats: IntArray) = 0
+            override fun open(sampleRate: Int, channels: Int, format: Int, requestExclusive: Boolean, outStats: IntArray): Long {
+                outStats[0] = 0; outStats[1] = 1; outStats[2] = 12
+                outStats[3] = 48_000 // HAL downgraded 96 kHz -> 48 kHz!
+                outStats[4] = channels; outStats[5] = format; outStats[6] = 480; outStats[7] = 1920
+                return 101L
+            }
+            override fun start(handle: Long) = 0
+            override fun pause(handle: Long) = 0
+            override fun flush(handle: Long) = 0
+            override fun write(handle: Long, buffer: ByteBuffer, byteOffset: Int, numFrames: Int, bytesPerFrame: Int, timeoutNs: Long) = numFrames
+            override fun getStats(handle: Long, outStats: IntArray) = 0
+            override fun close(handle: Long) { mismatchClosed++ }
+        }
+        val mismatchSink = ShyntaxAAudioExclusiveSink(
+            delegateSink = mismatchDelegate,
+            dspProcessors = emptyList(),
+            backend = mismatchBackend,
+            isExclusiveEnabledProvider = { true },
+            isBitPerfectUsbProvider = { false }
+        )
+        mismatchSink.play()
+        mismatchSink.configure(format96I16, 0, null)
+        assertFalse(mismatchSink.isAAudioStreamActive)
+        assertEquals(1, mismatchClosed)
+        assertTrue(mismatchCalls.contains("configure"))
+        assertTrue(mismatchCalls.contains("play"))
+
+        // 2. Pre-play guard + pause-before-flush + untouched original buffer fallback under delegate backpressure
+        var delegateHandleCount = 0
+        var lastDelegateBuffer: ByteBuffer? = null
+        var lastDelegateRemaining = -1
+        var firstDelegateSample = Float.NaN
+        var delegateRejectOnce = true
+        val strictDelegate = Proxy.newProxyInstance(
+            AudioSink::class.java.classLoader,
+            arrayOf(AudioSink::class.java)
+        ) { _, method, args ->
+            when (method.name) {
+                "handleBuffer" -> {
+                    delegateHandleCount++
+                    val incoming = args[0] as ByteBuffer
+                    lastDelegateBuffer = incoming
+                    lastDelegateRemaining = incoming.remaining()
+                    if (incoming.remaining() >= 4) {
+                        firstDelegateSample = incoming.duplicate().order(ByteOrder.LITTLE_ENDIAN).getFloat(incoming.position())
+                    }
+                    if (delegateRejectOnce) {
+                        delegateRejectOnce = false
+                        false // Simulate DefaultAudioSink backpressure on first handoff attempt!
+                    } else {
+                        incoming.position(incoming.limit())
+                        true
+                    }
+                }
+                else -> when (method.returnType) {
+                    Boolean::class.javaPrimitiveType -> true
+                    Int::class.javaPrimitiveType -> AudioSink.SINK_FORMAT_SUPPORTED_DIRECTLY
+                    Long::class.javaPrimitiveType -> 0L
+                    else -> null
+                }
+            }
+        } as AudioSink
+
+        var writeCalls = 0
+        var startCalls = 0
+        var pauseCalls = 0
+        var flushCalls = 0
+        var forceWriteReturn = 0
+        val lifecycleBackend = object : AAudioNativeBackend {
+            override fun probe(sampleRate: Int, channels: Int, outStats: IntArray) = 0
+            override fun open(sampleRate: Int, channels: Int, format: Int, requestExclusive: Boolean, outStats: IntArray): Long {
+                outStats[0] = 0; outStats[1] = 1; outStats[2] = 12
+                outStats[3] = sampleRate; outStats[4] = channels; outStats[5] = format
+                outStats[6] = 480; outStats[7] = 1920
+                return 202L
+            }
+            override fun start(handle: Long): Int { startCalls++; return 0 }
+            override fun pause(handle: Long): Int { pauseCalls++; return 0 }
+            override fun flush(handle: Long): Int { flushCalls++; return 0 }
+            override fun write(handle: Long, buffer: ByteBuffer, byteOffset: Int, numFrames: Int, bytesPerFrame: Int, timeoutNs: Long): Int {
+                writeCalls++
+                return forceWriteReturn
+            }
+            override fun getStats(handle: Long, outStats: IntArray): Int {
+                outStats[0] = 0; outStats[1] = 1; outStats[2] = 12; outStats[3] = 48_000
+                outStats[4] = 2; outStats[5] = 2; outStats[6] = 480; outStats[7] = 1920
+                return 0
+            }
+            override fun close(handle: Long) {}
+        }
+
+        val scaleProcessor = object : BaseAudioProcessor() {
+            override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat) = inputAudioFormat
+            override fun queueInput(inputBuffer: ByteBuffer) {
+                val rem = inputBuffer.remaining()
+                val out = replaceOutputBuffer(rem)
+                while (inputBuffer.remaining() >= 4) {
+                    // Multiply by 2.0 so we can detect if processed buffer was mistakenly sent to delegate!
+                    out.putFloat(inputBuffer.getFloat() * 2.0f)
+                }
+                out.flip()
+            }
+        }
+
+        val sink = ShyntaxAAudioExclusiveSink(
+            delegateSink = strictDelegate,
+            dspProcessors = listOf(scaleProcessor),
+            backend = lifecycleBackend,
+            isExclusiveEnabledProvider = { true },
+            isBitPerfectUsbProvider = { false }
+        )
+        sink.configure(format48Float, 0, null)
+        assertTrue(sink.isAAudioStreamActive)
+
+        val callerBuf = ByteBuffer.allocateDirect(128 * 8).order(ByteOrder.LITTLE_ENDIAN)
+        repeat(128 * 2) { callerBuf.putFloat(0.25f) }
+        callerBuf.flip()
+
+        // Before play(): must return false without touching callerBuf or invoking AAudio write
+        assertFalse(sink.handleBuffer(callerBuf, 0L, 1))
+        assertEquals(0, writeCalls)
+        assertEquals(128 * 8, callerBuf.remaining())
+        assertTrue(sink.isAAudioStreamActive)
+
+        // Start playback -> flush while playing must pause before flush -> next handleBuffer lazily restarts
+        sink.play()
+        assertEquals(1, startCalls)
+        sink.flush()
+        assertEquals(1, pauseCalls)
+        assertEquals(1, flushCalls)
+
+        // Simulate AAudio returning error (-895 INVALID_STATE) on initial write:
+        // must restore callerBuf untouched (0.25f, NOT 0.50f processed!), fall back cleanly, and pass
+        // exact callerBuf instance even when delegate returns false once and succeeds on retry.
+        forceWriteReturn = -895
+        assertFalse(sink.handleBuffer(callerBuf, 1000L, 1)) // delegate rejected once (backpressure)
+        assertEquals(2, startCalls) // lazily restarted after flush
+        assertFalse(sink.isAAudioStreamActive)
+        assertEquals(1, delegateHandleCount)
+        assertTrue("Delegate must receive exact original caller ByteBuffer", lastDelegateBuffer === callerBuf)
+        assertEquals(128 * 8, lastDelegateRemaining)
+        assertEquals(0.25f, firstDelegateSample, 1e-6f)
+
+        // Media3 retries with the same untouched callerBuf -> delegate consumes it cleanly
+        assertTrue(sink.handleBuffer(callerBuf, 1000L, 1))
+        assertEquals(2, delegateHandleCount)
+        assertEquals(0, callerBuf.remaining())
+    }
+
     private fun createRecordingAudioSink(calls: MutableList<String>): AudioSink {
         return Proxy.newProxyInstance(
             AudioSink::class.java.classLoader,

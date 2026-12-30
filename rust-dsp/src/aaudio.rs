@@ -224,10 +224,11 @@ mod android_impl {
                 });
             }
 
-            // Tune low-latency buffer to 2 bursts (optimal balance of low latency vs XRun safety)
+            // Tune low-latency buffer to up to 4 bursts (bounded by hardware capacity) so large
+            // decoded PCM chunks (e.g. 96 kHz FLAC) avoid spurious backpressure timeouts.
             let burst = (api.get_frames_per_burst)(stream).max(64);
             let cap = (api.get_buffer_capacity)(stream).max(burst);
-            let desired_buf = (burst * 2).min(cap);
+            let desired_buf = (burst * 4).min(cap);
             let _ = (api.set_buffer_size)(stream, desired_buf);
 
             let stats = query_stats_raw(api, stream, AAUDIO_OK);
@@ -286,6 +287,11 @@ mod android_impl {
             return AAUDIO_ERR_INVALID_HANDLE;
         }
         let s = &*(handle as usize as *const NativeAAudioStream);
+        // Android NDK AAudio only permits requestFlush from a paused state (STARTING=3, STARTED=4).
+        let state = (api.get_state)(s.stream);
+        if state == 3 || state == 4 {
+            let _ = (api.request_pause)(s.stream);
+        }
         (api.request_flush)(s.stream)
     }
 
