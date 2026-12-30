@@ -55,6 +55,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.cos
@@ -1159,7 +1160,9 @@ fun EqualizerScreen(
                             }
                             if (!enabled) onEnabledChange(true)
                         },
-                        onRequestNumericEdit = { numericEdit = it }
+                        onRequestNumericEdit = { numericEdit = it },
+                        currentPreampDb = preamp,
+                        onApplyPreampDb = { onPreampChange(it.coerceIn(-12f, 12f)) }
                     )
                 } else {
                 val safeBand = activeParamBand.coerceIn(0, (freq.size - 1).coerceAtLeast(0))
@@ -1709,6 +1712,11 @@ fun EqualizerScreen(
                 )
                 ProPrecisionAndOversamplingCard(
                     proSettings = proDspSettings,
+                    onUpdateProSettings = { next -> ProDspController.update(context, next) }
+                )
+                StudioMeterPhaseAndFineVolumeCard(
+                    proSettings = proDspSettings,
+                    bitPerfectEnabled = bitPerfectUsbEnabled || BitPerfectUsbController.isEnabled,
                     onUpdateProSettings = { next -> ProDspController.update(context, next) }
                 )
                 ReverbPanel(reverb = reverb, onReverbChange = onReverbChange)
@@ -2522,6 +2530,56 @@ private fun EqResponseChartCard(
         else -> ShyntaxWarning
     }
 
+    var showRtaOverlay by remember { mutableStateOf(false) }
+    var rtaBins by remember { mutableStateOf(FloatArray(48)) }
+
+    LaunchedEffect(showRtaOverlay) {
+        if (!showRtaOverlay) {
+            if (rtaBins.any { it > 0.001f }) rtaBins = FloatArray(48)
+            return@LaunchedEffect
+        }
+        val pcmScratch = FloatArray(PcmVisualizerFeed.FFT_SIZE)
+        val rawBins = FloatArray(48)
+        var smoothed = FloatArray(48)
+        var lastWritten = -1L
+        var idleTicks = 0
+        while (true) {
+            val written = PcmVisualizerFeed.totalWritten()
+            if (written > 0L && written != lastWritten) {
+                lastWritten = written
+                idleTicks = 0
+                PcmVisualizerFeed.snapshotInto(pcmScratch, PcmVisualizerFeed.FFT_SIZE)
+                PcmVisualizerMath.computeLogRtaCurve(
+                    samples = pcmScratch,
+                    sampleRateHz = PcmVisualizerFeed.sampleRateHz,
+                    points = 48,
+                    out = rawBins
+                )
+                val next = FloatArray(48)
+                for (i in 0 until 48) {
+                    val target = rawBins[i]
+                    val prev = smoothed[i]
+                    next[i] = if (target >= prev) {
+                        prev * 0.35f + target * 0.65f
+                    } else {
+                        (prev * 0.80f + target * 0.20f).coerceAtLeast(0f)
+                    }
+                }
+                smoothed = next
+                rtaBins = next
+            } else if (idleTicks < 24 && smoothed.any { it > 0.004f }) {
+                idleTicks++
+                val next = FloatArray(48) { i ->
+                    val v = smoothed[i] * 0.78f
+                    if (v < 0.004f) 0f else v
+                }
+                smoothed = next
+                rtaBins = next
+            }
+            delay(50L)
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -2536,13 +2594,14 @@ private fun EqResponseChartCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.weight(1f).padding(end = 4.dp)) {
                     Text(
                         text = "Kurva Frekuensi",
                         color = ShyntaxText,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
-                        maxLines = 1
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
                         text = "20 Hz — 20 kHz • $modeBadgeText",
@@ -2555,8 +2614,27 @@ private fun EqResponseChartCard(
                 }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
+                    // Compact RTA spectrum overlay toggle pill (zero extra vertical height)
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (showRtaOverlay) ShyntaxIce.copy(alpha = 0.22f) else shyntaxGlassCardBrush())
+                            .border(1.dp, shyntaxGlassBorderBrush(highlighted = showRtaOverlay), RoundedCornerShape(10.dp))
+                            .clickable { showRtaOverlay = !showRtaOverlay }
+                            .padding(horizontal = 7.dp, vertical = 5.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "RTA",
+                            color = if (showRtaOverlay) ShyntaxIce else ShyntaxMuted,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                     // Tappable Preamp numeric pill right inside Kurva Frekuensi header (like mockup #3)
                     Row(
                         modifier = Modifier
@@ -2564,7 +2642,7 @@ private fun EqResponseChartCard(
                             .background(shyntaxGlassCardBrush(highlighted = abs(preampDb) >= 0.1f))
                             .border(1.dp, shyntaxGlassBorderBrush(highlighted = abs(preampDb) >= 0.1f), RoundedCornerShape(10.dp))
                             .clickable(onClick = onPreampPillClick)
-                            .padding(horizontal = 9.dp, vertical = 5.dp),
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
@@ -2641,6 +2719,46 @@ private fun EqResponseChartCard(
                             end = Offset(x, size.height - padY),
                             strokeWidth = 0.8.dp.toPx(),
                             pathEffect = gridDash
+                        )
+                    }
+
+                    // Real-Time Analyzer (RTA) log-frequency spectrum overlay behind the EQ curve
+                    if (showRtaOverlay && rtaBins.size >= 2) {
+                        val baseY = size.height - padY
+                        val rtaFill = Path()
+                        val rtaLine = Path()
+                        val count = rtaBins.size
+                        rtaFill.moveTo(0f, baseY)
+                        for (i in 0 until count) {
+                            val x = size.width * (i.toFloat() / (count - 1).toFloat())
+                            val mag = rtaBins[i].coerceIn(0f, 1f)
+                            val y = baseY - mag * plotHeight
+                            if (i == 0) {
+                                rtaLine.moveTo(x, y)
+                            } else {
+                                rtaLine.lineTo(x, y)
+                            }
+                            rtaFill.lineTo(x, y)
+                        }
+                        rtaFill.lineTo(size.width, baseY)
+                        rtaFill.close()
+                        val rtaTint = if (isDark) Color(0xFF4CE0B3) else Color(0xFF0E9F77)
+                        drawPath(
+                            path = rtaFill,
+                            brush = Brush.verticalGradient(
+                                colors = listOf(
+                                    rtaTint.copy(alpha = if (isDark) 0.34f else 0.24f),
+                                    rtaTint.copy(alpha = if (isDark) 0.12f else 0.08f),
+                                    Color.Transparent
+                                ),
+                                startY = padY,
+                                endY = baseY
+                            )
+                        )
+                        drawPath(
+                            path = rtaLine,
+                            color = rtaTint.copy(alpha = if (isDark) 0.62f else 0.48f),
+                            style = Stroke(width = 1.25.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
                         )
                     }
 

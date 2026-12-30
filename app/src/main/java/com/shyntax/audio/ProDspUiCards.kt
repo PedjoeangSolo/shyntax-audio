@@ -1,6 +1,8 @@
 package com.shyntax.audio
 
 import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -8,6 +10,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Remove
@@ -17,9 +20,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.util.Locale
@@ -126,10 +134,15 @@ internal fun ProParametricModeBar(
 internal fun ProParametric10BandEditor(
     proSettings: ProDspSettings,
     onUpdateProSettings: (ProDspSettings) -> Unit,
-    onRequestNumericEdit: (NumericEditRequest) -> Unit
+    onRequestNumericEdit: (NumericEditRequest) -> Unit,
+    currentPreampDb: Float = 0f,
+    onApplyPreampDb: (Float) -> Unit = {}
 ) {
     val bands = proSettings.parametricBands
     var selectedBand by remember { mutableIntStateOf(0) }
+    var showAutoEqTxtDialog by remember { mutableStateOf(false) }
+    var autoEqTxtInitialContent by remember { mutableStateOf("") }
+    var autoEqTxtStartExport by remember { mutableStateOf(false) }
     val safeBand = selectedBand.coerceIn(0, ProDspSettings.PRO_PARAMETRIC_BAND_COUNT - 1)
     val active = bands[safeBand]
 
@@ -140,6 +153,59 @@ internal fun ProParametric10BandEditor(
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        // Quick EqualizerAPO / AutoEQ / squig.link .txt Import & Export bar
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(ShyntaxIce.copy(alpha = 0.14f))
+                    .border(1.dp, ShyntaxIce.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                    .clickable {
+                        autoEqTxtInitialContent = ""
+                        autoEqTxtStartExport = false
+                        showAutoEqTxtDialog = true
+                    }
+                    .padding(vertical = 7.dp, horizontal = 8.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "Impor AutoEQ .txt",
+                    color = ShyntaxIce,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(shyntaxGlassCardBrush())
+                    .border(1.dp, shyntaxGlassBorderBrush(), RoundedCornerShape(10.dp))
+                    .clickable {
+                        autoEqTxtInitialContent = AutoEqTxtParser.formatToEqualizerApoTxt(currentPreampDb, bands)
+                        autoEqTxtStartExport = true
+                        showAutoEqTxtDialog = true
+                    }
+                    .padding(vertical = 7.dp, horizontal = 8.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "Ekspor / Salin .txt",
+                    color = ShyntaxText,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
+
         // Horizontal 10-band strip
         Row(
             modifier = Modifier
@@ -534,10 +600,28 @@ internal fun ProParametric10BandEditor(
             }
         }
     }
+
+    if (showAutoEqTxtDialog) {
+        AutoEqTxtImportExportDialog(
+            initialText = autoEqTxtInitialContent,
+            isExportMode = autoEqTxtStartExport,
+            onApplyImported = { result ->
+                onUpdateProSettings(
+                    proSettings.copy(
+                        proPeqEnabled = true,
+                        parametricBands = result.bands
+                    )
+                )
+                result.preampDb?.let(onApplyPreampDb)
+                showAutoEqTxtDialog = false
+            },
+            onDismiss = { showAutoEqTxtDialog = false }
+        )
+    }
 }
 
 /**
- * 3-Band Linkwitz-Riley 24 dB/oct Multiband Compressor card for the DSP tab.
+ * 3-Band Linkwitz-Riley 24 dB/oct Multiband Compressor card for the DSP tab with live GR meters.
  */
 @Composable
 internal fun MultibandCompressorCard(
@@ -594,6 +678,8 @@ internal fun MultibandCompressorCard(
             }
 
             if (mb.enabled) {
+                val studioMeter = StudioMeterState.snapshot
+
                 // Quick presets
                 Row(
                     modifier = Modifier
@@ -628,6 +714,73 @@ internal fun MultibandCompressorCard(
                     color = ShyntaxMuted,
                     fontSize = 11.sp
                 )
+
+                // Live 3-Band Gain Reduction (GR) Meter Strip
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(ShyntaxPanelRaised.copy(alpha = 0.72f))
+                        .border(1.dp, ShyntaxBorder.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Text(
+                        text = "GAIN REDUCTION (REAL-TIME)",
+                        color = ShyntaxMuted,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.sp
+                    )
+                    listOf(
+                        "Bass" to studioMeter.mbGrBassDb,
+                        "Mid" to studioMeter.mbGrMidDb,
+                        "Treble" to studioMeter.mbGrTrebleDb
+                    ).forEach { (label, grDb) ->
+                        val frac = (abs(grDb) / 18f).coerceIn(0f, 1f)
+                        val barColor = if (grDb <= -4f) ShyntaxWarning else ShyntaxIce
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = label,
+                                color = ShyntaxText,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.width(42.dp)
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(7.dp)
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(ShyntaxBorder.copy(alpha = 0.45f))
+                            ) {
+                                if (frac > 0.005f) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxHeight()
+                                            .fillMaxWidth(frac)
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(barColor)
+                                    )
+                                }
+                            }
+                            Text(
+                                text = String.format(Locale.US, "%+.1f dB", if (abs(grDb) < 0.05f) 0f else grDb),
+                                color = if (grDb <= -0.1f) barColor else ShyntaxMuted,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                textAlign = TextAlign.End,
+                                modifier = Modifier.width(54.dp),
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
 
                 // Band selector tabs: Bass / Mid / Treble
                 Row(
@@ -976,3 +1129,588 @@ internal fun AAudioExclusiveSettingsSection(
         }
     }
 }
+
+/**
+ * Interactive AutoEQ / EqualizerAPO / squig.link / REW `.txt` import & export dialog for Pro 10-Band PEQ.
+ */
+@Composable
+internal fun AutoEqTxtImportExportDialog(
+    initialText: String,
+    isExportMode: Boolean,
+    onApplyImported: (AutoEqTxtParser.ParseResult) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    var text by remember(initialText) { mutableStateOf(initialText) }
+    var statusHint by remember { mutableStateOf<String?>(null) }
+
+    val openDocLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        runCatching {
+            val content = context.contentResolver.openInputStream(uri)?.use { stream ->
+                val bytes = stream.readBytes()
+                if (bytes.size > 256 * 1024) error("File terlalu besar (>256 KB)")
+                bytes.toString(Charsets.UTF_8)
+            } ?: error("File tidak dapat dibaca")
+            text = content
+            statusHint = "File .txt berhasil dimuat."
+        }.onFailure { err ->
+            statusHint = "Gagal membaca file: ${err.message ?: "tidak diketahui"}"
+        }
+    }
+
+    val parsed = remember(text) { AutoEqTxtParser.parse(text) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ShyntaxPanel,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = if (isExportMode) "Ekspor / Edit AutoEQ .txt" else "Impor AutoEQ / EqualizerAPO .txt",
+                    color = ShyntaxText,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "Kompatibel dengan AutoEQ, squig.link, EqualizerAPO, dan REW (maks. 10 band + Preamp).",
+                    color = ShyntaxMuted,
+                    fontSize = 11.5.sp
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(ShyntaxIce.copy(alpha = 0.14f))
+                            .border(1.dp, ShyntaxIce.copy(alpha = 0.45f), RoundedCornerShape(9.dp))
+                            .clickable {
+                                openDocLauncher.launch(arrayOf("text/plain", "text/*", "*/*"))
+                            }
+                            .padding(vertical = 7.dp, horizontal = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Pilih .txt",
+                            color = ShyntaxIce,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(shyntaxGlassCardBrush())
+                            .border(1.dp, shyntaxGlassBorderBrush(), RoundedCornerShape(9.dp))
+                            .clickable {
+                                val clip = clipboard.getText()?.text
+                                if (!clip.isNullOrBlank()) {
+                                    text = clip
+                                    statusHint = "Teks dari clipboard ditempel."
+                                } else {
+                                    statusHint = "Clipboard kosong."
+                                }
+                            }
+                            .padding(vertical = 7.dp, horizontal = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Tempel",
+                            color = ShyntaxText,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(shyntaxGlassCardBrush())
+                            .border(1.dp, shyntaxGlassBorderBrush(), RoundedCornerShape(9.dp))
+                            .clickable {
+                                if (text.isNotBlank()) {
+                                    clipboard.setText(AnnotatedString(text))
+                                    statusHint = "Profil .txt disalin ke clipboard."
+                                }
+                            }
+                            .padding(vertical = 7.dp, horizontal = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Salin",
+                            color = ShyntaxText,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = {
+                        text = it
+                        statusHint = null
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 148.dp, max = 230.dp),
+                    textStyle = TextStyle(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        color = ShyntaxText,
+                        lineHeight = 15.sp
+                    ),
+                    placeholder = {
+                        Text(
+                            text = "Preamp: -5.4 dB\nFilter 1: ON LSC Fc 85 Hz Gain +4.5 dB Q 0.71\nFilter 2: ON PK Fc 250 Hz Gain -2.1 dB Q 1.40",
+                            color = ShyntaxMuted.copy(alpha = 0.75f),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.5.sp
+                        )
+                    },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = ShyntaxIce,
+                        unfocusedBorderColor = ShyntaxBorder,
+                        focusedTextColor = ShyntaxText,
+                        unfocusedTextColor = ShyntaxText,
+                        focusedContainerColor = ShyntaxPanelRaised,
+                        unfocusedContainerColor = ShyntaxPanelRaised,
+                        cursorColor = ShyntaxIce
+                    ),
+                    shape = RoundedCornerShape(12.dp)
+                )
+
+                if (parsed != null) {
+                    val preampLabel = parsed.preampDb?.let { " • Preamp ${formatProDb(it)} dB" }.orEmpty()
+                    val overflowLabel = if (parsed.skippedOverflowCount > 0) {
+                        " (+${parsed.skippedOverflowCount} filter dilewati)"
+                    } else {
+                        ""
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(ShyntaxIce.copy(alpha = 0.14f))
+                            .border(1.dp, ShyntaxIce.copy(alpha = 0.4f), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp, vertical = 7.dp)
+                    ) {
+                        Text(
+                            text = "Valid: ${parsed.importedFilterCount} filter terbaca$preampLabel$overflowLabel",
+                            color = ShyntaxIce,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                } else if (text.isNotBlank()) {
+                    Text(
+                        text = "Format belum terbaca. Pastikan berisi baris Preamp atau Filter EqualizerAPO / AutoEQ.",
+                        color = ShyntaxWarning,
+                        fontSize = 11.sp
+                    )
+                }
+
+                statusHint?.let { hint ->
+                    Text(
+                        text = hint,
+                        color = ShyntaxMuted,
+                        fontSize = 11.sp
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { parsed?.let(onApplyImported) },
+                enabled = parsed != null,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = ShyntaxIce,
+                    contentColor = ShyntaxOnIce
+                )
+            ) {
+                Text("Terapkan 10-Band", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Tutup", color = ShyntaxMuted, fontSize = 12.sp)
+            }
+        }
+    )
+}
+
+/**
+ * Studio Metering (True Peak dBTP + EBU R128 LUFS Short-Term/Momentary + Limiter GR),
+ * Channel & Phase Utility (Swap L↔R, Invert L/R, Mid/Side Solo), and
+ * 100-Step Logarithmic Fine Volume for Sensitive IEMs (0.4 dB/step in f64).
+ */
+@Composable
+internal fun StudioMeterPhaseAndFineVolumeCard(
+    proSettings: ProDspSettings,
+    bitPerfectEnabled: Boolean,
+    onUpdateProSettings: (ProDspSettings) -> Unit
+) {
+    val meter = StudioMeterState.snapshot
+    val utilityActive = proSettings.swapLr ||
+        proSettings.invertL ||
+        proSettings.invertR ||
+        proSettings.msMonitorMode != MsMonitorMode.NORMAL ||
+        (proSettings.fineVolumeEnabled && !bitPerfectEnabled)
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(shyntaxGlassCardBrush(highlighted = utilityActive))
+            .border(1.dp, shyntaxGlassBorderBrush(highlighted = utilityActive), RoundedCornerShape(18.dp))
+            .padding(14.dp)
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            // 1. Live Studio Metering (True Peak 4x OS + ITU-R BS.1770-4 LUFS + Limiter GR)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "STUDIO METERING (TRUE PEAK & LUFS)",
+                    color = ShyntaxIce,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.1.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).padding(end = 6.dp)
+                )
+                Text(
+                    text = if (meter.hasSignal) "LIVE" else "SIAGA",
+                    color = if (meter.hasSignal) ShyntaxIce else ShyntaxMuted,
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(
+                            if (meter.hasSignal) ShyntaxIce.copy(alpha = 0.16f) else ShyntaxPanelRaised
+                        )
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+            }
+
+            val tpColor = when {
+                !meter.hasSignal -> ShyntaxMuted
+                meter.truePeakDbtp >= -0.2f -> ShyntaxDanger
+                meter.truePeakDbtp >= -1.0f -> ShyntaxWarning
+                else -> ShyntaxIce
+            }
+            val limGrVal = if (abs(meter.limiterGrDb) < 0.05f) 0f else meter.limiterGrDb
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                StudioMeterMiniTile(
+                    label = "TRUE PEAK (4×)",
+                    value = if (meter.hasSignal) String.format(Locale.US, "%+.1f dBTP", meter.truePeakDbtp) else "−∞ dBTP",
+                    valueColor = tpColor,
+                    modifier = Modifier.weight(1f)
+                )
+                StudioMeterMiniTile(
+                    label = "LUFS SHORT (3s)",
+                    value = if (meter.hasSignal) String.format(Locale.US, "%.1f LUFS", meter.lufsShortTerm) else "−∞ LUFS",
+                    valueColor = if (meter.hasSignal) ShyntaxText else ShyntaxMuted,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                StudioMeterMiniTile(
+                    label = "LUFS MOMEN (0.4s)",
+                    value = if (meter.hasSignal) String.format(Locale.US, "%.1f LUFS", meter.lufsMomentary) else "−∞ LUFS",
+                    valueColor = if (meter.hasSignal) ShyntaxText else ShyntaxMuted,
+                    modifier = Modifier.weight(1f)
+                )
+                StudioMeterMiniTile(
+                    label = "LIMITER GR",
+                    value = String.format(Locale.US, "%+.1f dB", limGrVal),
+                    valueColor = if (limGrVal <= -0.5f) ShyntaxWarning else ShyntaxText,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            HorizontalDivider(color = ShyntaxBorder.copy(alpha = 0.55f))
+
+            // 2. Channel & Phase Utility (Swap L↔R, Invert L/R, Mid/Side Solo)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "UTILITAS KANAL & FASE",
+                    color = ShyntaxIce,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.1.sp
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(
+                        Triple("Tukar L↔R", proSettings.swapLr) {
+                            onUpdateProSettings(proSettings.copy(swapLr = !proSettings.swapLr))
+                        },
+                        Triple("Fase L (Ø)", proSettings.invertL) {
+                            onUpdateProSettings(proSettings.copy(invertL = !proSettings.invertL))
+                        },
+                        Triple("Fase R (Ø)", proSettings.invertR) {
+                            onUpdateProSettings(proSettings.copy(invertR = !proSettings.invertR))
+                        }
+                    ).forEach { (label, active, onClick) ->
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (active) shyntaxIceGlowBrush() else shyntaxGlassCardBrush())
+                                .border(1.dp, shyntaxGlassBorderBrush(highlighted = active), RoundedCornerShape(10.dp))
+                                .clickable(onClick = onClick)
+                                .padding(vertical = 7.dp, horizontal = 4.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (active) ShyntaxOnIce else ShyntaxText,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+
+                Text(
+                    text = "MONITOR MID / SIDE",
+                    color = ShyntaxMuted,
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.sp
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    MsMonitorMode.entries.forEach { mode ->
+                        val isSel = proSettings.msMonitorMode == mode
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (isSel) shyntaxIceGlowBrush() else shyntaxGlassCardBrush())
+                                .border(1.dp, shyntaxGlassBorderBrush(highlighted = isSel), RoundedCornerShape(10.dp))
+                                .clickable { onUpdateProSettings(proSettings.copy(msMonitorMode = mode)) }
+                                .padding(vertical = 7.dp, horizontal = 4.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = mode.label,
+                                color = if (isSel) ShyntaxOnIce else ShyntaxText,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(color = ShyntaxBorder.copy(alpha = 0.55f))
+
+            // 3. 100-Step Precision Fine Volume (IEM Sensitive Attenuation in f64)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "Fine Volume IEM (100 Langkah)",
+                            color = ShyntaxText,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (bitPerfectEnabled) {
+                            Text(
+                                text = "BYPASS",
+                                color = ShyntaxWarning,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(ShyntaxWarning.copy(alpha = 0.16f))
+                                    .padding(horizontal = 5.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = "Atenuasi logaritmik presisi f64 (0.4 dB/langkah, pasca-limiter sebelum dither) untuk IEM sensitif.",
+                        color = ShyntaxMuted,
+                        fontSize = 11.5.sp
+                    )
+                }
+                Switch(
+                    checked = proSettings.fineVolumeEnabled && !bitPerfectEnabled,
+                    enabled = !bitPerfectEnabled,
+                    onCheckedChange = { enabled ->
+                        onUpdateProSettings(proSettings.copy(fineVolumeEnabled = enabled))
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = ShyntaxIce,
+                        uncheckedThumbColor = ShyntaxMuted,
+                        uncheckedTrackColor = ShyntaxPanelRaised,
+                        uncheckedBorderColor = ShyntaxBorder
+                    )
+                )
+            }
+
+            if (bitPerfectEnabled) {
+                Text(
+                    text = "Fine Volume otomatis nonaktif saat Bit-Perfect USB menyala agar bitstream tetap utuh.",
+                    color = ShyntaxWarning,
+                    fontSize = 11.sp
+                )
+            } else if (proSettings.fineVolumeEnabled) {
+                val step = proSettings.fineVolumeStep
+                val dbText = if (step == 0) {
+                    "MUTE (-60.0 dB)"
+                } else {
+                    String.format(Locale.US, "%.1f dB", proSettings.fineVolumeDb)
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Langkah $step/100 • $dbText",
+                        color = ShyntaxIce,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        StepIconButton(Icons.Default.Remove, "Turunkan fine volume 1 langkah") {
+                            onUpdateProSettings(
+                                proSettings.copy(fineVolumeStep = (step - 1).coerceAtLeast(0))
+                            )
+                        }
+                        StepIconButton(Icons.Default.Add, "Naikkan fine volume 1 langkah") {
+                            onUpdateProSettings(
+                                proSettings.copy(
+                                    fineVolumeStep = (step + 1).coerceAtMost(ProDspSettings.FINE_VOLUME_MAX_STEP)
+                                )
+                            )
+                        }
+                        if (step < ProDspSettings.FINE_VOLUME_MAX_STEP) {
+                            Text(
+                                text = "0 dB",
+                                color = ShyntaxMuted,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(ShyntaxPanelRaised)
+                                    .border(1.dp, ShyntaxBorder, RoundedCornerShape(7.dp))
+                                    .clickable {
+                                        onUpdateProSettings(
+                                            proSettings.copy(fineVolumeStep = ProDspSettings.FINE_VOLUME_MAX_STEP)
+                                        )
+                                    }
+                                    .padding(horizontal = 7.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+                ShyntaxAudioSlider(
+                    value = step.toFloat(),
+                    onValueChange = { v ->
+                        onUpdateProSettings(
+                            proSettings.copy(
+                                fineVolumeStep = v.roundToInt().coerceIn(0, ProDspSettings.FINE_VOLUME_MAX_STEP)
+                            )
+                        )
+                    },
+                    valueRange = 0f..ProDspSettings.FINE_VOLUME_MAX_STEP.toFloat()
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun StudioMeterMiniTile(
+    label: String,
+    value: String,
+    valueColor: Color,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(11.dp))
+            .background(ShyntaxPanelRaised.copy(alpha = 0.78f))
+            .border(1.dp, ShyntaxBorder.copy(alpha = 0.55f), RoundedCornerShape(11.dp))
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Text(
+            text = label,
+            color = ShyntaxMuted,
+            fontSize = 9.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.8.sp,
+            maxLines = 1,
+            softWrap = false
+        )
+        Text(
+            text = value,
+            color = valueColor,
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            softWrap = false
+        )
+    }
+}
+

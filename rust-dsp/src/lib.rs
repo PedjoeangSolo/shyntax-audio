@@ -41,7 +41,7 @@ pub mod stereo;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 
-use jni::objects::{JByteBuffer, JIntArray, JObject};
+use jni::objects::{JByteBuffer, JFloatArray, JIntArray, JObject};
 use jni::sys::{jboolean, jfloat, jint, jlong, JNI_FALSE};
 use jni::JNIEnv;
 
@@ -51,7 +51,7 @@ use crate::engine::{
     STATUS_INVALID_HANDLE, STATUS_INVALID_SAMPLE_COUNT, STATUS_INVALID_SNAPSHOT,
     STATUS_NOT_DIRECT_BUFFER, STATUS_NULL_BUFFER, STATUS_OK,
 };
-use crate::meter::METER_V1_BYTE_SIZE;
+use crate::meter::{METER_V1_BYTE_SIZE, STUDIO_METER_LEN};
 use crate::params::SNAPSHOT_V2_BYTE_SIZE;
 use crate::pro_ext::PRO_EXT_BYTE_SIZE;
 use crate::resampler::{Resampler, ResamplerQuality};
@@ -866,6 +866,36 @@ pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeApplyProExtens
         };
         unsafe {
             apply_pro_extension_handle_raw_bytes(handle, ptr as *const u8, capacity_bytes, byte_length)
+        }
+    }))
+    .unwrap_or(STATUS_INTERNAL_PANIC)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeReadStudioMeter<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    out_values: JFloatArray<'local>,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(engine_ptr) = handle_to_ptr(handle) else {
+            return STATUS_INVALID_HANDLE;
+        };
+        if out_values.is_null() {
+            return STATUS_NULL_BUFFER;
+        }
+        let len = match env.get_array_length(&out_values) {
+            Ok(n) => n as usize,
+            Err(_) => return STATUS_BUFFER_TOO_SMALL,
+        };
+        if len < STUDIO_METER_LEN {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        let values = unsafe { (&*engine_ptr).studio_meter_snapshot().to_f32_array() };
+        match env.set_float_array_region(&out_values, 0, &values) {
+            Ok(()) => STATUS_OK,
+            Err(_) => STATUS_INTERNAL_PANIC,
         }
     }))
     .unwrap_or(STATUS_INTERNAL_PANIC)

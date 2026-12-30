@@ -148,6 +148,286 @@ fn linear_to_dbfs(linear: f32) -> f32 {
     }
 }
 
+use crate::biquad::{BiquadCoeffs, BiquadState, FilterType};
+
+/// Number of `f32` telemetry values exported by [`StudioMeterSnapshot::to_f32_array`].
+pub const STUDIO_METER_LEN: usize = 8;
+/// Floor for LUFS loudness readouts.
+pub const MIN_LUFS: f32 = -70.0;
+const STUDIO_MAX_CH: usize = 8;
+const LUFS_BLOCK_COUNT: usize = 30; // 30 × 100 ms = 3.0 s Short-Term window
+const LUFS_MOMENTARY_BLOCKS: usize = 4; // 4 × 100 ms = 400 ms Momentary window
+
+/// Real-time studio loudness & dynamics readout (8 × `f32`, shared with Kotlin `StudioMeterState`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StudioMeterSnapshot {
+    pub true_peak_dbtp: f32,
+    pub lufs_short_term: f32,
+    pub lufs_momentary: f32,
+    pub mb_gr_bass_db: f32,
+    pub mb_gr_mid_db: f32,
+    pub mb_gr_treble_db: f32,
+    pub limiter_gr_db: f32,
+    pub fine_volume_db: f32,
+}
+
+impl Default for StudioMeterSnapshot {
+    fn default() -> Self {
+        Self {
+            true_peak_dbtp: MIN_DBFS,
+            lufs_short_term: MIN_LUFS,
+            lufs_momentary: MIN_LUFS,
+            mb_gr_bass_db: 0.0,
+            mb_gr_mid_db: 0.0,
+            mb_gr_treble_db: 0.0,
+            limiter_gr_db: 0.0,
+            fine_volume_db: 0.0,
+        }
+    }
+}
+
+impl StudioMeterSnapshot {
+    #[inline]
+    pub fn to_f32_array(self) -> [f32; STUDIO_METER_LEN] {
+        [
+            self.true_peak_dbtp,
+            self.lufs_short_term,
+            self.lufs_momentary,
+            self.mb_gr_bass_db,
+            self.mb_gr_mid_db,
+            self.mb_gr_treble_db,
+            self.limiter_gr_db,
+            self.fine_volume_db,
+        ]
+    }
+}
+
+/// Zero-allocation ITU-R BS.1770-4 style studio meter:
+/// - **True Peak (dBTP)**: 4× oversampled Catmull-Rom cubic inter-sample peak detector with gentle decay.
+/// - **LUFS Short-Term (3.0 s) & Momentary (400 ms)**: K-weighted (pre-shelf + RLB HPF) sliding 100 ms blocks.
+/// - **Multiband GR** (`[Bass, Mid, Treble]` in dB `<= 0`) + **Limiter GR (dB `<= 0`)**.
+#[derive(Debug, Clone)]
+pub struct StudioMeter {
+    sample_rate: u32,
+    k_shelf_coeffs: BiquadCoeffs,
+    k_rlb_coeffs: BiquadCoeffs,
+    k_shelf_states: [BiquadState; STUDIO_MAX_CH],
+    k_rlb_states: [BiquadState; STUDIO_MAX_CH],
+    /// Last 8 samples per channel `[x[n-7]..x[n]]` for 8-tap 4× windowed-sinc True Peak.
+    tp_hist: [[f64; 8]; STUDIO_MAX_CH],
+    tp_decay_per_frame: f64,
+    true_peak_lin: f64,
+    block_frames_target: usize,
+    block_frames_accum: usize,
+    block_energy_accum: f64,
+    blocks: [f64; LUFS_BLOCK_COUNT],
+    block_cursor: usize,
+    blocks_filled: usize,
+    mb_gr_db: [f32; 3],
+    limiter_gr_db: f32,
+    fine_volume_db: f32,
+}
+
+impl StudioMeter {
+    pub fn new(sample_rate: u32) -> Self {
+        let fs = sample_rate.max(8_000);
+        // ITU-R BS.1770-4 K-weighting: Stage 1 High-Shelf (+4.0 dB @ 1681.97 Hz, Q 0.707175),
+        // Stage 2 RLB High-Pass (38.135 Hz, Q 0.500327).
+        let k_shelf_coeffs =
+            BiquadCoeffs::design(FilterType::HighShelf, fs, 1_681.974_5, 0.707_175, 4.0);
+        let k_rlb_coeffs = BiquadCoeffs::design(FilterType::HighPass, fs, 38.135_47, 0.500_327, 0.0);
+        // Peak display decay: ~14 dB/s so UI shows readable True Peak peaks without freezing forever.
+        let tp_decay_per_frame = (-1.6 / (fs as f64)).exp();
+        let block_frames_target = ((fs as usize) / 10).max(1); // 100 ms blocks
+        Self {
+            sample_rate: fs,
+            k_shelf_coeffs,
+            k_rlb_coeffs,
+            k_shelf_states: [BiquadState::default(); STUDIO_MAX_CH],
+            k_rlb_states: [BiquadState::default(); STUDIO_MAX_CH],
+            tp_hist: [[0.0; 8]; STUDIO_MAX_CH],
+            tp_decay_per_frame,
+            true_peak_lin: 0.0,
+            block_frames_target,
+            block_frames_accum: 0,
+            block_energy_accum: 0.0,
+            blocks: [0.0; LUFS_BLOCK_COUNT],
+            block_cursor: 0,
+            blocks_filled: 0,
+            mb_gr_db: [0.0; 3],
+            limiter_gr_db: 0.0,
+            fine_volume_db: 0.0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        for s in &mut self.k_shelf_states {
+            s.reset();
+        }
+        for s in &mut self.k_rlb_states {
+            s.reset();
+        }
+        self.tp_hist = [[0.0; 8]; STUDIO_MAX_CH];
+        self.true_peak_lin = 0.0;
+        self.block_frames_accum = 0;
+        self.block_energy_accum = 0.0;
+        self.blocks = [0.0; LUFS_BLOCK_COUNT];
+        self.block_cursor = 0;
+        self.blocks_filled = 0;
+        self.mb_gr_db = [0.0; 3];
+        self.limiter_gr_db = 0.0;
+    }
+
+    #[inline]
+    pub fn observe_frame(
+        &mut self,
+        frame: &[f32],
+        mb_gr_db: [f32; 3],
+        limiter_gain: f32,
+        fine_volume_db: f32,
+    ) {
+        let ch_count = frame.len().min(STUDIO_MAX_CH);
+        if ch_count == 0 {
+            return;
+        }
+        self.true_peak_lin *= self.tp_decay_per_frame;
+
+        let mut frame_k_energy = 0.0_f64;
+        for ch in 0..ch_count {
+            let raw = frame[ch];
+            let x = if raw.is_finite() { raw as f64 } else { 0.0 };
+            // 8-tap 4× polyphase windowed-sinc inter-sample True Peak estimation
+            let h = &mut self.tp_hist[ch];
+            h.copy_within(1..8, 0);
+            h[7] = x;
+
+            let mut ch_peak = h[3].abs().max(h[4].abs());
+            let s25 = dot8(h, &TP_PHASE_25).abs();
+            let s50 = dot8(h, &TP_PHASE_50).abs();
+            let s75 = dot8(h, &TP_PHASE_75).abs();
+            ch_peak = ch_peak.max(s25).max(s50).max(s75);
+            if ch_peak > self.true_peak_lin {
+                self.true_peak_lin = ch_peak;
+            }
+
+            // K-weighting cascade for LUFS (ITU-R BS.1770-4 channel weight = 1.0 for L/R/C)
+            let kw1 = self.k_shelf_states[ch].process_sample(&self.k_shelf_coeffs, x);
+            let kw2 = self.k_rlb_states[ch].process_sample(&self.k_rlb_coeffs, kw1);
+            frame_k_energy += kw2 * kw2;
+        }
+
+        // Accumulate into 100 ms energy blocks
+        self.block_energy_accum += frame_k_energy;
+        self.block_frames_accum += 1;
+        if self.block_frames_accum >= self.block_frames_target {
+            let mean_sq = self.block_energy_accum / (self.block_frames_accum as f64);
+            self.blocks[self.block_cursor] = mean_sq;
+            self.block_cursor = (self.block_cursor + 1) % LUFS_BLOCK_COUNT;
+            if self.blocks_filled < LUFS_BLOCK_COUNT {
+                self.blocks_filled += 1;
+            }
+            self.block_energy_accum = 0.0;
+            self.block_frames_accum = 0;
+        }
+
+        // Smooth GR display with fast attack & readable release (~180 ms)
+        let gr_rel = (-1.0 / (self.sample_rate as f64 * 0.180)).exp() as f32;
+        for i in 0..3 {
+            let target = if mb_gr_db[i].is_finite() {
+                mb_gr_db[i].min(0.0)
+            } else {
+                0.0
+            };
+            self.mb_gr_db[i] = if target < self.mb_gr_db[i] {
+                target
+            } else {
+                self.mb_gr_db[i] * gr_rel + target * (1.0 - gr_rel)
+            };
+        }
+        let lim_db = if limiter_gain.is_finite() && limiter_gain > 1.0e-6 && limiter_gain < 1.0 {
+            20.0 * limiter_gain.log10()
+        } else {
+            0.0
+        };
+        self.limiter_gr_db = if lim_db < self.limiter_gr_db {
+            lim_db
+        } else {
+            self.limiter_gr_db * gr_rel + lim_db * (1.0 - gr_rel)
+        };
+        self.fine_volume_db = if fine_volume_db.is_finite() {
+            fine_volume_db.clamp(-60.0, 0.0)
+        } else {
+            0.0
+        };
+    }
+
+    pub fn snapshot(&self) -> StudioMeterSnapshot {
+        let lufs_short_term = self.compute_lufs(LUFS_BLOCK_COUNT);
+        let lufs_momentary = self.compute_lufs(LUFS_MOMENTARY_BLOCKS);
+        let true_peak_dbtp = if self.true_peak_lin > 0.0 && self.true_peak_lin.is_finite() {
+            (20.0 * (self.true_peak_lin as f32).log10()).clamp(MIN_DBFS, 12.0)
+        } else {
+            MIN_DBFS
+        };
+        StudioMeterSnapshot {
+            true_peak_dbtp,
+            lufs_short_term,
+            lufs_momentary,
+            mb_gr_bass_db: self.mb_gr_db[0],
+            mb_gr_mid_db: self.mb_gr_db[1],
+            mb_gr_treble_db: self.mb_gr_db[2],
+            limiter_gr_db: self.limiter_gr_db,
+            fine_volume_db: self.fine_volume_db,
+        }
+    }
+
+    fn compute_lufs(&self, window_blocks: usize) -> f32 {
+        let count = self.blocks_filled.min(window_blocks);
+        if count == 0 {
+            if self.block_frames_accum > 0 && self.block_energy_accum > 1.0e-15 {
+                let mean = self.block_energy_accum / (self.block_frames_accum as f64);
+                return ((-0.691 + 10.0 * mean.log10()) as f32).clamp(MIN_LUFS, 0.0);
+            }
+            return MIN_LUFS;
+        }
+        let mut sum = 0.0_f64;
+        for k in 0..count {
+            let idx = (self.block_cursor + LUFS_BLOCK_COUNT - 1 - k) % LUFS_BLOCK_COUNT;
+            sum += self.blocks[idx];
+        }
+        let mean = sum / (count as f64);
+        if mean <= 1.0e-15 {
+            MIN_LUFS
+        } else {
+            ((-0.691 + 10.0 * mean.log10()) as f32).clamp(MIN_LUFS, 0.0)
+        }
+    }
+}
+
+// 8-tap Hann-windowed sinc polyphase kernels (normalized to unit DC gain) at t = 0.25, 0.50, 0.75
+// between h[3] and h[4] (equivalent to ITU-R BS.1770-4 4× True Peak oversampling).
+const TP_PHASE_25: [f64; 8] = [
+    -0.002_321, 0.023_333, -0.097_956, 0.892_688, 0.256_428, -0.088_031, 0.018_398, -0.002_539,
+];
+const TP_PHASE_50: [f64; 8] = [
+    -0.003_225, 0.030_679, -0.144_236, 0.616_782, 0.616_782, -0.144_236, 0.030_679, -0.003_225,
+];
+const TP_PHASE_75: [f64; 8] = [
+    -0.002_539, 0.018_398, -0.088_031, 0.256_428, 0.892_688, -0.097_956, 0.023_333, -0.002_321,
+];
+
+#[inline]
+fn dot8(h: &[f64; 8], k: &[f64; 8]) -> f64 {
+    h[0] * k[0]
+        + h[1] * k[1]
+        + h[2] * k[2]
+        + h[3] * k[3]
+        + h[4] * k[4]
+        + h[5] * k[5]
+        + h[6] * k[6]
+        + h[7] * k[7]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,5 +463,45 @@ mod tests {
         assert_eq!(cleared.sample_count, 0);
         assert_eq!(cleared.clipping_samples, 0);
         assert_eq!(cleared.limiter_min_gain, 1.0);
+    }
+
+    #[test]
+    fn studio_meter_detects_intersample_true_peak_and_calibrated_1khz_lufs() {
+        // 1. Inter-sample true peak: Fs/4 cosine shifted by pi/4 has sample peaks = 0.7071 (-3.01 dBFS)
+        //    but true analog peak = 1.0 (0.0 dBTP)!
+        let mut sm = StudioMeter::new(48_000);
+        for n in 0..4_800 {
+            let s = (2.0 * PI * 12_000.0 * (n as f64) / 48_000.0 + PI / 4.0).sin() as f32;
+            sm.observe_frame(&[s, s], [-4.5, -1.0, 0.0], 0.89125, -6.0);
+        }
+        let tp_snap = sm.snapshot();
+        assert!(
+            tp_snap.true_peak_dbtp > -1.0,
+            "4x cubic True Peak should exceed -3 dBFS sample peak (got {} dBTP)",
+            tp_snap.true_peak_dbtp
+        );
+        assert!(tp_snap.mb_gr_bass_db <= -4.0);
+        assert!(tp_snap.limiter_gr_db < -0.8);
+        assert!((tp_snap.fine_volume_db - (-6.0)).abs() < 1e-4);
+
+        // 2. ITU-R BS.1770-4 stereo 1 kHz sine @ 0 dBFS: each channel RMS^2 = 0.5 -> sum = 1.0 -> ~ -0.691 LUFS
+        //    (plus small +~0.6 dB from K-weighting pre-shelf at 1 kHz -> ~ 0..-1.5 LUFS);
+        //    at -20 dBFS amplitude (0.1), expect ~ -20 LUFS within ±1.5 LU.
+        sm.reset();
+        let amp = 0.1_f32;
+        for n in 0..48_000 {
+            let s = amp * ((2.0 * PI * 1_000.0 * (n as f64) / 48_000.0).sin() as f32);
+            sm.observe_frame(&[s, s], [0.0; 3], 1.0, 0.0);
+        }
+        let lufs_snap = sm.snapshot();
+        assert!(
+            lufs_snap.lufs_short_term > -22.0 && lufs_snap.lufs_short_term < -18.5,
+            "Stereo 1 kHz @ -20 dBFS should measure near -20 LUFS, got {}",
+            lufs_snap.lufs_short_term
+        );
+        assert!(
+            (lufs_snap.lufs_momentary - lufs_snap.lufs_short_term).abs() < 0.5,
+            "Steady sine momentary & short-term LUFS should match"
+        );
     }
 }

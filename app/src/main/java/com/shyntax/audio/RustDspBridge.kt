@@ -379,6 +379,8 @@ internal interface RustDspBackend {
         RustDspBridge.STATUS_OK
     fun applySnapshot(handle: Long, snapshot: ByteBuffer, byteLength: Int): Int
     fun readMeter(handle: Long, outBuffer: ByteBuffer, byteLength: Int): Int
+    fun readStudioMeter(handle: Long, outValues: FloatArray): Int =
+        RustDspBridge.STATUS_NATIVE_UNAVAILABLE
     fun resetMeter(handle: Long): Int
     fun resetState(handle: Long): Int
     fun process(handle: Long, buffer: ByteBuffer, sampleCount: Int): Int
@@ -583,6 +585,26 @@ class RustDspEngine internal constructor(
             }
             if (status == RustDspBridge.STATUS_OK) {
                 RustDspSnapshotCodec.decodeMeter(meterBuffer)
+            } else {
+                null
+            }
+        }
+    }
+
+    /**
+     * Reads live studio telemetry (True Peak dBTP, LUFS-S, LUFS-M, Multiband GR x3, Limiter GR,
+     * Fine Volume dB) into caller-provided [scratch] (`size >= 8`) without allocating on hot paths.
+     */
+    fun readStudioMeter(scratch: FloatArray): StudioMeterSnapshot? {
+        if (scratch.size < StudioMeterSnapshot.FLOAT_COUNT) return null
+        return withPinnedHandle(null) { handle ->
+            val status = try {
+                backend.readStudioMeter(handle, scratch)
+            } catch (_: LinkageError) {
+                RustDspBridge.STATUS_NATIVE_UNAVAILABLE
+            }
+            if (status == RustDspBridge.STATUS_OK) {
+                StudioMeterSnapshot.fromFloatArray(scratch)
             } else {
                 null
             }
@@ -1019,6 +1041,9 @@ object RustDspBridge {
         override fun readMeter(handle: Long, outBuffer: ByteBuffer, byteLength: Int): Int =
             nativeReadMeter(handle, outBuffer, byteLength)
 
+        override fun readStudioMeter(handle: Long, outValues: FloatArray): Int =
+            nativeReadStudioMeter(handle, outValues)
+
         override fun resetMeter(handle: Long): Int =
             nativeResetMeter(handle)
 
@@ -1247,6 +1272,7 @@ object RustDspBridge {
     private external fun nativeApplyProExtension(handle: Long, payload: ByteBuffer, byteLength: Int): Int
     private external fun nativeApplySnapshot(handle: Long, snapshot: ByteBuffer, byteLength: Int): Int
     private external fun nativeReadMeter(handle: Long, outBuffer: ByteBuffer, byteLength: Int): Int
+    private external fun nativeReadStudioMeter(handle: Long, outValues: FloatArray): Int
     private external fun nativeResetMeter(handle: Long): Int
     private external fun nativeResetState(handle: Long): Int
     private external fun nativeProcess(handle: Long, buffer: ByteBuffer, sampleCount: Int): Int

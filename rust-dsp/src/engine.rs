@@ -51,7 +51,7 @@ use std::f64::consts::SQRT_2;
 use crate::biquad::{is_representable_frequency, BiquadCoeffs, BiquadState, FilterType};
 use crate::limiter::PeakLimiter;
 use crate::loudness::DynamicLoudness;
-use crate::meter::{MeterSnapshot, PostDspMeter};
+use crate::meter::{MeterSnapshot, PostDspMeter, StudioMeter, StudioMeterSnapshot};
 use crate::multiband::{MultibandCompressor, MULTIBAND_BAND_COUNT};
 use crate::oversample::Oversampler2x;
 use crate::params::{
@@ -60,7 +60,8 @@ use crate::params::{
     PARAMETRIC_BAND_COUNT,
 };
 use crate::pro_ext::{
-    ProDspExtension, ProParametricBand, DEFAULT_PRO_PEQ_FREQS_HZ, PRO_PARAMETRIC_BAND_COUNT,
+    MsMonitorMode, ProDspExtension, ProParametricBand, DEFAULT_PRO_PEQ_FREQS_HZ,
+    PRO_PARAMETRIC_BAND_COUNT,
 };
 use crate::reverb::StereoReverb;
 use crate::stereo::StereoProcessor;
@@ -885,9 +886,11 @@ pub struct DspEngine {
     reverb: StereoReverb,
     stereo: StereoProcessor,
     limiter: PeakLimiter,
+    fine_volume_linear: OnePoleSmoother,
     dither_bits: u8,
     dither_rng: u32,
     meter: PostDspMeter,
+    studio_meter: StudioMeter,
 }
 
 impl DspEngine {
@@ -952,9 +955,11 @@ impl DspEngine {
             reverb: StereoReverb::new(fs),
             stereo: StereoProcessor::new(fs),
             limiter: PeakLimiter::new(fs),
+            fine_volume_linear: OnePoleSmoother::new(1.0, fs, LINEAR_SNAP_EPS),
             dither_bits: 0,
             dither_rng: 0x6D2B_79F5,
             meter: PostDspMeter::new(),
+            studio_meter: StudioMeter::new(fs),
         })
     }
 
@@ -1087,6 +1092,14 @@ impl DspEngine {
             self.effective_oversample = next_oversample;
             self.sync_core_sample_rate();
         }
+        let fv_target = if !ext.fine_volume_enabled || ext.fine_volume_db >= -1.0e-5 {
+            1.0
+        } else if ext.fine_volume_db <= -59.95 {
+            0.0
+        } else {
+            10.0_f64.powf((ext.fine_volume_db as f64) / 20.0)
+        };
+        self.fine_volume_linear.set_target(fv_target);
         self.stereo.set_crossfeed_preset(ext.crossfeed_preset);
         self.multiband.apply_params(ext.multiband);
         self.sync_parametric_banks();
@@ -1231,10 +1244,17 @@ impl DspEngine {
         self.meter.snapshot()
     }
 
+    /// Returns a real-time studio meter snapshot (True Peak dBTP, LUFS-S/M, Multiband GR, Limiter GR, Fine Vol dB).
+    #[inline]
+    pub fn studio_meter_snapshot(&self) -> StudioMeterSnapshot {
+        self.studio_meter.snapshot()
+    }
+
     /// Resets post-DSP meter accumulators to zero/silent state.
     #[inline]
     pub fn reset_meter(&mut self) -> i32 {
         self.meter.reset();
+        self.studio_meter.reset();
         STATUS_OK
     }
 
@@ -1244,6 +1264,7 @@ impl DspEngine {
     pub fn reset_state(&mut self) -> i32 {
         let core_fs = self.core_sample_rate();
         self.preamp_linear.snap_to_target();
+        self.fine_volume_linear.snap_to_target();
         for band in &mut self.graphic31 {
             band.reset_and_snap(core_fs);
         }
@@ -1270,7 +1291,25 @@ impl DspEngine {
         self.stereo.snap_to_targets();
         self.limiter.reset();
         self.meter.reset();
+        self.studio_meter.reset();
         STATUS_OK
+    }
+
+    #[inline]
+    fn has_channel_or_fine_volume_active(&self) -> bool {
+        let ch_tools = (self.channels == 2 && (self.pro_ext.swap_lr || self.pro_ext.ms_monitor_mode != MsMonitorMode::Normal))
+            || self.pro_ext.invert_l
+            || (self.channels >= 2 && self.pro_ext.invert_r);
+        ch_tools || self.pro_ext.fine_volume_enabled || !self.fine_volume_linear.is_settled_at(1.0)
+    }
+
+    #[inline]
+    fn effective_fine_volume_db(&self) -> f32 {
+        if self.pro_ext.fine_volume_enabled {
+            self.pro_ext.fine_volume_db.clamp(-60.0, 0.0)
+        } else {
+            0.0
+        }
     }
 
     #[inline]
@@ -1298,6 +1337,7 @@ impl DspEngine {
             || !self.reverb.is_settled_neutral()
             || self.limiter.is_enabled()
             || self.dither_bits != 0
+            || self.has_channel_or_fine_volume_active()
         {
             return false;
         }
@@ -1438,7 +1478,8 @@ impl DspEngine {
             || self.effective_oversample
             || self.multiband.is_enabled()
             || self.pro_ext.pro_peq_enabled
-            || self.pro_parametric.iter().any(|b| !b.is_bypassed());
+            || self.pro_parametric.iter().any(|b| !b.is_bypassed())
+            || self.has_channel_or_fine_volume_active();
 
         if !use_pro_path {
             // Fast Stage 3 f32 inter-stage path (0% overhead when Pro DSP features are off).
@@ -1535,11 +1576,12 @@ impl DspEngine {
             }
 
             self.meter.observe_frame(frame, limiter_gain);
+            self.studio_meter.observe_frame(frame, [0.0; 3], limiter_gain, 0.0);
             return;
         }
 
         // Pro DSP pipeline (full f64 internal precision, optional 2x oversampling,
-        // 10-band cascaded PEQ, 3-band LR4 multiband compressor).
+        // 10-band cascaded PEQ, 3-band LR4 multiband compressor, phase/M-S tools, fine volume).
         let channels = frame.len().min(MAX_CHANNELS_USIZE);
         let quantize_f32 = !self.pro_ext.float64_internal;
         let mut f64_buf = [0.0_f64; MAX_CHANNELS_USIZE];
@@ -1597,8 +1639,43 @@ impl DspEngine {
             }
         }
 
+        // 7b. Channel & Phase Utilities (Swap L/R, Invert Phase L/R, Mid/Side Solo).
+        if channels == 2 && self.pro_ext.swap_lr {
+            work.swap(0, 1);
+        }
+        if self.pro_ext.invert_l && channels >= 1 {
+            work[0] = -work[0];
+        }
+        if self.pro_ext.invert_r && channels >= 2 {
+            work[1] = -work[1];
+        }
+        if channels == 2 {
+            match self.pro_ext.ms_monitor_mode {
+                MsMonitorMode::Normal => {}
+                MsMonitorMode::MidOnly => {
+                    let m = 0.5 * (work[0] + work[1]);
+                    work[0] = m;
+                    work[1] = m;
+                }
+                MsMonitorMode::SideOnly => {
+                    let s = 0.5 * (work[0] - work[1]);
+                    work[0] = s;
+                    work[1] = s;
+                }
+            }
+        }
+
         // 8. Linked-channel peak limiter at output sample rate (guarantees strict ceiling).
         let limiter_gain = self.limiter.process_frame_f64(work);
+
+        // 8b. Fine Volume IEM attenuation (100-step logarithmic f64, post-limiter & pre-dither).
+        self.fine_volume_linear.advance();
+        let fv_lin = self.fine_volume_linear.current;
+        if fv_lin != 1.0 {
+            for sample in work.iter_mut() {
+                *sample *= fv_lin;
+            }
+        }
 
         // 9. TPDF Dither in f64 before single final cast to f32.
         if self.dither_bits != 0 {
@@ -1618,8 +1695,15 @@ impl DspEngine {
             frame[ch] = work[ch] as f32;
         }
 
-        // 10. Post-DSP meter.
+        // 10. Post-DSP meter + Studio Meter (True Peak dBTP, LUFS-S/M, Multiband GR).
+        let mb_gr = if self.multiband.is_enabled() {
+            self.multiband.last_gain_reduction_db()
+        } else {
+            [0.0; 3]
+        };
+        let fv_db = self.effective_fine_volume_db();
         self.meter.observe_frame(frame, limiter_gain);
+        self.studio_meter.observe_frame(frame, mb_gr, limiter_gain, fv_db);
     }
 
     /// Processes interleaved Float32 samples in-place.
@@ -1642,8 +1726,12 @@ impl DspEngine {
             return STATUS_OK;
         }
         if self.is_settled_neutral() {
-            for &sample in samples.iter() {
-                self.meter.observe_sample(sample);
+            let channels = self.channels;
+            for frame in samples.chunks_exact(channels) {
+                for &sample in frame {
+                    self.meter.observe_sample(sample);
+                }
+                self.studio_meter.observe_frame(frame, [0.0; 3], 1.0, 0.0);
             }
             return STATUS_OK;
         }
@@ -1673,9 +1761,23 @@ impl DspEngine {
             return STATUS_OK;
         }
         if self.is_settled_neutral() {
-            for chunk in bytes.chunks_exact(4) {
-                let sample = f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                self.meter.observe_sample(sample);
+            let channels = self.channels;
+            let frame_bytes = channels * 4;
+            let mut frame = [0.0_f32; MAX_CHANNELS_USIZE];
+            for raw_frame in bytes.chunks_exact(frame_bytes) {
+                for ch in 0..channels {
+                    let off = ch * 4;
+                    let sample = f32::from_ne_bytes([
+                        raw_frame[off],
+                        raw_frame[off + 1],
+                        raw_frame[off + 2],
+                        raw_frame[off + 3],
+                    ]);
+                    self.meter.observe_sample(sample);
+                    frame[ch] = sample;
+                }
+                self.studio_meter
+                    .observe_frame(&frame[..channels], [0.0; 3], 1.0, 0.0);
             }
             return STATUS_OK;
         }
@@ -3316,5 +3418,78 @@ mod tests {
         }
         // Signals match audibly (< -100 dB) yet measurably differ in the LSB due to true f64 inter-stage accumulation!
         assert!(max_diff > 0.0 && max_diff < 1.0e-4, "Expected subtle f64 vs f32 LSB difference, got {max_diff:e}");
+    }
+
+    #[test]
+    fn channel_phase_ms_utilities_work_accurately_in_engine() {
+        let mut engine = DspEngine::create(48_000, 2).unwrap();
+
+        // 1. Swap L <-> R
+        let mut ext = ProDspExtension::default();
+        ext.swap_lr = true;
+        assert_eq!(engine.apply_pro_extension(&ext), STATUS_OK);
+        let mut buf = [0.6_f32, -0.2_f32, 0.4, 0.1];
+        assert_eq!(engine.process(&mut buf), STATUS_OK);
+        assert!((buf[0] - (-0.2)).abs() < 1e-6 && (buf[1] - 0.6).abs() < 1e-6);
+
+        // 2. Invert Phase L only
+        ext = ProDspExtension::default();
+        ext.invert_l = true;
+        assert_eq!(engine.apply_pro_extension(&ext), STATUS_OK);
+        let mut buf2 = [0.5_f32, 0.25_f32];
+        assert_eq!(engine.process(&mut buf2), STATUS_OK);
+        assert!((buf2[0] - (-0.5)).abs() < 1e-6 && (buf2[1] - 0.25).abs() < 1e-6);
+
+        // 3. Mid Solo: M = 0.5*(L + R) on both channels
+        ext = ProDspExtension::default();
+        ext.ms_monitor_mode = MsMonitorMode::MidOnly;
+        assert_eq!(engine.apply_pro_extension(&ext), STATUS_OK);
+        let mut buf3 = [0.8_f32, 0.2_f32];
+        assert_eq!(engine.process(&mut buf3), STATUS_OK);
+        assert!((buf3[0] - 0.5).abs() < 1e-6 && (buf3[1] - 0.5).abs() < 1e-6);
+
+        // 4. Side Solo: S = 0.5*(L - R) on both channels (pure mono cancels to 0)
+        ext = ProDspExtension::default();
+        ext.ms_monitor_mode = MsMonitorMode::SideOnly;
+        assert_eq!(engine.apply_pro_extension(&ext), STATUS_OK);
+        let mut buf4 = [0.8_f32, 0.2_f32, 0.5, 0.5];
+        assert_eq!(engine.process(&mut buf4), STATUS_OK);
+        assert!((buf4[0] - 0.3).abs() < 1e-6 && (buf4[1] - 0.3).abs() < 1e-6);
+        assert!(buf4[2].abs() < 1e-6 && buf4[3].abs() < 1e-6);
+    }
+
+    #[test]
+    fn fine_volume_iem_attenuates_smoothly_and_studio_meter_reports_dbtp_lufs_and_gr() {
+        let fs = 48_000_u32;
+        let mut engine = DspEngine::create(fs as i32, 2).unwrap();
+
+        let mut ext = ProDspExtension::default();
+        ext.fine_volume_enabled = true;
+        ext.fine_volume_db = -12.0412; // ~0.25x linear
+        ext.multiband.enabled = true;
+        ext.multiband.bands[0].threshold_db = -24.0;
+        ext.multiband.bands[0].ratio = 6.0;
+        assert_eq!(engine.apply_pro_extension(&ext), STATUS_OK);
+        engine.reset_state();
+
+        let mut buf = generate_stereo_sine(fs, 80.0, 0.6, 24_000);
+        assert_eq!(engine.process(&mut buf), STATUS_OK);
+        // After -12 dB attenuation + bass multiband compression, peak should stay well below 0.25
+        let tail_peak = buf[20_000..].iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        assert!(tail_peak < 0.20 && tail_peak > 0.01, "Expected attenuated bass tail, got {tail_peak}");
+
+        let sm = engine.studio_meter_snapshot();
+        assert!(sm.true_peak_dbtp > -35.0 && sm.true_peak_dbtp < -10.0, "Unexpected dBTP: {}", sm.true_peak_dbtp);
+        assert!(sm.lufs_short_term > -55.0 && sm.lufs_short_term < -15.0, "Unexpected LUFS-S: {}", sm.lufs_short_term);
+        assert!(sm.mb_gr_bass_db < -3.0, "Expected Bass GR < -3 dB, got {}", sm.mb_gr_bass_db);
+        assert!((sm.fine_volume_db - (-12.0412)).abs() < 0.01);
+
+        // Full mute at -60 dB
+        ext.fine_volume_db = -60.0;
+        assert_eq!(engine.apply_pro_extension(&ext), STATUS_OK);
+        engine.reset_state();
+        let mut mute_buf = generate_stereo_sine(fs, 1_000.0, 0.5, 512);
+        assert_eq!(engine.process(&mut mute_buf), STATUS_OK);
+        assert!(mute_buf.iter().all(|&s| s == 0.0), "Expected exact silence at -60 dB mute");
     }
 }

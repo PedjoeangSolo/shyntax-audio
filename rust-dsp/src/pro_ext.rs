@@ -19,12 +19,43 @@ pub const PRO_FLAG_PEQ10_ENABLED: u32 = 1 << 0;
 pub const PRO_FLAG_MULTIBAND_ENABLED: u32 = 1 << 1;
 pub const PRO_FLAG_OVERSAMPLE_2X: u32 = 1 << 2;
 pub const PRO_FLAG_FLOAT64_INTERNAL: u32 = 1 << 3;
-pub const PRO_FLAGS_KNOWN_MASK: u32 =
-    PRO_FLAG_PEQ10_ENABLED | PRO_FLAG_MULTIBAND_ENABLED | PRO_FLAG_OVERSAMPLE_2X | PRO_FLAG_FLOAT64_INTERNAL;
+pub const PRO_FLAG_SWAP_LR: u32 = 1 << 4;
+pub const PRO_FLAG_INVERT_L: u32 = 1 << 5;
+pub const PRO_FLAG_INVERT_R: u32 = 1 << 6;
+pub const PRO_FLAG_FINE_VOLUME_ENABLED: u32 = 1 << 7;
+pub const PRO_FLAGS_KNOWN_MASK: u32 = PRO_FLAG_PEQ10_ENABLED
+    | PRO_FLAG_MULTIBAND_ENABLED
+    | PRO_FLAG_OVERSAMPLE_2X
+    | PRO_FLAG_FLOAT64_INTERNAL
+    | PRO_FLAG_SWAP_LR
+    | PRO_FLAG_INVERT_L
+    | PRO_FLAG_INVERT_R
+    | PRO_FLAG_FINE_VOLUME_ENABLED;
 
 pub const DEFAULT_PRO_PEQ_FREQS_HZ: [f32; PRO_PARAMETRIC_BAND_COUNT] = [
     32.0, 64.0, 125.0, 250.0, 500.0, 1_000.0, 2_000.0, 4_000.0, 8_000.0, 16_000.0,
 ];
+
+/// Mid/Side studio monitoring mode for stereo channels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum MsMonitorMode {
+    Normal = 0,
+    MidOnly = 1,
+    SideOnly = 2,
+}
+
+impl MsMonitorMode {
+    #[inline]
+    pub const fn from_u32(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(Self::Normal),
+            1 => Some(Self::MidOnly),
+            2 => Some(Self::SideOnly),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -79,6 +110,13 @@ pub struct ProDspExtension {
     pub float64_internal: bool,
     pub crossfeed_preset: CrossfeedPreset,
     pub parametric_bands: [ProParametricBand; PRO_PARAMETRIC_BAND_COUNT],
+    pub swap_lr: bool,
+    pub invert_l: bool,
+    pub invert_r: bool,
+    pub ms_monitor_mode: MsMonitorMode,
+    pub fine_volume_enabled: bool,
+    /// Precision IEM attenuation in dB (`-60.0 ..= 0.0`; `<= -59.95` acts as full mute).
+    pub fine_volume_db: f32,
 }
 
 impl Default for ProDspExtension {
@@ -92,6 +130,12 @@ impl Default for ProDspExtension {
             parametric_bands: std::array::from_fn(|i| {
                 ProParametricBand::flat(DEFAULT_PRO_PEQ_FREQS_HZ[i])
             }),
+            swap_lr: false,
+            invert_l: false,
+            invert_r: false,
+            ms_monitor_mode: MsMonitorMode::Normal,
+            fine_volume_enabled: false,
+            fine_volume_db: 0.0,
         }
     }
 }
@@ -113,6 +157,18 @@ impl ProDspExtension {
         if self.float64_internal {
             flags |= PRO_FLAG_FLOAT64_INTERNAL;
         }
+        if self.swap_lr {
+            flags |= PRO_FLAG_SWAP_LR;
+        }
+        if self.invert_l {
+            flags |= PRO_FLAG_INVERT_L;
+        }
+        if self.invert_r {
+            flags |= PRO_FLAG_INVERT_R;
+        }
+        if self.fine_volume_enabled {
+            flags |= PRO_FLAG_FINE_VOLUME_ENABLED;
+        }
         write_u32(&mut out, 4, flags);
         write_u32(&mut out, 8, self.crossfeed_preset as u32);
         write_f32(&mut out, 12, self.multiband.low_xover_hz);
@@ -133,6 +189,14 @@ impl ProDspExtension {
             write_f32(&mut out, base + 12, p.gain_db);
             write_f32(&mut out, base + 16, p.q);
         }
+        write_u32(&mut out, 280, self.ms_monitor_mode as u32);
+        let fv_db = if self.fine_volume_db == 0.0 {
+            0.0_f32
+        } else {
+            self.fine_volume_db.clamp(-60.0, 0.0)
+        };
+        write_f32(&mut out, 284, fv_db);
+        // Offset 288..291 stays reserved zero
         out
     }
 
@@ -190,6 +254,10 @@ impl ProDspExtension {
             };
         }
 
+        let ms_monitor_mode =
+            MsMonitorMode::from_u32(read_u32(bytes, 280)).ok_or(STATUS_INVALID_SNAPSHOT)?;
+        let fine_volume_db = read_f32_in(bytes, 284, -60.0, 0.0)?;
+
         Ok(Self {
             pro_peq_enabled: (flags & PRO_FLAG_PEQ10_ENABLED) != 0,
             multiband: MultibandParams {
@@ -202,6 +270,12 @@ impl ProDspExtension {
             float64_internal: (flags & PRO_FLAG_FLOAT64_INTERNAL) != 0,
             crossfeed_preset,
             parametric_bands: peq_bands,
+            swap_lr: (flags & PRO_FLAG_SWAP_LR) != 0,
+            invert_l: (flags & PRO_FLAG_INVERT_L) != 0,
+            invert_r: (flags & PRO_FLAG_INVERT_R) != 0,
+            ms_monitor_mode,
+            fine_volume_enabled: (flags & PRO_FLAG_FINE_VOLUME_ENABLED) != 0,
+            fine_volume_db,
         })
     }
 }
@@ -243,6 +317,12 @@ mod tests {
         ext.oversample_2x = true;
         ext.float64_internal = true;
         ext.crossfeed_preset = CrossfeedPreset::JanMeier;
+        ext.swap_lr = true;
+        ext.invert_l = true;
+        ext.invert_r = false;
+        ext.ms_monitor_mode = MsMonitorMode::SideOnly;
+        ext.fine_volume_enabled = true;
+        ext.fine_volume_db = -18.5;
         ext.parametric_bands[0] = ProParametricBand {
             filter_type: FilterType::HighPass,
             slope_order: 4,
@@ -262,7 +342,7 @@ mod tests {
         let decoded = ProDspExtension::from_le_bytes(&bytes).expect("valid ProDspExtension");
         assert_eq!(decoded, ext);
 
-        // Reject corrupt version & out-of-range slope
+        // Reject corrupt version, out-of-range slope, invalid M/S mode, and positive fine_volume_db
         let mut bad = bytes;
         write_u32(&mut bad, 0, 99);
         assert_eq!(ProDspExtension::from_le_bytes(&bad).unwrap_err(), STATUS_INVALID_SNAPSHOT);
@@ -270,5 +350,13 @@ mod tests {
         let mut bad_slope = bytes;
         write_u32(&mut bad_slope, 84, 5);
         assert_eq!(ProDspExtension::from_le_bytes(&bad_slope).unwrap_err(), STATUS_INVALID_SNAPSHOT);
+
+        let mut bad_ms = bytes;
+        write_u32(&mut bad_ms, 280, 9);
+        assert_eq!(ProDspExtension::from_le_bytes(&bad_ms).unwrap_err(), STATUS_INVALID_SNAPSHOT);
+
+        let mut bad_fv = bytes;
+        write_f32(&mut bad_fv, 284, 3.0);
+        assert_eq!(ProDspExtension::from_le_bytes(&bad_fv).unwrap_err(), STATUS_INVALID_SNAPSHOT);
     }
 }

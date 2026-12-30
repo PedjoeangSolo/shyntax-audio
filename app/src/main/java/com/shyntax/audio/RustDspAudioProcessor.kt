@@ -54,6 +54,8 @@ class RustDspAudioProcessor internal constructor(
     private var wasProcessingNative: Boolean = false
     private var workBuffer: ByteBuffer? = null
     private var workBufferCapacityBytes: Int = 0
+    private val studioMeterScratch = FloatArray(StudioMeterSnapshot.FLOAT_COUNT)
+    private var lastStudioMeterNs: Long = 0L
 
     internal var workBufferAllocationCount: Int = 0
         private set
@@ -195,6 +197,14 @@ class RustDspAudioProcessor internal constructor(
             return
         }
 
+        val nowNs = System.nanoTime()
+        if (nowNs - lastStudioMeterNs >= STUDIO_METER_INTERVAL_NS) {
+            lastStudioMeterNs = nowNs
+            activeEngine.readStudioMeter(studioMeterScratch)?.let { snap ->
+                StudioMeterState.publish(snap)
+            }
+        }
+
         val output = replaceOutputBuffer(remaining).order(ByteOrder.LITTLE_ENDIAN)
         if (encoding == C.ENCODING_PCM_16BIT) {
             PcmFormatConverter.float32NativeToPcm16LeBytes(work, output, sampleCount)
@@ -213,6 +223,7 @@ class RustDspAudioProcessor internal constructor(
     }
 
     override fun onFlush() {
+        lastStudioMeterNs = 0L
         val currentEngine = engine ?: return
         if (currentEngine.isClosed) return
         val status = safeResetState(currentEngine)
@@ -229,6 +240,8 @@ class RustDspAudioProcessor internal constructor(
         wasProcessingNative = false
         workBuffer = null
         workBufferCapacityBytes = 0
+        lastStudioMeterNs = 0L
+        StudioMeterState.reset()
         coordinator.onProcessorReset()
     }
 
@@ -358,6 +371,8 @@ class RustDspAudioProcessor internal constructor(
     }
 
     companion object {
+        private const val STUDIO_METER_INTERVAL_NS = 65_000_000L // ~15 Hz throttled UI studio telemetry
+
         fun isSupportedFormat(format: AudioProcessor.AudioFormat): Boolean {
             if (format.sampleRate !in RustDspBridge.MIN_SAMPLE_RATE..RustDspBridge.MAX_SAMPLE_RATE) {
                 return false

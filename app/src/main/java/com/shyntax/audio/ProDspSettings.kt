@@ -180,6 +180,22 @@ data class ProParametricBandConfig(
 }
 
 /**
+ * Mid/Side studio monitoring mode matching `MsMonitorMode` in `rust-dsp/src/pro_ext.rs`.
+ */
+enum class MsMonitorMode(
+    val code: Int,
+    val label: String
+) {
+    NORMAL(0, "Normal"),
+    MID_ONLY(1, "Mid (Mono)"),
+    SIDE_ONLY(2, "Side (L−R)");
+
+    companion object {
+        fun fromCode(code: Int): MsMonitorMode = entries.firstOrNull { it.code == code } ?: NORMAL
+    }
+}
+
+/**
  * Complete Pro DSP Extension V1 configuration synchronized lock-free to the Rust DSP engine.
  */
 data class ProDspSettings(
@@ -188,8 +204,18 @@ data class ProDspSettings(
     val oversample2x: Boolean = false,
     val float64Internal: Boolean = false,
     val crossfeedPreset: CrossfeedPreset = CrossfeedPreset.BAUER,
-    val parametricBands: List<ProParametricBandConfig> = DEFAULT_PRO_PEQ_BANDS
+    val parametricBands: List<ProParametricBandConfig> = DEFAULT_PRO_PEQ_BANDS,
+    val swapLr: Boolean = false,
+    val invertL: Boolean = false,
+    val invertR: Boolean = false,
+    val msMonitorMode: MsMonitorMode = MsMonitorMode.NORMAL,
+    val fineVolumeEnabled: Boolean = false,
+    /** Precision IEM volume step `0..100` (0 = Mute -60 dB; 1..100 = -39.6..0.0 dB in 0.4 dB/step). */
+    val fineVolumeStep: Int = FINE_VOLUME_MAX_STEP
 ) {
+    val fineVolumeDb: Float
+        get() = fineVolumeStepToDb(fineVolumeStep)
+
     fun normalized(): ProDspSettings {
         val safeBands = List(PRO_PARAMETRIC_BAND_COUNT) { i ->
             val defFreq = DEFAULT_PRO_PEQ_FREQS_HZ[i]
@@ -197,12 +223,32 @@ data class ProDspSettings(
         }
         return copy(
             multiband = multiband.normalized(),
-            parametricBands = safeBands
+            parametricBands = safeBands,
+            fineVolumeStep = fineVolumeStep.coerceIn(0, FINE_VOLUME_MAX_STEP)
         )
     }
 
     companion object {
         const val PRO_PARAMETRIC_BAND_COUNT = 10
+        const val FINE_VOLUME_MAX_STEP = 100
+        const val FINE_VOLUME_STEP_DB = 0.4f
+
+        fun fineVolumeStepToDb(step: Int): Float {
+            val clamped = step.coerceIn(0, FINE_VOLUME_MAX_STEP)
+            return when (clamped) {
+                0 -> -60f
+                FINE_VOLUME_MAX_STEP -> 0f
+                else -> -((FINE_VOLUME_MAX_STEP - clamped) * FINE_VOLUME_STEP_DB)
+            }
+        }
+
+        fun fineVolumeDbToStep(db: Float): Int {
+            if (!db.isFinite() || db >= -0.05f) return FINE_VOLUME_MAX_STEP
+            if (db <= -59.5f) return 0
+            val stepsDown = ((-db) / FINE_VOLUME_STEP_DB).let { kotlin.math.round(it).toInt() }
+            return (FINE_VOLUME_MAX_STEP - stepsDown).coerceIn(1, FINE_VOLUME_MAX_STEP)
+        }
+
         val DEFAULT_PRO_PEQ_FREQS_HZ: FloatArray = floatArrayOf(
             32f, 64f, 125f, 250f, 500f, 1000f, 2000f, 4000f, 8000f, 16000f
         )
@@ -230,6 +276,10 @@ object ProDspExtensionCodec {
     const val FLAG_MULTIBAND_ENABLED = 1 shl 1
     const val FLAG_OVERSAMPLE_2X = 1 shl 2
     const val FLAG_FLOAT64_INTERNAL = 1 shl 3
+    const val FLAG_SWAP_LR = 1 shl 4
+    const val FLAG_INVERT_L = 1 shl 5
+    const val FLAG_INVERT_R = 1 shl 6
+    const val FLAG_FINE_VOLUME_ENABLED = 1 shl 7
 
     fun encodeToByteArray(settings: ProDspSettings): ByteArray {
         val bytes = ByteArray(BYTE_SIZE)
@@ -251,6 +301,10 @@ object ProDspExtensionCodec {
         if (safe.multiband.enabled) flags = flags or FLAG_MULTIBAND_ENABLED
         if (safe.oversample2x) flags = flags or FLAG_OVERSAMPLE_2X
         if (safe.float64Internal) flags = flags or FLAG_FLOAT64_INTERNAL
+        if (safe.swapLr) flags = flags or FLAG_SWAP_LR
+        if (safe.invertL) flags = flags or FLAG_INVERT_L
+        if (safe.invertR) flags = flags or FLAG_INVERT_R
+        if (safe.fineVolumeEnabled) flags = flags or FLAG_FINE_VOLUME_ENABLED
 
         view.putInt(0, VERSION)
         view.putInt(4, flags)
@@ -278,9 +332,9 @@ object ProDspExtensionCodec {
             view.putFloat(base + 12, normZero(p.gainDb))
             view.putFloat(base + 16, p.q)
         }
-        // Reserved bytes 280..291 zeroed
-        view.putInt(280, 0)
-        view.putInt(284, 0)
+        view.putInt(280, safe.msMonitorMode.code)
+        view.putFloat(284, normZero(safe.fineVolumeDb))
+        // Reserved byte slot 288..291 zeroed
         view.putInt(288, 0)
         return true
     }
@@ -290,7 +344,14 @@ object ProDspExtensionCodec {
         val view = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
         if (view.getInt(0) != VERSION) return null
         val flags = view.getInt(4)
-        val knownMask = FLAG_PEQ10_ENABLED or FLAG_MULTIBAND_ENABLED or FLAG_OVERSAMPLE_2X or FLAG_FLOAT64_INTERNAL
+        val knownMask = FLAG_PEQ10_ENABLED or
+            FLAG_MULTIBAND_ENABLED or
+            FLAG_OVERSAMPLE_2X or
+            FLAG_FLOAT64_INTERNAL or
+            FLAG_SWAP_LR or
+            FLAG_INVERT_L or
+            FLAG_INVERT_R or
+            FLAG_FINE_VOLUME_ENABLED
         if ((flags and knownMask.inv()) != 0) return null
         val preset = CrossfeedPreset.entries.firstOrNull { it.code == view.getInt(8) } ?: return null
         val lowXover = view.getFloat(12)
@@ -330,6 +391,10 @@ object ProDspExtensionCodec {
             peqList[i] = ProParametricBandConfig(ft, slope, freq, gain, q)
         }
 
+        val msMode = MsMonitorMode.entries.firstOrNull { it.code == view.getInt(280) } ?: return null
+        val fineVolDb = view.getFloat(284)
+        if (!fineVolDb.isFinite() || fineVolDb !in -60f..0f) return null
+
         return ProDspSettings(
             proPeqEnabled = (flags and FLAG_PEQ10_ENABLED) != 0,
             multiband = MultibandConfig(
@@ -343,7 +408,13 @@ object ProDspExtensionCodec {
             oversample2x = (flags and FLAG_OVERSAMPLE_2X) != 0,
             float64Internal = (flags and FLAG_FLOAT64_INTERNAL) != 0,
             crossfeedPreset = preset,
-            parametricBands = peqList
+            parametricBands = peqList,
+            swapLr = (flags and FLAG_SWAP_LR) != 0,
+            invertL = (flags and FLAG_INVERT_L) != 0,
+            invertR = (flags and FLAG_INVERT_R) != 0,
+            msMonitorMode = msMode,
+            fineVolumeEnabled = (flags and FLAG_FINE_VOLUME_ENABLED) != 0,
+            fineVolumeStep = ProDspSettings.fineVolumeDbToStep(fineVolDb)
         )
     }
 
@@ -378,6 +449,12 @@ object ProDspSettingsStore {
             .put("oversample2x", safe.oversample2x)
             .put("float64Internal", safe.float64Internal)
             .put("crossfeedPreset", safe.crossfeedPreset.code)
+            .put("swapLr", safe.swapLr)
+            .put("invertL", safe.invertL)
+            .put("invertR", safe.invertR)
+            .put("msMonitorMode", safe.msMonitorMode.code)
+            .put("fineVolumeEnabled", safe.fineVolumeEnabled)
+            .put("fineVolumeStep", safe.fineVolumeStep)
         val mb = JSONObject()
             .put("enabled", safe.multiband.enabled)
             .put("lowXoverHz", safe.multiband.lowXoverHz.toDouble())
@@ -459,9 +536,89 @@ object ProDspSettingsStore {
             oversample2x = root.optBoolean("oversample2x", false),
             float64Internal = root.optBoolean("float64Internal", false),
             crossfeedPreset = CrossfeedPreset.fromCode(root.optInt("crossfeedPreset", 0)),
-            parametricBands = peqBands
+            parametricBands = peqBands,
+            swapLr = root.optBoolean("swapLr", false),
+            invertL = root.optBoolean("invertL", false),
+            invertR = root.optBoolean("invertR", false),
+            msMonitorMode = MsMonitorMode.fromCode(root.optInt("msMonitorMode", 0)),
+            fineVolumeEnabled = root.optBoolean("fineVolumeEnabled", false),
+            fineVolumeStep = root.optInt("fineVolumeStep", ProDspSettings.FINE_VOLUME_MAX_STEP)
         ).normalized()
     }.getOrNull()
+}
+
+/**
+ * Real-time studio loudness & dynamics readout streamed from Rust DSP (`nativeReadStudioMeter`).
+ */
+data class StudioMeterSnapshot(
+    val truePeakDbtp: Float = -120f,
+    val lufsShortTerm: Float = -70f,
+    val lufsMomentary: Float = -70f,
+    val mbGrBassDb: Float = 0f,
+    val mbGrMidDb: Float = 0f,
+    val mbGrTrebleDb: Float = 0f,
+    val limiterGrDb: Float = 0f,
+    val fineVolumeDb: Float = 0f,
+    val hasSignal: Boolean = false
+) {
+    companion object {
+        const val FLOAT_COUNT = 8
+        val SILENT = StudioMeterSnapshot()
+
+        fun fromFloatArray(values: FloatArray): StudioMeterSnapshot {
+            if (values.size < FLOAT_COUNT) return SILENT
+            val tp = if (values[0].isFinite()) values[0].coerceIn(-120f, 12f) else -120f
+            val lufsS = if (values[1].isFinite()) values[1].coerceIn(-70f, 0f) else -70f
+            val lufsM = if (values[2].isFinite()) values[2].coerceIn(-70f, 0f) else -70f
+            val grB = if (values[3].isFinite()) values[3].coerceIn(-36f, 0f) else 0f
+            val grM = if (values[4].isFinite()) values[4].coerceIn(-36f, 0f) else 0f
+            val grT = if (values[5].isFinite()) values[5].coerceIn(-36f, 0f) else 0f
+            val lim = if (values[6].isFinite()) values[6].coerceIn(-36f, 0f) else 0f
+            val fv = if (values[7].isFinite()) values[7].coerceIn(-60f, 0f) else 0f
+            return StudioMeterSnapshot(
+                truePeakDbtp = tp,
+                lufsShortTerm = lufsS,
+                lufsMomentary = lufsM,
+                mbGrBassDb = grB,
+                mbGrMidDb = grM,
+                mbGrTrebleDb = grT,
+                limiterGrDb = lim,
+                fineVolumeDb = fv,
+                hasSignal = tp > -115f || lufsS > -69f
+            )
+        }
+    }
+}
+
+/**
+ * Lock-free holder for live [StudioMeterSnapshot]. Updated on a throttled cadence (~15 Hz) from
+ * [RustDspAudioProcessor] and only posts to Compose when values actually change.
+ */
+object StudioMeterState {
+    private val ref = AtomicReference(StudioMeterSnapshot.SILENT)
+
+    var snapshot by mutableStateOf(StudioMeterSnapshot.SILENT)
+        private set
+
+    fun current(): StudioMeterSnapshot = ref.get()
+
+    fun publish(next: StudioMeterSnapshot) {
+        val prev = ref.getAndSet(next)
+        if (prev == next) return
+        val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull()
+        if (mainLooper == null || Looper.myLooper() == mainLooper) {
+            if (snapshot != next) snapshot = next
+        } else {
+            Handler(mainLooper).post {
+                val latest = ref.get()
+                if (snapshot != latest) snapshot = latest
+            }
+        }
+    }
+
+    fun reset() {
+        publish(StudioMeterSnapshot.SILENT)
+    }
 }
 
 /**

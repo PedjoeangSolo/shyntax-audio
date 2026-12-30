@@ -522,6 +522,181 @@ class ProDspAndAAudioTest {
         assertEquals(0, callerBuf.remaining())
     }
 
+    @Test
+    fun autoEqTxtParser_parsesEqualizerApoAutoEqRewFormatsAndRoundTripsExport() {
+        val sample = """
+            # AutoEQ IEM Profile (Moondrop Blessing 3)
+            Preamp: -6.4 dB
+            Filter 1: ON LSC Fc 85 Hz Gain 4.5 dB Q 0.71
+            Filter 2: ON PK Fc 210 Hz Gain -2.3 dB Q 1.40
+            Filter 3: ON PK Fc 1,5 kHz Gain +1.8 dB BW Oct 1.0
+            Filter 4: ON HSC Fc 8000 Hz Gain -1.5 dB Q 0.70
+            Filter 5: ON HP24 Fc 25 Hz Q 0.71
+            Filter 6: ON NO Fc 5600 Hz Q 8.0
+            Filter 7: ON AP Fc 1000 Hz Q 1.0 24 dB
+            Filter 8: OFF PK Fc 3000 Hz Gain 5.0 dB Q 2.0
+            Filter 9: ON LPQ Fc 18500 Hz Q 0.71 36 dB
+            Filter 10: ON BP Fc 900 Hz Q 1.5
+            Filter 11: ON PK Fc 4200 Hz Gain -1.2 dB Q 3.0
+            Filter 12: ON PK Fc 6500 Hz Gain +0.9 dB Q 4.0
+        """.trimIndent()
+
+        val parsed = AutoEqTxtParser.parse(sample)
+        assertNotNull(parsed)
+        parsed!!
+        assertEquals(-6.4f, parsed.preampDb!!, 1e-4f)
+        // Filter 8 is OFF (ignored), leaving 11 active filters -> 10 imported + 1 skipped overflow
+        assertEquals(10, parsed.importedFilterCount)
+        assertEquals(1, parsed.skippedOverflowCount)
+        assertEquals(10, parsed.bands.size)
+
+        // Band 1: LSC 85 Hz +4.5 dB Q 0.71
+        assertEquals(RustFilterType.LOW_SHELF, parsed.bands[0].filterType)
+        assertEquals(85f, parsed.bands[0].frequencyHz, 1e-3f)
+        assertEquals(4.5f, parsed.bands[0].gainDb, 1e-3f)
+        assertEquals(0.71f, parsed.bands[0].q, 1e-3f)
+
+        // Band 3: 1.5 kHz with BW Oct 1.0 -> Q ≈ 1.4142
+        assertEquals(RustFilterType.PEAKING, parsed.bands[2].filterType)
+        assertEquals(1500f, parsed.bands[2].frequencyHz, 1e-2f)
+        assertEquals(1.8f, parsed.bands[2].gainDb, 1e-3f)
+        assertEquals(1.4142f, parsed.bands[2].q, 0.02f)
+
+        // Band 5: HP24 -> HighPass slopeOrder 2 (24 dB/oct)
+        assertEquals(RustFilterType.HIGH_PASS, parsed.bands[4].filterType)
+        assertEquals(2, parsed.bands[4].slopeOrder)
+
+        // Band 6: Notch, Band 7: AllPass 24 dB/oct, Band 8 (filter 9): LowPass 36 dB/oct
+        assertEquals(RustFilterType.NOTCH, parsed.bands[5].filterType)
+        assertEquals(RustFilterType.ALL_PASS, parsed.bands[6].filterType)
+        assertEquals(2, parsed.bands[6].slopeOrder)
+        assertEquals(RustFilterType.LOW_PASS, parsed.bands[7].filterType)
+        assertEquals(3, parsed.bands[7].slopeOrder)
+
+        // Export -> Re-parse round-trip preserves preamp and all 10 filters
+        val exported = AutoEqTxtParser.formatToEqualizerApoTxt(parsed.preampDb!!, parsed.bands)
+        assertTrue(exported.contains("Preamp: -6.4 dB"))
+        val reparsed = AutoEqTxtParser.parse(exported)
+        assertNotNull(reparsed)
+        assertEquals(parsed.preampDb!!, reparsed!!.preampDb!!, 0.05f)
+        assertEquals(10, reparsed.importedFilterCount)
+        assertEquals(0, reparsed.skippedOverflowCount)
+        assertEquals(RustFilterType.LOW_SHELF, reparsed.bands[0].filterType)
+        assertEquals(RustFilterType.HIGH_PASS, reparsed.bands[4].filterType)
+        assertEquals(2, reparsed.bands[4].slopeOrder)
+        assertEquals(RustFilterType.LOW_PASS, reparsed.bands[7].filterType)
+        assertEquals(3, reparsed.bands[7].slopeOrder)
+
+        // Garbage text returns null cleanly
+        assertNull(AutoEqTxtParser.parse(""))
+        assertNull(AutoEqTxtParser.parse("hello world\nno filters here"))
+    }
+
+    @Test
+    fun proDspExtensionCodec_andStudioMeter_roundTripChannelPhaseMsFineVolumeAndJniRead() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val settings = ProDspSettings(
+            swapLr = true,
+            invertL = true,
+            invertR = false,
+            msMonitorMode = MsMonitorMode.SIDE_ONLY,
+            fineVolumeEnabled = true,
+            fineVolumeStep = 65 // -14.0 dB
+        )
+        assertEquals(-14.0f, settings.fineVolumeDb, 1e-4f)
+        assertEquals(-60.0f, ProDspSettings.fineVolumeStepToDb(0), 1e-4f)
+        assertEquals(0.0f, ProDspSettings.fineVolumeStepToDb(100), 1e-4f)
+        assertEquals(65, ProDspSettings.fineVolumeDbToStep(-14.0f))
+        assertEquals(0, ProDspSettings.fineVolumeDbToStep(-60.0f))
+
+        val bytes = ProDspExtensionCodec.encodeToByteArray(settings)
+        val view = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        val expectedFlags = ProDspExtensionCodec.FLAG_SWAP_LR or
+            ProDspExtensionCodec.FLAG_INVERT_L or
+            ProDspExtensionCodec.FLAG_FINE_VOLUME_ENABLED
+        assertEquals(expectedFlags, view.getInt(4))
+        assertEquals(MsMonitorMode.SIDE_ONLY.code, view.getInt(280))
+        assertEquals(-14.0f, view.getFloat(284), 1e-4f)
+        assertEquals(0, view.getInt(288))
+
+        val decoded = ProDspExtensionCodec.decode(bytes)
+        assertEquals(settings.normalized(), decoded)
+
+        // Store JSON round-trip
+        ProDspSettingsStore.save(context, settings)
+        assertEquals(settings.normalized(), ProDspSettingsStore.load(context))
+        ProDspSettingsStore.save(context, ProDspSettings())
+
+        // StudioMeterSnapshot decoding + RustDspEngine.readStudioMeter JNI contract
+        val fakeBackend = object : RustDspBackend {
+            override fun create(sampleRate: Int, channels: Int): Long = 99L
+            override fun setEnabled(handle: Long, enabled: Boolean): Int = RustDspBridge.STATUS_OK
+            override fun setGain(handle: Long, gain: Float): Int = RustDspBridge.STATUS_OK
+            override fun applySnapshot(handle: Long, snapshot: ByteBuffer, byteLength: Int): Int = RustDspBridge.STATUS_OK
+            override fun readMeter(handle: Long, outBuffer: ByteBuffer, byteLength: Int): Int = RustDspBridge.STATUS_OK
+            override fun readStudioMeter(handle: Long, outValues: FloatArray): Int {
+                outValues[0] = -0.8f  // truePeakDbtp
+                outValues[1] = -14.2f // lufsShortTerm
+                outValues[2] = -13.6f // lufsMomentary
+                outValues[3] = -3.4f  // mbGrBassDb
+                outValues[4] = -0.7f  // mbGrMidDb
+                outValues[5] = -1.2f  // mbGrTrebleDb
+                outValues[6] = -0.5f  // limiterGrDb
+                outValues[7] = -14.0f // fineVolumeDb
+                return RustDspBridge.STATUS_OK
+            }
+            override fun resetMeter(handle: Long): Int = RustDspBridge.STATUS_OK
+            override fun resetState(handle: Long): Int = RustDspBridge.STATUS_OK
+            override fun process(handle: Long, buffer: ByteBuffer, sampleCount: Int): Int = RustDspBridge.STATUS_OK
+            override fun destroy(handle: Long) {}
+        }
+        val engine = RustDspEngine(99L, 48_000, 2, fakeBackend)
+        val snap = engine.readStudioMeter()
+        assertNotNull(snap)
+        snap!!
+        assertTrue(snap.hasSignal)
+        assertEquals(-0.8f, snap.truePeakDbtp, 1e-4f)
+        assertEquals(-14.2f, snap.lufsShortTerm, 1e-4f)
+        assertEquals(-13.6f, snap.lufsMomentary, 1e-4f)
+        assertEquals(-3.4f, snap.mbGrBassDb, 1e-4f)
+        assertEquals(-0.7f, snap.mbGrMidDb, 1e-4f)
+        assertEquals(-1.2f, snap.mbGrTrebleDb, 1e-4f)
+        assertEquals(-0.5f, snap.limiterGrDb, 1e-4f)
+        assertEquals(-14.0f, snap.fineVolumeDb, 1e-4f)
+        engine.close()
+    }
+
+    @Test
+    fun pcmVisualizerMath_computeLogRtaCurve_aligns1kHzPeakWithEqResponseLogAxis() {
+        val sampleRate = 48_000
+        val fftSize = PcmVisualizerFeed.FFT_SIZE
+        val sine1k = FloatArray(fftSize) { i ->
+            kotlin.math.sin(2.0 * Math.PI * 1000.0 * i / sampleRate).toFloat() * 0.8f
+        }
+        val points = 48
+        val curve = PcmVisualizerMath.computeLogRtaCurve(sine1k, sampleRate, points)
+        assertEquals(points, curve.size)
+
+        var maxIdx = 0
+        var maxVal = -1f
+        for (i in curve.indices) {
+            if (curve[i] > maxVal) {
+                maxVal = curve[i]
+                maxIdx = i
+            }
+        }
+        val peakPos = maxIdx.toFloat() / (points - 1).toFloat()
+        val expectedPos = EqResponse.logPositionFor(1000.0)
+        assertTrue(
+            "1 kHz RTA peak position ($peakPos) should align closely with EqResponse.logPositionFor(1000) ($expectedPos)",
+            abs(peakPos - expectedPos) < 0.06f
+        )
+        assertTrue("1 kHz peak magnitude should be strong (> 0.8), got $maxVal", maxVal > 0.8f)
+        // Far away at 80 Hz & 16 kHz should be low
+        assertTrue("Low end at index 4 should be quiet (< 0.25), got ${curve[4]}", curve[4] < 0.25f)
+        assertTrue("High end at index 44 should be quiet (< 0.25), got ${curve[44]}", curve[44] < 0.25f)
+    }
+
     private fun createRecordingAudioSink(calls: MutableList<String>): AudioSink {
         return Proxy.newProxyInstance(
             AudioSink::class.java.classLoader,
