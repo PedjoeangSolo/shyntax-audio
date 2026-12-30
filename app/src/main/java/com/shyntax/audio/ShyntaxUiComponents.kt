@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -20,6 +21,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -44,6 +47,17 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
+/**
+ * Shared visual tokens and small UI building blocks reused across Now Playing,
+ * Library, Sound Engine, Equalizer, and Output Settings.
+ *
+ * The tokens resolve through [ShyntaxThemeState] instead of holding dark
+ * constants, so Gelap, Terang and Auto reach every screen and dialog from one
+ * place. Screens should paint with these rather than `Color.White` or a hex
+ * literal: a literal that reads well on black is exactly what turns invisible
+ * in Terang. The exceptions are colours that sit on something the theme
+ * doesn't own, such as a white icon on a coloured category circle.
+ */
 internal val ShyntaxIce: Color get() = ShyntaxThemeState.palette.ice
 internal val ShyntaxOnIce: Color get() = ShyntaxThemeState.palette.onIce
 internal val ShyntaxBackground: Color get() = ShyntaxThemeState.palette.background
@@ -63,6 +77,39 @@ internal val ShyntaxPlayButton: Color get() = ShyntaxThemeState.palette.playButt
 internal val ShyntaxOnPlayButton: Color get() = ShyntaxThemeState.palette.onPlayButton
 internal val ShyntaxArtworkScrim: Color get() = ShyntaxThemeState.palette.artworkScrim
 
+/**
+ * Stable Compose test tags shared across production UI and unit/instrumented tests.
+ */
+internal object ShyntaxTestTags {
+    const val BIT_PERFECT_SWITCH = "bit_perfect_switch"
+    const val NOW_PLAYING_SCREEN = "now_playing_screen"
+    const val NOW_PLAYING_STATUS_CARD = "now_playing_status_card"
+    const val LIBRARY_SCREEN = "library_screen"
+    const val BOTTOM_NAV_PLAYER = "bottom_nav_player"
+    const val BOTTOM_NAV_LIBRARY = "bottom_nav_library"
+    const val BOTTOM_NAV_LYRICS = "bottom_nav_lyrics"
+    const val BOTTOM_NAV_AUDIO = "bottom_nav_audio"
+    const val EQUALIZER_SCREEN = "equalizer_screen"
+    const val EQUALIZER_BACK = "equalizer_back"
+    const val SOUND_ENGINE_SCREEN = "sound_engine_screen"
+    const val SOUND_ENGINE_BACK = "sound_engine_back"
+    const val SOUND_ENGINE_TAB_ENGINE = "sound_engine_tab_engine"
+    const val SOUND_ENGINE_TAB_DIAGNOSTICS = "sound_engine_tab_diagnostics"
+    const val SOUND_ENGINE_PANEL_ENGINE = "sound_engine_panel_engine"
+    const val SOUND_ENGINE_PANEL_DIAGNOSTICS = "sound_engine_panel_diagnostics"
+    const val SOUND_ENGINE_MODE_LEGACY = "sound_engine_mode_legacy"
+    const val SOUND_ENGINE_MODE_NATIVE = "sound_engine_mode_native"
+    const val SOUND_ENGINE_MODE_BYPASS = "sound_engine_mode_bypass"
+    const val DIAGNOSTICS_LAYER_SOURCE = "diagnostics_layer_source"
+    const val DIAGNOSTICS_LAYER_PROCESS = "diagnostics_layer_process"
+    const val DIAGNOSTICS_LAYER_OUTPUT = "diagnostics_layer_output"
+    const val DIAGNOSTICS_REFRESH_BUTTON = "diagnostics_refresh_button"
+    const val SETTINGS_BUTTON = "settings_button"
+    const val THEME_OPTION_DARK = "theme_option_dark"
+    const val THEME_OPTION_LIGHT = "theme_option_light"
+    const val THEME_OPTION_AUTO = "theme_option_auto"
+}
+
 @Composable
 internal fun ShyntaxSectionHeader(
     title: String,
@@ -80,6 +127,10 @@ internal fun ShyntaxSectionHeader(
     )
 }
 
+/**
+ * Label-value row that adapts cleanly to long values (Bluetooth names, sample rate lists,
+ * API 31 profiles) by stacking vertically instead of crushing text into narrow columns.
+ */
 @Composable
 internal fun ShyntaxInfoRow(
     label: String,
@@ -98,7 +149,7 @@ internal fun ShyntaxInfoRow(
         )
         return
     }
-    val stackVertically = value.length > 26 || label.length > 22
+    val stackVertically = value.length > 28 || label.length > 24
     if (stackVertically) {
         Column(
             modifier = modifier
@@ -106,8 +157,17 @@ internal fun ShyntaxInfoRow(
                 .padding(vertical = 3.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
-            Text(text = label, color = ShyntaxMuted, fontSize = 12.sp)
-            Text(text = value, color = valueColor, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+            Text(
+                text = label,
+                color = ShyntaxMuted,
+                fontSize = 12.sp
+            )
+            Text(
+                text = value,
+                color = valueColor,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium
+            )
         }
     } else {
         Row(
@@ -121,7 +181,7 @@ internal fun ShyntaxInfoRow(
                 text = label,
                 color = ShyntaxMuted,
                 fontSize = 12.sp,
-                modifier = Modifier.weight(0.46f)
+                modifier = Modifier.weight(0.45f)
             )
             Text(
                 text = value,
@@ -129,12 +189,15 @@ internal fun ShyntaxInfoRow(
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
                 textAlign = TextAlign.End,
-                modifier = Modifier.weight(0.54f)
+                modifier = Modifier.weight(0.55f)
             )
         }
     }
 }
 
+/**
+ * Full-width shortcut/navigation row used in both Settings and Sound Engine.
+ */
 @Composable
 internal fun ShyntaxActionRow(
     icon: ImageVector,
@@ -149,7 +212,7 @@ internal fun ShyntaxActionRow(
         border = BorderStroke(1.dp, ShyntaxBorder),
         modifier = modifier
             .fillMaxWidth()
-            .heightIn(min = 52.dp)
+            .heightIn(min = 54.dp)
             .clickable(onClick = onClick)
     ) {
         Row(
@@ -160,14 +223,14 @@ internal fun ShyntaxActionRow(
                 imageVector = icon,
                 contentDescription = null,
                 tint = ShyntaxIce,
-                modifier = Modifier.size(21.dp)
+                modifier = Modifier.size(22.dp)
             )
-            Spacer(Modifier.width(11.dp))
+            Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = title,
                     color = ShyntaxText,
-                    fontSize = 13.sp,
+                    fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -175,7 +238,7 @@ internal fun ShyntaxActionRow(
                 Text(
                     text = subtitle,
                     color = ShyntaxMuted,
-                    fontSize = 10.5.sp,
+                    fontSize = 12.sp,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -191,6 +254,51 @@ internal fun ShyntaxActionRow(
     }
 }
 
+/**
+ * Labeled action chip with icon + readable single-line label and Material3 48dp touch target.
+ */
+@Composable
+internal fun ShyntaxActionChip(
+    label: String,
+    icon: ImageVector,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    selected: Boolean = false
+) {
+    FilterChip(
+        selected = selected,
+        onClick = onClick,
+        modifier = modifier,
+        leadingIcon = {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp)
+            )
+        },
+        label = {
+            Text(
+                text = label,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false
+            )
+        },
+        colors = FilterChipDefaults.filterChipColors(
+            containerColor = ShyntaxPanelRaised,
+            labelColor = ShyntaxText,
+            iconColor = ShyntaxIce,
+            selectedContainerColor = ShyntaxSelectedFill,
+            selectedLabelColor = ShyntaxIce,
+            selectedLeadingIconColor = ShyntaxIce
+        )
+    )
+}
+
+/**
+ * Compact status or warning callout banner for fallback, bypass notes, and pending reconfigure.
+ */
 @Composable
 internal fun ShyntaxNoticeBanner(
     message: String,
@@ -234,7 +342,7 @@ internal fun ShyntaxNoticeBanner(
                 Text(
                     text = message,
                     color = ShyntaxText,
-                    fontSize = 11.5.sp
+                    fontSize = 12.sp
                 )
             }
         }
@@ -243,7 +351,7 @@ internal fun ShyntaxNoticeBanner(
 
 /**
  * Black Ice Blue ambient screen backdrop: deep midnight-ice gradient in Dark mode,
- * crisp frosted surface in Light mode.
+ * crisp frosted light surface in Light mode so Terang luminance invariants remain intact.
  */
 internal fun shyntaxScreenBackdropBrush(): Brush {
     return if (ShyntaxThemeState.palette.isDark) {
@@ -344,9 +452,12 @@ internal fun shyntaxIceCircleBrush(): Brush {
     }
 }
 
+/**
+ * Geometric SHYNTAX "S" emblem drawn cleanly on Canvas so it scales crisply at any DPI.
+ */
 @Composable
 internal fun ShyntaxBrandMark(
-    size: Dp = 32.dp,
+    size: Dp = 36.dp,
     modifier: Modifier = Modifier
 ) {
     val isDark = ShyntaxThemeState.palette.isDark
@@ -396,6 +507,9 @@ internal fun ShyntaxBrandMark(
     }
 }
 
+/**
+ * Compact static 4-bar ice-blue equalizer glyph indicating the currently playing track.
+ */
 @Composable
 internal fun ShyntaxMiniEqBars(
     modifier: Modifier = Modifier,
@@ -417,3 +531,4 @@ internal fun ShyntaxMiniEqBars(
         }
     }
 }
+

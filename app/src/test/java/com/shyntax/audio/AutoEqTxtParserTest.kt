@@ -32,33 +32,33 @@ class AutoEqTxtParserTest {
         assertEquals(0, result.skippedOverflowCount)
         assertEquals(10, result.bands.size)
 
-        assertEquals(ProFilterType.PEAKING, result.bands[0].filterType)
+        assertEquals(RustFilterType.PEAKING, result.bands[0].filterType)
         assertEquals(105f, result.bands[0].frequencyHz, 0.1f)
         assertEquals(-2.4f, result.bands[0].gainDb, 0.01f)
         assertEquals(1.41f, result.bands[0].q, 0.01f)
 
-        assertEquals(ProFilterType.LOW_SHELF, result.bands[1].filterType)
+        assertEquals(RustFilterType.LOW_SHELF, result.bands[1].filterType)
         assertEquals(4.5f, result.bands[1].gainDb, 0.01f)
 
-        assertEquals(ProFilterType.HIGH_SHELF, result.bands[2].filterType)
+        assertEquals(RustFilterType.HIGH_SHELF, result.bands[2].filterType)
         assertEquals(8000f, result.bands[2].frequencyHz, 0.5f)
         assertEquals(-1.8f, result.bands[2].gainDb, 0.01f)
 
-        assertEquals(ProFilterType.HIGH_PASS, result.bands[3].filterType)
+        assertEquals(RustFilterType.HIGH_PASS, result.bands[3].filterType)
         assertEquals(2, result.bands[3].slopeOrder)
         assertEquals(0f, result.bands[3].gainDb, 0.001f)
 
-        assertEquals(ProFilterType.LOW_PASS, result.bands[4].filterType)
+        assertEquals(RustFilterType.LOW_PASS, result.bands[4].filterType)
         assertEquals(4, result.bands[4].slopeOrder)
 
-        assertEquals(ProFilterType.NOTCH, result.bands[5].filterType)
+        assertEquals(RustFilterType.NOTCH, result.bands[5].filterType)
         assertEquals(6.0f, result.bands[5].q, 0.01f)
 
-        assertEquals(ProFilterType.BAND_PASS, result.bands[6].filterType)
+        assertEquals(RustFilterType.BAND_PASS, result.bands[6].filterType)
         // BW Oct 1.0 -> Q ~= 1.4142
         assertEquals(1.414f, result.bands[6].q, 0.02f)
 
-        assertEquals(ProFilterType.ALL_PASS, result.bands[7].filterType)
+        assertEquals(RustFilterType.ALL_PASS, result.bands[7].filterType)
     }
 
     @Test
@@ -79,11 +79,11 @@ class AutoEqTxtParserTest {
 
     @Test
     fun roundTripsFormatAndParse() {
-        val bands = KotlinProDspSettings.DEFAULT_PRO_PEQ_BANDS.toMutableList()
-        bands[0] = ProParametricBandConfig(ProFilterType.LOW_SHELF, 1, 80f, 3.5f, 0.71f)
-        bands[1] = ProParametricBandConfig(ProFilterType.PEAKING, 1, 1000f, -2.5f, 2.0f)
-        bands[2] = ProParametricBandConfig(ProFilterType.HIGH_PASS, 2, 30f, 0f, 0.71f)
-        bands[3] = ProParametricBandConfig(ProFilterType.BYPASS, 1, 250f, 0f, 1.0f)
+        val bands = ProDspSettings.DEFAULT_PRO_PEQ_BANDS.toMutableList()
+        bands[0] = ProParametricBandConfig(RustFilterType.LOW_SHELF, 1, 80f, 3.5f, 0.71f)
+        bands[1] = ProParametricBandConfig(RustFilterType.PEAKING, 1, 1000f, -2.5f, 2.0f)
+        bands[2] = ProParametricBandConfig(RustFilterType.HIGH_PASS, 2, 30f, 0f, 0.71f)
+        bands[3] = ProParametricBandConfig(RustFilterType.BYPASS, 1, 250f, 0f, 1.0f)
 
         val formatted = AutoEqTxtParser.formatToEqualizerApoTxt(-4.0f, bands)
         assertTrue(formatted.contains("Preamp: -4.0 dB"))
@@ -94,11 +94,11 @@ class AutoEqTxtParserTest {
         reparsed!!
         assertEquals(-4.0f, reparsed.preampDb!!, 0.01f)
         assertEquals(9, reparsed.importedFilterCount)
-        assertEquals(ProFilterType.LOW_SHELF, reparsed.bands[0].filterType)
+        assertEquals(RustFilterType.LOW_SHELF, reparsed.bands[0].filterType)
         assertEquals(3.5f, reparsed.bands[0].gainDb, 0.05f)
-        assertEquals(ProFilterType.PEAKING, reparsed.bands[1].filterType)
+        assertEquals(RustFilterType.PEAKING, reparsed.bands[1].filterType)
         assertEquals(-2.5f, reparsed.bands[1].gainDb, 0.05f)
-        assertEquals(ProFilterType.HIGH_PASS, reparsed.bands[2].filterType)
+        assertEquals(RustFilterType.HIGH_PASS, reparsed.bands[2].filterType)
         assertEquals(2, reparsed.bands[2].slopeOrder)
     }
 

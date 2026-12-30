@@ -6,12 +6,13 @@ plugins {
 android {
     namespace = "com.shyntax.audio"
     compileSdk = 35
+    ndkVersion = rootProject.file("scripts/ndk-version.txt").readText().trim()
     defaultConfig {
         applicationId = "com.shyntax.audio"
         minSdk = 26
         targetSdk = 35
-        versionCode = 22
-        versionName = "1.7.0"
+        versionCode = 23
+        versionName = "1.8.0"
         // Batch 1+2 automated tests (instrumented). Test-only setting; it
         // does not change the shipped app.
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -26,6 +27,9 @@ android {
         }
     }
     buildTypes {
+        getByName("debug") {
+            applicationIdSuffix = ".debug"
+        }
         getByName("release") {
             signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = false
@@ -45,6 +49,11 @@ android {
             // Robolectric Compose tests need the merged Android resources.
             isIncludeAndroidResources = true
             all {
+                // Avoid Maven Central HTTP 429 when Robolectric fetches android-all jars.
+                it.systemProperty(
+                    "robolectric.dependency.repo.url",
+                    "https://maven-central.storage-download.googleapis.com/maven2"
+                )
                 // CI is the only place these tests can run, so a failure
                 // there has to carry its full stack trace in the log
                 // instead of just the test's own line.

@@ -1,5 +1,9 @@
 package com.shyntax.audio
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.setValue
 import androidx.media3.common.C
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.BaseAudioProcessor
@@ -8,6 +12,29 @@ import java.nio.ByteBuffer
 import kotlin.math.abs
 import kotlin.math.log10
 import kotlin.math.sqrt
+
+object AudioAnalysisState {
+    var peakDb by mutableFloatStateOf(-120f)
+        private set
+    var rmsDb by mutableFloatStateOf(-120f)
+        private set
+    var clippingSamples by mutableLongStateOf(0L)
+        private set
+
+    @Synchronized
+    fun update(peak: Float, rms: Float, clipped: Long) {
+        peakDb = if (peak > 0f && peak.isFinite()) (20f * log10(peak)).coerceAtLeast(-120f) else -120f
+        rmsDb = if (rms > 0f && rms.isFinite()) (20f * log10(rms)).coerceAtLeast(-120f) else -120f
+        clippingSamples += clipped.coerceAtLeast(0L)
+    }
+
+    @Synchronized
+    fun reset() {
+        peakDb = -120f
+        rmsDb = -120f
+        clippingSamples = 0L
+    }
+}
 
 /**
  * Pass-through PCM peak/RMS/clipping meter for Media3's AudioProcessor chain.

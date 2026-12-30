@@ -13,6 +13,9 @@ import android.net.Uri
 import android.view.View
 import android.widget.RemoteViews
 
+/**
+ * Pure UI snapshot for the SHYNTAX AUDIO home-screen widget.
+ */
 data class ShyntaxWidgetState(
     val title: String = "",
     val artist: String = "",
@@ -31,6 +34,10 @@ data class ShyntaxWidgetState(
     }
 }
 
+/**
+ * Persists the last known widget metadata so newly placed widgets or launcher refreshes
+ * show the current/last track immediately.
+ */
 object ShyntaxWidgetStore {
     const val PREFS = "shyntax_widget_state"
     private const val KEY_TITLE = "title"
@@ -71,24 +78,23 @@ object ShyntaxWidgetStore {
     }
 }
 
+/**
+ * Lightweight in-process bridge decoupling [ShyntaxWidgetProvider] from Media3 `@UnstableApi`
+ * types while letting an active [PlaybackService] handle Prev / Play-Pause / Next / Favorite directly.
+ */
 object PlaybackWidgetBridge {
     @Volatile
     var onWidgetAction: ((String) -> Boolean)? = null
 
-    @Volatile
-    var onToggleFavorite: (() -> Boolean)? = null
-
     fun dispatch(action: String): Boolean = runCatching {
-        if (action == ShyntaxWidgetProvider.ACTION_WIDGET_TOGGLE_FAVORITE) {
-            onToggleFavorite?.invoke() == true
-        } else {
-            onWidgetAction?.invoke(action) == true
-        }
+        onWidgetAction?.invoke(action) == true
     }.getOrDefault(false)
 }
 
 /**
  * Black Ice Blue Android home-screen media widget for SHYNTAX AUDIO.
+ * Displays album cover thumbnail, title, artist, audio format badge (e.g. FLAC 24/96),
+ * favorite toggle, and Prev / Play-Pause / Next controls.
  */
 class ShyntaxWidgetProvider : AppWidgetProvider() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -128,12 +134,14 @@ class ShyntaxWidgetProvider : AppWidgetProvider() {
         fun loadWidgetArtwork(context: Context, trackUri: String, maxSizePx: Int = 160): Bitmap? {
             if (trackUri.isBlank()) return null
             val appCtx = context.applicationContext ?: context
+            // 1) Manual custom cover first
             val manualBytes = runCatching {
                 ManualCoverStore.readCoverBytes(appCtx, trackUri)
             }.getOrNull()
             if (manualBytes != null && manualBytes.isNotEmpty()) {
                 return decodeScaledBitmap(manualBytes, maxSizePx)
             }
+            // 2) Embedded picture via MediaMetadataRetriever
             return runCatching {
                 val retriever = MediaMetadataRetriever()
                 try {

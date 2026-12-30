@@ -8,64 +8,134 @@ import androidx.media3.common.util.UnstableApi
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.ShortBuffer
-import kotlin.math.floor
-import kotlin.math.max
-import kotlin.math.min
-import kotlin.math.log10
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.floor
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.sin
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.setValue
-
-object AudioAnalysisState {
-    var peakDb by mutableFloatStateOf(-120f)
-        private set
-    var rmsDb by mutableFloatStateOf(-120f)
-        private set
-    var clippingSamples by mutableLongStateOf(0L)
-        private set
-
-    fun update(peak: Float, rms: Float, clipped: Long) {
-        peakDb = if (peak > 0f) (20f * log10(peak)).coerceAtLeast(-120f) else -120f
-        rmsDb = if (rms > 0f) (20f * log10(rms)).coerceAtLeast(-120f) else -120f
-        clippingSamples += clipped
-    }
-
-    fun reset() {
-        peakDb = -120f
-        rmsDb = -120f
-        clippingSamples = 0L
-    }
-}
 
 /**
- * PCM16 sample-rate converter for Media3's AudioProcessor chain.
- * Encoded passthrough and unsupported PCM encodings are deliberately left untouched.
+ * Pure-Kotlin front-of-chain sample-rate converter for Media3's AudioProcessor chain.
+ *
+ * - **Bypass / Bit-Perfect USB mode**: returns [AudioProcessor.AudioFormat.NOT_SET] (bit-exact bypass).
+ * - **Manual mode (PCM 16-bit)**: windowed-sinc / nearest-neighbor pure-Kotlin resampler.
+ * - **Float32 / Hi-Res streams**: passed through bit-exact at source sample rate without precision downgrade.
  */
 @UnstableApi
-class ShyntaxResamplerProcessor(context: Context) : BaseAudioProcessor() {
-    private val preferences = context.getSharedPreferences("shyntax_output", Context.MODE_PRIVATE)
-    private var selectedRate = 0
-    private var quality = "Seimbang"
+class ShyntaxResamplerProcessor(
+    private val context: Context,
+    private val coordinator: DspEngineCoordinator? = null
+) : BaseAudioProcessor() {
+
+    private var activeKotlin: Boolean = false
+    private var selectedRate: Int = ResamplerSettings.DEFAULT_TARGET_RATE
+    private var quality: String = RustResamplerQuality.DEFAULT.storageKey
 
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
-        val mode = preferences.getString("resampler_mode", "Nonaktif") ?: "Nonaktif"
-        selectedRate = preferences.getInt("resampler_rate", 48000)
-        quality = preferences.getString("resampler_quality", "Seimbang") ?: "Seimbang"
-        if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT) return AudioProcessor.AudioFormat.NOT_SET
-        if (mode == "Manual" && selectedRate > 0 && selectedRate != inputAudioFormat.sampleRate) {
-            return AudioProcessor.AudioFormat(selectedRate, inputAudioFormat.channelCount, C.ENCODING_PCM_16BIT)
+        activeKotlin = false
+        val settings = coordinator?.requestedResamplerSettings() ?: ResamplerSettingsStore.load(context)
+        val requestedDspMode = coordinator?.requestedMode() ?: DspProcessingMode.LEGACY
+        selectedRate = settings.targetRate
+        quality = settings.quality.storageKey
+
+        val inputRate = inputAudioFormat.sampleRate
+        val channels = inputAudioFormat.channelCount
+        val encoding = inputAudioFormat.encoding
+
+        if (inputRate <= 0 || channels <= 0) {
+            return AudioProcessor.AudioFormat.NOT_SET
         }
-        // "Nonaktif" and "Otomatis" keep the source rate, so stay out of the audio
-        // chain entirely instead of passing every buffer through custom code.
-        return AudioProcessor.AudioFormat.NOT_SET
+
+        if (requestedDspMode == DspProcessingMode.BYPASS || BitPerfectUsbController.isEnabled) {
+            notifyConfigured(
+                activeEngine = ActiveResamplerEngine.NONE,
+                inputRate = inputRate,
+                outputRate = inputRate,
+                activeQuality = null,
+                encoding = encoding,
+                dspMode = requestedDspMode,
+                settings = settings,
+                reason = "Mode Bypass / Bit-Perfect aktif (resampler dilewati bit-exact)"
+            )
+            return AudioProcessor.AudioFormat.NOT_SET
+        }
+
+        if (settings.mode != ResamplerMode.MANUAL || selectedRate <= 0 || selectedRate == inputRate) {
+            val reason = when {
+                settings.mode == ResamplerMode.OFF ->
+                    "Resampler nonaktif (laju sampel sumber $inputRate Hz dipertahankan)"
+                settings.mode == ResamplerMode.AUTO ->
+                    "Mode Otomatis mempertahankan laju sampel sumber ($inputRate Hz, bypass)"
+                else ->
+                    "Laju sampel sumber sudah sama dengan target ($inputRate Hz, bypass bit-exact)"
+            }
+            notifyConfigured(
+                activeEngine = ActiveResamplerEngine.NONE,
+                inputRate = inputRate,
+                outputRate = inputRate,
+                activeQuality = null,
+                encoding = encoding,
+                dspMode = requestedDspMode,
+                settings = settings,
+                reason = reason
+            )
+            return AudioProcessor.AudioFormat.NOT_SET
+        }
+
+        if (encoding != C.ENCODING_PCM_16BIT) {
+            notifyConfigured(
+                activeEngine = ActiveResamplerEngine.NONE,
+                inputRate = inputRate,
+                outputRate = inputRate,
+                activeQuality = null,
+                encoding = encoding,
+                dspMode = requestedDspMode,
+                settings = settings,
+                reason = "Resampler Kotlin hanya memproses PCM 16-bit; ${encodingLabel(encoding)} dilewatkan utuh pada $inputRate Hz"
+            )
+            return AudioProcessor.AudioFormat.NOT_SET
+        }
+
+        activeKotlin = true
+        notifyConfigured(
+            activeEngine = ActiveResamplerEngine.KOTLIN_LEGACY,
+            inputRate = inputRate,
+            outputRate = selectedRate,
+            activeQuality = settings.quality,
+            encoding = encoding,
+            dspMode = requestedDspMode,
+            settings = settings,
+            reason = "Resampler Kotlin aktif (PCM 16-bit, $inputRate -> $selectedRate Hz, ${settings.quality.label})"
+        )
+        return AudioProcessor.AudioFormat(selectedRate, channels, C.ENCODING_PCM_16BIT)
     }
 
     override fun queueInput(inputBuffer: ByteBuffer) {
+        val remaining = inputBuffer.remaining()
+        if (remaining <= 0) return
+
+        if (!activeKotlin) {
+            val copy = replaceOutputBuffer(remaining)
+            copy.put(inputBuffer)
+            copy.flip()
+            return
+        }
+
+        processKotlinPcm16(inputBuffer)
+    }
+
+    override fun onReset() {
+        activeKotlin = false
+        coordinator?.onResamplerReset()
+    }
+
+    fun release() {
+        activeKotlin = false
+    }
+
+    private fun processKotlinPcm16(inputBuffer: ByteBuffer) {
         val channels = inputAudioFormat.channelCount
         val inputRate = inputAudioFormat.sampleRate
         val outputRate = outputAudioFormat.sampleRate
@@ -75,20 +145,6 @@ class ShyntaxResamplerProcessor(context: Context) : BaseAudioProcessor() {
             inputBuffer.position(inputBuffer.limit())
             return
         }
-
-        val analysisSamples = inputBuffer.duplicate().order(ByteOrder.nativeOrder()).asShortBuffer()
-        var peak = 0f
-        var sumSquares = 0.0
-        var clipped = 0L
-        val sampleCount = analysisSamples.remaining()
-        for (index in 0 until sampleCount) {
-            val normalized = analysisSamples.get(index).toFloat() / 32768f
-            val magnitude = kotlin.math.abs(normalized)
-            if (magnitude > peak) peak = magnitude
-            sumSquares += normalized * normalized
-            if (magnitude >= 0.999f) clipped++
-        }
-        AudioAnalysisState.update(peak, kotlin.math.sqrt(sumSquares / sampleCount).toFloat(), clipped)
 
         if (outputRate == inputRate || frameCount < 2) {
             val copy = replaceOutputBuffer(inputBuffer.remaining())
@@ -105,18 +161,9 @@ class ShyntaxResamplerProcessor(context: Context) : BaseAudioProcessor() {
         for (outFrame in 0 until outputFrames) {
             val sourcePosition = outFrame.toDouble() * inputRate / outputRate
             val base = floor(sourcePosition).toInt().coerceIn(0, lastFrame)
-            val fraction = (sourcePosition - base).toFloat()
-            val previous = max(0, base - 1)
-            val next = min(lastFrame, base + 1)
-            val nextNext = min(lastFrame, base + 2)
             for (channel in 0 until channels) {
-                fun sample(frame: Int): Float = samples.get(frame * channels + channel).toFloat()
-                val a = sample(previous)
-                val b = sample(base)
-                val c = sample(next)
-                val d = sample(nextNext)
                 val value = when (quality) {
-                    "Cepat" -> b
+                    "Cepat" -> samples.get(base * channels + channel).toFloat()
                     "Tinggi" -> sincInterpolate(
                         samples, frameCount, channels, channel, sourcePosition,
                         min(1.0, outputRate.toDouble() / inputRate.toDouble()) * 0.94, 12
@@ -159,6 +206,40 @@ class ShyntaxResamplerProcessor(context: Context) : BaseAudioProcessor() {
             weightTotal += weight
         }
         return if (abs(weightTotal) > 1e-9) (weighted / weightTotal).toFloat()
-            else samples.get(center.coerceIn(0, frameCount - 1) * channels + channel).toFloat()
+        else samples.get(center.coerceIn(0, frameCount - 1) * channels + channel).toFloat()
+    }
+
+    private fun notifyConfigured(
+        activeEngine: ActiveResamplerEngine,
+        inputRate: Int,
+        outputRate: Int,
+        activeQuality: RustResamplerQuality?,
+        encoding: Int,
+        dspMode: DspProcessingMode,
+        settings: ResamplerSettings,
+        reason: String
+    ) {
+        coordinator?.onResamplerConfigured(
+            activeEngine = activeEngine,
+            inputSampleRate = inputRate,
+            outputSampleRate = outputRate,
+            activeQuality = activeQuality,
+            pcmEncoding = encoding,
+            latencyInputFrames = 0,
+            configuredDspMode = dspMode,
+            configuredSettings = settings,
+            fallbackActive = false,
+            statusReason = reason
+        )
+    }
+
+    companion object {
+        internal fun encodingLabel(encoding: Int): String = when (encoding) {
+            C.ENCODING_PCM_16BIT -> "PCM 16-bit"
+            C.ENCODING_PCM_24BIT -> "PCM 24-bit"
+            C.ENCODING_PCM_32BIT -> "PCM 32-bit"
+            C.ENCODING_PCM_FLOAT -> "PCM Float32"
+            else -> "PCM ($encoding)"
+        }
     }
 }

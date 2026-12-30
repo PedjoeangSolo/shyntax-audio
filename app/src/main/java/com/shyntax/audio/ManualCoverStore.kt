@@ -11,7 +11,6 @@ import java.security.MessageDigest
  */
 object ManualCoverStore {
     private const val DIR_NAME = "custom_covers"
-    private const val HEX_CHARS = "0123456789abcdef"
 
     fun coverFileNameForUri(uri: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(uri.toByteArray(Charsets.UTF_8))
@@ -24,6 +23,8 @@ object ManualCoverStore {
         }
         return "$hex.jpg"
     }
+
+    private const val HEX_CHARS = "0123456789abcdef"
 
     fun coverDir(context: Context): File =
         File((context.applicationContext ?: context).filesDir, DIR_NAME)
