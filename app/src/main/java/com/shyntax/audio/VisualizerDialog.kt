@@ -77,7 +77,8 @@ fun VisualizerPanel(
     onFps: (Int) -> Unit,
     onQuality: (Int) -> Unit,
     onFullscreen: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    canvasHeight: androidx.compose.ui.unit.Dp = 130.dp
 ) {
     var showSettings by remember { mutableStateOf(false) }
     Surface(
@@ -85,20 +86,20 @@ fun VisualizerPanel(
         shape = RoundedCornerShape(16.dp),
         modifier = modifier.fillMaxWidth()
     ) {
-        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("VISUALIZER", color = VisualIce, style = MaterialTheme.typography.labelLarge)
                     Text(status, color = VisualMuted, style = MaterialTheme.typography.labelSmall, maxLines = 1)
                 }
-                IconButton(onClick = { showSettings = !showSettings }) {
+                IconButton(onClick = { showSettings = !showSettings }, modifier = Modifier.size(36.dp)) {
                     Icon(Icons.Default.Tune, contentDescription = "Pengaturan visualizer", tint = VisualIce)
                 }
-                IconButton(onClick = onFullscreen) {
+                IconButton(onClick = onFullscreen, modifier = Modifier.size(36.dp)) {
                     Icon(Icons.Default.Fullscreen, contentDescription = "Visualizer layar penuh", tint = VisualIce)
                 }
             }
-            Box(Modifier.fillMaxWidth().height(130.dp).clickable { onFullscreen() }) {
+            Box(Modifier.fillMaxWidth().height(canvasHeight).clickable { onFullscreen() }) {
                 VisualizerCanvas(mode, waveform, fft, fps, quality, Modifier.fillMaxSize())
             }
             if (showSettings) {

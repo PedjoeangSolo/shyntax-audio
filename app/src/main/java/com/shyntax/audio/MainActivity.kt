@@ -2106,40 +2106,40 @@ private fun AudioHome(
     if (showLibrary) {
     Column(Modifier.fillMaxSize().background(shyntaxScreenBackdropBrush()).padding(horizontal = 14.dp, vertical = 10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.weight(1f).padding(end = 6.dp)) {
+            Column(Modifier.weight(1f).padding(end = 4.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    ShyntaxBrandMark(size = 24.dp)
-                    Spacer(Modifier.width(7.dp))
+                    ShyntaxBrandMark(size = 20.dp)
+                    Spacer(Modifier.width(6.dp))
                     Text(
                         "SHYNTAX",
                         color = ShyntaxText,
-                        fontSize = 18.sp,
+                        fontSize = 15.sp,
                         fontWeight = FontWeight.Black,
-                        letterSpacing = 1.2.sp,
+                        letterSpacing = 0.8.sp,
                         maxLines = 1,
                         softWrap = false
                     )
                     Text(
                         " AUDIO",
                         color = Ice,
-                        fontSize = 18.sp,
+                        fontSize = 15.sp,
                         fontWeight = FontWeight.Black,
-                        letterSpacing = 0.8.sp,
+                        letterSpacing = 0.5.sp,
                         maxLines = 1,
                         softWrap = false,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                Text("MUSIC LIBRARY", color = MutedText, fontSize = 9.5.sp, letterSpacing = 1.5.sp, maxLines = 1)
+                Text("MUSIC LIBRARY", color = MutedText, fontSize = 9.sp, letterSpacing = 1.3.sp, maxLines = 1)
             }
-            IconButton(onClick = { showLibraryChoice = false }, modifier = Modifier.size(38.dp)) {
-                Icon(Icons.Default.Album, "Kembali ke Now Playing", tint = Ice, modifier = Modifier.size(20.dp))
+            IconButton(onClick = { showLibraryChoice = false }, modifier = Modifier.size(34.dp)) {
+                Icon(Icons.Default.Album, "Kembali ke Now Playing", tint = Ice, modifier = Modifier.size(19.dp))
             }
-            IconButton(onClick = { onShowAudioOutputSettings(true) }, modifier = Modifier.size(38.dp)) {
-                Icon(Icons.Default.Headphones, "Pengaturan output audio", tint = Ice, modifier = Modifier.size(20.dp))
+            IconButton(onClick = { onShowAudioOutputSettings(true) }, modifier = Modifier.size(34.dp)) {
+                Icon(Icons.Default.Headphones, "Pengaturan output audio", tint = Ice, modifier = Modifier.size(19.dp))
             }
-            IconButton(onClick = { showSettings = true }, modifier = Modifier.size(38.dp)) {
-                Icon(Icons.Default.Settings, "Pengaturan", tint = Ice, modifier = Modifier.size(20.dp))
+            IconButton(onClick = { showSettings = true }, modifier = Modifier.size(34.dp)) {
+                Icon(Icons.Default.Settings, "Pengaturan", tint = Ice, modifier = Modifier.size(19.dp))
             }
             Surface(
                 color = PanelRaised,
@@ -2149,8 +2149,8 @@ private fun AudioHome(
                 Text(
                     "v${BuildConfig.VERSION_NAME}",
                     color = Ice,
-                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
-                    fontSize = 9.5.sp,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                    fontSize = 9.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     softWrap = false
@@ -2576,205 +2576,222 @@ private fun AudioHome(
             val total = (ms.coerceAtLeast(0L) / 1000L).toInt()
             return "%02d:%02d".format(total / 60, total % 60)
         }
+        val compactPlayerHeight = screenHeightDp < 820
         Box(Modifier.fillMaxSize().background(shyntaxScreenBackdropBrush())) {
             if (dynamicBackground && artwork != null) {
                 Image(artwork.asImageBitmap(), null, Modifier.fillMaxSize().blur(42.dp), contentScale = ContentScale.Crop, alpha = 0.38f)
                 Box(Modifier.fillMaxSize().background(ShyntaxArtworkScrim))
             }
-            Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f).padding(end = 6.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            ShyntaxBrandMark(size = 22.dp)
-                            Spacer(Modifier.width(7.dp))
-                            Text("SHYNTAX", color = ShyntaxText, fontSize = 17.sp, fontWeight = FontWeight.Black, letterSpacing = 1.3.sp, maxLines = 1, softWrap = false)
-                            Text(" AUDIO", color = Ice, fontSize = 17.sp, fontWeight = FontWeight.Black, letterSpacing = 0.9.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+            Column(Modifier.fillMaxSize()) {
+                Column(
+                    Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f).padding(end = 6.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                ShyntaxBrandMark(size = 22.dp)
+                                Spacer(Modifier.width(7.dp))
+                                Text("SHYNTAX", color = ShyntaxText, fontSize = 17.sp, fontWeight = FontWeight.Black, letterSpacing = 1.3.sp, maxLines = 1, softWrap = false)
+                                Text(" AUDIO", color = Ice, fontSize = 17.sp, fontWeight = FontWeight.Black, letterSpacing = 0.9.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                            }
+                            Text("NOW PLAYING  •  HI-RES", color = MutedText, fontSize = 9.sp, letterSpacing = 1.2.sp, maxLines = 1)
                         }
-                        Text("NOW PLAYING  •  HI-RES", color = MutedText, fontSize = 9.sp, letterSpacing = 1.2.sp, maxLines = 1)
-                    }
-                    IconButton(onClick = { dynamicBackground = !dynamicBackground }, modifier = Modifier.size(40.dp)) {
-                        Icon(if (dynamicBackground) Icons.Default.ColorLens else Icons.Default.DarkMode, "Ganti tampilan latar", tint = Ice)
-                    }
-                    Box {
-                        var menuExpanded by remember { mutableStateOf(false) }
-                        IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(40.dp)) { Icon(Icons.Default.MoreVert, "Menu", tint = ShyntaxText) }
-                        DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
-                            DropdownMenuItem(text = { Text("Pustaka Musik") }, onClick = { menuExpanded = false; showLibraryChoice = true })
-                            DropdownMenuItem(text = { Text("Pengaturan Output Audio") }, onClick = { menuExpanded = false; onShowAudioOutputSettings(true) })
-                            DropdownMenuItem(text = { Text("Visualizer") }, onClick = { menuExpanded = false; onShowVisualizer(true) })
-                            DropdownMenuItem(text = { Text("Equalizer") }, onClick = { menuExpanded = false; onShowEqualizer(true) })
-                            DropdownMenuItem(text = { Text("Analyzer Hi-Res") }, onClick = { menuExpanded = false; onShowHiResDialog(true); onRefreshAudioInfo() })
-                            if (activeTrack != null) {
-                                DropdownMenuItem(
-                                    text = { Text("Ganti Sampul Manual") },
-                                    onClick = { menuExpanded = false; onPickManualCover() }
-                                )
-                                if (hasManualCover) {
+                        IconButton(onClick = { dynamicBackground = !dynamicBackground }, modifier = Modifier.size(38.dp)) {
+                            Icon(if (dynamicBackground) Icons.Default.ColorLens else Icons.Default.DarkMode, "Ganti tampilan latar", tint = Ice)
+                        }
+                        Box {
+                            var menuExpanded by remember { mutableStateOf(false) }
+                            IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(38.dp)) { Icon(Icons.Default.MoreVert, "Menu", tint = ShyntaxText) }
+                            DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                                DropdownMenuItem(text = { Text("Pustaka Musik") }, onClick = { menuExpanded = false; showLibraryChoice = true })
+                                DropdownMenuItem(text = { Text("Pengaturan Output Audio") }, onClick = { menuExpanded = false; onShowAudioOutputSettings(true) })
+                                DropdownMenuItem(text = { Text("Visualizer") }, onClick = { menuExpanded = false; onShowVisualizer(true) })
+                                DropdownMenuItem(text = { Text("Equalizer") }, onClick = { menuExpanded = false; onShowEqualizer(true) })
+                                DropdownMenuItem(text = { Text("Analyzer Hi-Res") }, onClick = { menuExpanded = false; onShowHiResDialog(true); onRefreshAudioInfo() })
+                                if (activeTrack != null) {
                                     DropdownMenuItem(
-                                        text = { Text("Hapus Sampul Manual") },
-                                        onClick = { menuExpanded = false; onClearManualCover() }
+                                        text = { Text("Ganti Sampul Manual") },
+                                        onClick = { menuExpanded = false; onPickManualCover() }
+                                    )
+                                    if (hasManualCover) {
+                                        DropdownMenuItem(
+                                            text = { Text("Hapus Sampul Manual") },
+                                            onClick = { menuExpanded = false; onClearManualCover() }
+                                        )
+                                    }
+                                }
+                                DropdownMenuItem(text = { Text("Pengaturan") }, onClick = { menuExpanded = false; showSettings = true })
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(if (compactPlayerHeight) 6.dp else 10.dp))
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(if (compactPlayerHeight) 0.40f else 0.54f).aspectRatio(1f),
+                        shape = RoundedCornerShape(18.dp), color = PanelRaised, shadowElevation = 18.dp,
+                        border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.14f))
+                    ) {
+                        if (artwork != null) Image(artwork.asImageBitmap(), "Sampul album", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                        else Box(Modifier.fillMaxSize().background(
+                            androidx.compose.ui.graphics.Brush.linearGradient(listOf(Color(0xFF14425C), Color(0xFF0E1A24), Color(0xFF123240)))
+                        ), contentAlignment = Alignment.Center) {
+                            Icon(Icons.Default.MusicNote, null, tint = Ice, modifier = Modifier.size(if (compactPlayerHeight) 56.dp else 72.dp))
+                        }
+                    }
+                    Spacer(Modifier.height(if (compactPlayerHeight) 6.dp else 10.dp))
+                    // Visualizer menyatu di tab Putar, aktif otomatis dari
+                    // PCM internal. Ketuk untuk fullscreen.
+                    VisualizerPanel(
+                        mode = visualizerMode, waveform = visualizerWave, fft = visualizerFft,
+                        fps = visualizerFps, quality = visualizerQuality, status = visualizerStatus,
+                        onMode = onVisualizerMode, onFps = onVisualizerFps, onQuality = onVisualizerQuality,
+                        onFullscreen = { onShowVisualizer(true) },
+                        canvasHeight = if (compactPlayerHeight) 82.dp else 118.dp
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(15.dp))
+                            .background(shyntaxGlassCardBrush())
+                            .border(1.dp, shyntaxGlassBorderBrush(), RoundedCornerShape(15.dp))
+                    ) {
+                        Row(Modifier.padding(horizontal = 14.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(activeTrack?.title ?: "Belum ada lagu", color = ShyntaxText, fontSize = if (compactPlayerHeight) 15.5.sp else 18.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(activeTrack?.artist ?: "Pilih lagu dari pustaka", color = MutedText, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            IconButton(onClick = { if (activeIndex in tracks.indices) onFavorite(activeIndex) }, modifier = Modifier.size(38.dp)) {
+                                Icon(if (activeTrack?.isFavorite == true) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                                    "Favorit", tint = if (activeTrack?.isFavorite == true) Ice else MutedText)
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        listOf(
+                            Triple("EQ", Icons.Default.Tune) { onShowEqualizer(true) },
+                            Triple("DAFTAR", Icons.Default.QueueMusic) { showLibraryChoice = true },
+                            Triple("LIRIK", Icons.Default.Lyrics) { onShowLyricsControls(true) },
+                            Triple("TIMER", Icons.Default.Timer) { showSleepTimer = true },
+                            Triple("VISUAL", Icons.Default.Waves) { onShowVisualizer(true) }
+                        ).forEachIndexed { index, item ->
+                            val active = (index == 0 && eqEnabled) || (index == 3 && sleepTimerEndMs > 0L)
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(shyntaxGlassCardBrush(highlighted = active))
+                                    .border(1.dp, shyntaxGlassBorderBrush(highlighted = active), RoundedCornerShape(12.dp))
+                                    .clickable { item.third() }
+                                    .padding(horizontal = 2.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Icon(item.second, null, tint = if (active) Ice else MutedText, modifier = Modifier.size(15.dp))
+                                    Text(
+                                        item.first,
+                                        color = if (active) Ice else ShyntaxText,
+                                        fontSize = 8.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
-                            DropdownMenuItem(text = { Text("Pengaturan") }, onClick = { menuExpanded = false; showSettings = true })
                         }
                     }
-                }
-                Spacer(Modifier.height(10.dp))
-                Surface(
-                    modifier = Modifier.fillMaxWidth(0.58f).aspectRatio(1f),
-                    shape = RoundedCornerShape(18.dp), color = PanelRaised, shadowElevation = 18.dp,
-                    border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.14f))
-                ) {
-                    if (artwork != null) Image(artwork.asImageBitmap(), "Sampul album", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-                    else Box(Modifier.fillMaxSize().background(
-                        androidx.compose.ui.graphics.Brush.linearGradient(listOf(Color(0xFF14425C), Color(0xFF0E1A24), Color(0xFF123240)))
-                    ), contentAlignment = Alignment.Center) {
-                        Icon(Icons.Default.MusicNote, null, tint = Ice, modifier = Modifier.size(76.dp))
-                    }
-                }
-                Spacer(Modifier.height(10.dp))
-                // Visualizer menyatu di tab Putar, aktif otomatis dari
-                // PCM internal. Ketuk untuk fullscreen.
-                VisualizerPanel(
-                    mode = visualizerMode, waveform = visualizerWave, fft = visualizerFft,
-                    fps = visualizerFps, quality = visualizerQuality, status = visualizerStatus,
-                    onMode = onVisualizerMode, onFps = onVisualizerFps, onQuality = onVisualizerQuality,
-                    onFullscreen = { onShowVisualizer(true) }
-                )
-                Spacer(Modifier.height(9.dp))
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(15.dp))
-                        .background(shyntaxGlassCardBrush())
-                        .border(1.dp, shyntaxGlassBorderBrush(), RoundedCornerShape(15.dp))
-                ) {
-                    Row(Modifier.padding(horizontal = 14.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text(activeTrack?.title ?: "Belum ada lagu", color = ShyntaxText, fontSize = if (compactLayout) 16.sp else 18.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(activeTrack?.artist ?: "Pilih lagu dari pustaka", color = MutedText, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.height(4.dp))
+                    Slider(
+                        value = if (duration > 0) sliderNow.coerceIn(0f, duration.toFloat()) else 0f,
+                        onValueChange = { sliderNow = it }, onValueChangeFinished = { onSeek(sliderNow.toLong()) },
+                        valueRange = 0f..duration.coerceAtLeast(1L).toFloat(),
+                        modifier = Modifier.height(32.dp),
+                        colors = SliderDefaults.colors(thumbColor = ShyntaxText, activeTrackColor = Ice, inactiveTrackColor = ShyntaxInactiveTrack)
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Surface(color = PanelRaised.copy(alpha = 0.85f), shape = RoundedCornerShape(50)) {
+                            Text(timeLabel(position), color = ShyntaxText, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp))
                         }
-                        IconButton(onClick = { if (activeIndex in tracks.indices) onFavorite(activeIndex) }) {
-                            Icon(if (activeTrack?.isFavorite == true) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                                "Favorit", tint = if (activeTrack?.isFavorite == true) Ice else MutedText)
+                        Surface(color = PanelRaised.copy(alpha = 0.85f), shape = RoundedCornerShape(50)) {
+                            Text(timeLabel(duration), color = ShyntaxText, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp))
                         }
                     }
-                }
-                Spacer(Modifier.height(8.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                    listOf(
-                        Triple("EQ", Icons.Default.Tune) { onShowEqualizer(true) },
-                        Triple("DAFTAR", Icons.Default.QueueMusic) { showLibraryChoice = true },
-                        Triple("LIRIK", Icons.Default.Lyrics) { onShowLyricsControls(true) },
-                        Triple("TIMER", Icons.Default.Timer) { showSleepTimer = true },
-                        Triple("VISUAL", Icons.Default.Waves) { onShowVisualizer(true) }
-                    ).forEachIndexed { index, item ->
-                        val active = (index == 0 && eqEnabled) || (index == 3 && sleepTimerEndMs > 0L)
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(shyntaxGlassCardBrush(highlighted = active))
-                                .border(1.dp, shyntaxGlassBorderBrush(highlighted = active), RoundedCornerShape(12.dp))
-                                .clickable { item.third() }
-                                .padding(horizontal = 2.dp, vertical = 7.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Icon(item.second, null, tint = if (active) Ice else MutedText, modifier = Modifier.size(15.dp))
-                                Text(
-                                    item.first,
-                                    color = if (active) Ice else ShyntaxText,
-                                    fontSize = 8.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
+                        TextButton(onClick = onSetAbStart, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp), modifier = Modifier.height(28.dp)) {
+                            Text(if (abRepeatStart == null) "A SET" else "A ${timeLabel(abRepeatStart!!)}", color = Ice, fontSize = 9.sp)
+                        }
+                        TextButton(onClick = onSetAbEnd, enabled = abRepeatStart != null && position > (abRepeatStart ?: Long.MAX_VALUE), contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp), modifier = Modifier.height(28.dp)) {
+                            Text(if (abRepeatEnd == null) "B SET" else "B ${timeLabel(abRepeatEnd!!)}", color = Ice, fontSize = 9.sp)
+                        }
+                        TextButton(onClick = onClearAbRepeat, enabled = abRepeatStart != null || abRepeatEnd != null, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp), modifier = Modifier.height(28.dp)) {
+                            Text("RESET A–B", color = ShyntaxDanger, fontSize = 9.sp)
                         }
                     }
-                }
-                Spacer(Modifier.height(10.dp))
-                Slider(
-                    value = if (duration > 0) sliderNow.coerceIn(0f, duration.toFloat()) else 0f,
-                    onValueChange = { sliderNow = it }, onValueChangeFinished = { onSeek(sliderNow.toLong()) },
-                    valueRange = 0f..duration.coerceAtLeast(1L).toFloat(),
-                    colors = SliderDefaults.colors(thumbColor = ShyntaxText, activeTrackColor = Ice, inactiveTrackColor = ShyntaxInactiveTrack)
-                )
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Surface(color = PanelRaised.copy(alpha = 0.85f), shape = RoundedCornerShape(50)) {
-                        Text(timeLabel(position), color = ShyntaxText, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = onToggleShuffle, modifier = Modifier.size(42.dp)) {
+                            Icon(Icons.Default.Shuffle, "Acak", tint = if (shuffleEnabled) Ice else MutedText, modifier = Modifier.size(22.dp))
+                        }
+                        IconButton(onClick = onPrevious, modifier = Modifier.size(48.dp)) {
+                            Icon(Icons.Default.SkipPrevious, "Sebelumnya", tint = ShyntaxText, modifier = Modifier.size(30.dp))
+                        }
+                        FilledIconButton(onClick = onPlayPause, modifier = Modifier.size(if (compactPlayerHeight) 60.dp else 70.dp),
+                            colors = IconButtonDefaults.filledIconButtonColors(containerColor = ShyntaxPlayButton, contentColor = ShyntaxOnPlayButton)) {
+                            Icon(if (playing) Icons.Default.Pause else Icons.Default.PlayArrow, "Putar/Jeda", modifier = Modifier.size(if (compactPlayerHeight) 34.dp else 38.dp))
+                        }
+                        IconButton(onClick = onNext, modifier = Modifier.size(48.dp)) {
+                            Icon(Icons.Default.SkipNext, "Berikutnya", tint = ShyntaxText, modifier = Modifier.size(30.dp))
+                        }
+                        IconButton(onClick = onCycleRepeat, modifier = Modifier.size(42.dp)) {
+                            Icon(if (repeatMode == Player.REPEAT_MODE_ONE) Icons.Default.RepeatOne else Icons.Default.Repeat,
+                                "Ulang", tint = if (repeatMode != Player.REPEAT_MODE_OFF) Ice else MutedText, modifier = Modifier.size(22.dp))
+                        }
                     }
-                    Surface(color = PanelRaised.copy(alpha = 0.85f), shape = RoundedCornerShape(50)) {
-                        Text(timeLabel(duration), color = ShyntaxText, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp))
-                    }
-                }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
-                    TextButton(onClick = onSetAbStart, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) {
-                        Text(if (abRepeatStart == null) "A SET" else "A ${timeLabel(abRepeatStart!!)}", color = Ice, fontSize = 9.sp)
-                    }
-                    TextButton(onClick = onSetAbEnd, enabled = abRepeatStart != null && position > (abRepeatStart ?: Long.MAX_VALUE), contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) {
-                        Text(if (abRepeatEnd == null) "B SET" else "B ${timeLabel(abRepeatEnd!!)}", color = Ice, fontSize = 9.sp)
-                    }
-                    TextButton(onClick = onClearAbRepeat, enabled = abRepeatStart != null || abRepeatEnd != null, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) {
-                        Text("RESET A–B", color = ShyntaxDanger, fontSize = 9.sp)
-                    }
-                }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = onToggleShuffle, modifier = Modifier.size(46.dp)) {
-                        Icon(Icons.Default.Shuffle, "Acak", tint = if (shuffleEnabled) Ice else MutedText, modifier = Modifier.size(23.dp))
-                    }
-                    IconButton(onClick = onPrevious, modifier = Modifier.size(52.dp)) {
-                        Icon(Icons.Default.SkipPrevious, "Sebelumnya", tint = ShyntaxText, modifier = Modifier.size(32.dp))
-                    }
-                    FilledIconButton(onClick = onPlayPause, modifier = Modifier.size(72.dp),
-                        colors = IconButtonDefaults.filledIconButtonColors(containerColor = ShyntaxPlayButton, contentColor = ShyntaxOnPlayButton)) {
-                        Icon(if (playing) Icons.Default.Pause else Icons.Default.PlayArrow, "Putar/Jeda", modifier = Modifier.size(40.dp))
-                    }
-                    IconButton(onClick = onNext, modifier = Modifier.size(52.dp)) {
-                        Icon(Icons.Default.SkipNext, "Berikutnya", tint = ShyntaxText, modifier = Modifier.size(32.dp))
-                    }
-                    IconButton(onClick = onCycleRepeat, modifier = Modifier.size(46.dp)) {
-                        Icon(if (repeatMode == Player.REPEAT_MODE_ONE) Icons.Default.RepeatOne else Icons.Default.Repeat,
-                            "Ulang", tint = if (repeatMode != Player.REPEAT_MODE_OFF) Ice else MutedText, modifier = Modifier.size(23.dp))
-                    }
-                }
-                Spacer(Modifier.height(7.dp))
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(shyntaxGlassCardBrush())
-                        .border(1.dp, shyntaxGlassBorderBrush(), RoundedCornerShape(12.dp))
-                ) {
-                    Row(Modifier.padding(horizontal = 12.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text("SUMBER", color = MutedText, fontSize = 8.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                Text(audioFileInfo.sampleRate?.let { "${it / 1000.0} kHz" } ?: "—", color = ShyntaxText, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-                                // Hi-Res: above 48 kHz, or a 24/32-bit PCM encoding.
-                                val hiRes = (audioFileInfo.sampleRate ?: 0) > 48000 || (audioFileInfo.pcmEncoding ?: -1) in listOf(4, 21, 22)
-                                if (hiRes) {
-                                    Text("HI-RES", color = Ice, fontSize = 7.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp,
-                                        modifier = Modifier.background(PanelRaised, RoundedCornerShape(4.dp)).padding(horizontal = 4.dp, vertical = 2.dp))
+                    Spacer(Modifier.height(6.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(shyntaxGlassCardBrush())
+                            .border(1.dp, shyntaxGlassBorderBrush(), RoundedCornerShape(12.dp))
+                    ) {
+                        Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("SUMBER", color = MutedText, fontSize = 8.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    Text(audioFileInfo.sampleRate?.let { "${it / 1000.0} kHz" } ?: "—", color = ShyntaxText, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                                    // Hi-Res: above 48 kHz, or a 24/32-bit PCM encoding.
+                                    val hiRes = (audioFileInfo.sampleRate ?: 0) > 48000 || (audioFileInfo.pcmEncoding ?: -1) in listOf(4, 21, 22)
+                                    if (hiRes) {
+                                        Text("HI-RES", color = Ice, fontSize = 7.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp,
+                                            modifier = Modifier.background(PanelRaised, RoundedCornerShape(4.dp)).padding(horizontal = 4.dp, vertical = 2.dp))
+                                    }
                                 }
                             }
-                        }
-                        Box(Modifier.width(1.dp).height(26.dp).background(ShyntaxBorder))
-                        Column(Modifier.weight(1f).padding(start = 10.dp)) {
-                            Text("OUTPUT", color = MutedText, fontSize = 8.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
-                            Text(outputLabel, color = Ice, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                        IconButton(onClick = { onShowHiResDialog(true); onRefreshAudioInfo() }, modifier = Modifier.size(34.dp)) {
-                            Icon(Icons.Default.Info, "Detail audio", tint = Ice, modifier = Modifier.size(18.dp))
+                            Box(Modifier.width(1.dp).height(26.dp).background(ShyntaxBorder))
+                            Column(Modifier.weight(1f).padding(start = 10.dp)) {
+                                Text("OUTPUT", color = MutedText, fontSize = 8.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+                                Text(outputLabel, color = Ice, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            IconButton(onClick = { onShowHiResDialog(true); onRefreshAudioInfo() }, modifier = Modifier.size(34.dp)) {
+                                Icon(Icons.Default.Info, "Detail audio", tint = Ice, modifier = Modifier.size(18.dp))
+                            }
                         }
                     }
+                    Spacer(Modifier.height(4.dp))
                 }
-                Spacer(Modifier.weight(1f, fill = true))
-                ShyntaxBottomBar(selected = "Pemutar", onPlayer = {}, onLibrary = { showLibraryChoice = true },
-                    onLyrics = { onShowLyricsControls(true) }, onAudio = { onShowAudioOutputSettings(true) })
+                ShyntaxBottomBar(
+                    selected = "Pemutar",
+                    onPlayer = {},
+                    onLibrary = { showLibraryChoice = true },
+                    onLyrics = { onShowLyricsControls(true) },
+                    onAudio = { onShowAudioOutputSettings(true) }
+                )
             }
         }
     }}
