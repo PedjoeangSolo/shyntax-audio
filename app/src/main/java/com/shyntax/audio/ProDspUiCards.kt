@@ -99,7 +99,7 @@ internal fun ProParametricModeBar(
                 modifier = Modifier
                     .weight(1f)
                     .clip(RoundedCornerShape(9.dp))
-                    .background(if (selected) shyntaxIceGlowBrush() else Color.Transparent)
+                    .background(if (selected) shyntaxIceGlowBrush() else shyntaxGlassCardBrush())
                     .clickable { onTogglePro(isPro) }
                     .padding(vertical = 7.dp, horizontal = 6.dp),
                 contentAlignment = Alignment.Center
