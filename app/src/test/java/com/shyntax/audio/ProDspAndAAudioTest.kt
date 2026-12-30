@@ -188,6 +188,10 @@ class ProDspAndAAudioTest {
         assertTrue(AppBackupManager.restoreFromStream(context, ByteArrayInputStream(baos.toByteArray())).isSuccess)
         assertEquals(expected.normalized(), ProDspSettingsStore.load(context))
         assertTrue(AAudioExclusiveSettingsStore.isEnabled(context))
+
+        // Clean up singleton controller state so subsequent Robolectric UI tests see default settings
+        ProDspController.setForTesting(ProDspSettings())
+        AAudioExclusiveController.setEnabledForTesting(false)
     }
 
     @Test

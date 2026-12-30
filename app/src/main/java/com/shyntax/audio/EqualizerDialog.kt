@@ -1135,21 +1135,13 @@ fun EqualizerScreen(
                     }
                 }
             } else if (tab == 1) {
-                ProParametricModeBar(
-                    proEnabled = proDspSettings.proPeqEnabled,
-                    onTogglePro = { enablePro ->
-                        ProDspController.update(context, proDspSettings.copy(proPeqEnabled = enablePro))
-                        if (enablePro) {
-                            if (onParametricApplyWithTypes != null) {
-                                onParametricApplyWithTypes(freq, gain, q, filterTypes)
-                            } else {
-                                onParametricApply(freq, gain, q)
-                            }
-                            onEnabledChange(true)
-                        }
-                    }
-                )
                 if (proDspSettings.proPeqEnabled) {
+                    ProParametricModeBar(
+                        proEnabled = true,
+                        onTogglePro = { enablePro ->
+                            ProDspController.update(context, proDspSettings.copy(proPeqEnabled = enablePro))
+                        }
+                    )
                     ProParametric10BandEditor(
                         proSettings = proDspSettings,
                         onUpdateProSettings = { next ->
@@ -1275,11 +1267,20 @@ fun EqualizerScreen(
                             )
                         }
 
-                        // Filter topology selector (PK / LSC / HSC / LPF / HPF)
+                        // Filter topology selector (PK / LSC / HSC / LPF / HPF) + Pro 10-Band toggle pill
                         ParametricFilterTypeRow(
                             selected = activeType,
                             onSelect = { nextType ->
                                 filterTypes = filterTypes.toMutableList().also { it[safeBand] = nextType }
+                            },
+                            onEnablePro10Band = {
+                                ProDspController.update(context, proDspSettings.copy(proPeqEnabled = true))
+                                if (onParametricApplyWithTypes != null) {
+                                    onParametricApplyWithTypes(freq, gain, q, filterTypes)
+                                } else {
+                                    onParametricApply(freq, gain, q)
+                                }
+                                onEnabledChange(true)
                             }
                         )
 
@@ -1895,7 +1896,8 @@ private fun EqAbCompareStrip(
 @Composable
 private fun ParametricFilterTypeRow(
     selected: RustFilterType,
-    onSelect: (RustFilterType) -> Unit
+    onSelect: (RustFilterType) -> Unit,
+    onEnablePro10Band: (() -> Unit)? = null
 ) {
     val options = listOf(
         RustFilterType.PEAKING to "PK",
@@ -1905,13 +1907,35 @@ private fun ParametricFilterTypeRow(
         RustFilterType.HIGH_PASS to "HPF"
     )
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(
-            text = "TIPE FILTER",
-            color = ShyntaxMuted,
-            fontSize = 10.sp,
-            fontWeight = FontWeight.Bold,
-            letterSpacing = 1.sp
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "TIPE FILTER",
+                color = ShyntaxMuted,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.sp
+            )
+            if (onEnablePro10Band != null) {
+                Text(
+                    text = "Pro 10-Band (48 dB/oct) ▸",
+                    color = ShyntaxIce,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(ShyntaxIce.copy(alpha = 0.14f))
+                        .border(1.dp, ShyntaxIce.copy(alpha = 0.45f), RoundedCornerShape(7.dp))
+                        .clickable(onClick = onEnablePro10Band)
+                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                )
+            }
+        }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
