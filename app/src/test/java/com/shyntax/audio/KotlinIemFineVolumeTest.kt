@@ -62,7 +62,7 @@ class KotlinIemFineVolumeTest {
         engine.configure(sampleRate)
 
         // When OFF, engine must be inactive and leave PCM bit-exact untouched.
-        engine.update(enabled = false, step = 50)
+        engine.updateSettings(fineVolumeEnabled = false, fineVolumeStep = 50)
         assertFalse(engine.isActive())
         val untouched = FloatArray(frames * 2) { idx ->
             sin(2.0 * PI * 1000.0 * (idx / 2) / sampleRate).toFloat() * 0.5f
@@ -72,7 +72,7 @@ class KotlinIemFineVolumeTest {
         assertTrue(untouched.contentEquals(originalCopy))
 
         // When ON at step 85 (-6.0 dB), steady-state RMS must drop by ~6.0 dB (~0.5012x).
-        engine.update(enabled = true, step = 85)
+        engine.updateSettings(fineVolumeEnabled = true, fineVolumeStep = 85)
         engine.reset()
         assertTrue(engine.isActive())
         val attenuated = originalCopy.copyOf()
@@ -83,7 +83,7 @@ class KotlinIemFineVolumeTest {
         assertEquals(expectedRatio, outRms / inRms, 0.01)
 
         // When ON at step 0 (Mute), output must be silence.
-        engine.update(enabled = true, step = 0)
+        engine.updateSettings(fineVolumeEnabled = true, fineVolumeStep = 0)
         engine.reset()
         val muted = originalCopy.copyOf()
         engine.processInterleavedFloat(muted, channels = 2)

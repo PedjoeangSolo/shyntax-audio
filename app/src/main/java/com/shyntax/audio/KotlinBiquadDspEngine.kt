@@ -268,4 +268,27 @@ class KotlinFineVolumeEngine {
         currentLinear = next.coerceIn(0.0, 1.0)
         return currentLinear
     }
+
+    fun processInterleavedFloat(samples: FloatArray, channels: Int = 2) {
+        if (!isActive() || channels <= 0) return
+        val frameCount = samples.size / channels
+        for (f in 0 until frameCount) {
+            val g = nextFrameGain()
+            val base = f * channels
+            for (ch in 0 until channels) {
+                samples[base + ch] = (samples[base + ch].toDouble() * g).toFloat()
+            }
+        }
+    }
+
+    companion object {
+        fun stepToLinearGain(step: Int): Double {
+            val clamped = step.coerceIn(0, ProDspSettings.FINE_VOLUME_MAX_STEP)
+            return when {
+                clamped <= 0 -> 0.0
+                clamped >= ProDspSettings.FINE_VOLUME_MAX_STEP -> 1.0
+                else -> 10.0.pow(ProDspSettings.fineVolumeStepToDb(clamped).toDouble() / 20.0).coerceIn(0.0, 1.0)
+            }
+        }
+    }
 }

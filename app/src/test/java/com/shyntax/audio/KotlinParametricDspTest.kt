@@ -30,9 +30,9 @@ class KotlinParametricDspTest {
                     for (q in qs) {
                         for (g in gains) {
                             val sections = EqBiquadCoeffs.designCascade(
-                                type = ft,
+                                filterType = ft,
                                 slopeOrder = 2,
-                                sampleRateHz = fs.toDouble(),
+                                sampleRateHz = fs,
                                 freqHz = f,
                                 q = q,
                                 gainDb = g
