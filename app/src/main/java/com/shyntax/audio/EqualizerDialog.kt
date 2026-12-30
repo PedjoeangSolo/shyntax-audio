@@ -2620,7 +2620,7 @@ private fun EqResponseChartCard(
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(10.dp))
-                            .background(if (showRtaOverlay) ShyntaxIce.copy(alpha = 0.22f) else shyntaxGlassCardBrush())
+                            .background(shyntaxGlassCardBrush(highlighted = showRtaOverlay))
                             .border(1.dp, shyntaxGlassBorderBrush(highlighted = showRtaOverlay), RoundedCornerShape(10.dp))
                             .clickable { showRtaOverlay = !showRtaOverlay }
                             .padding(horizontal = 7.dp, vertical = 5.dp),
