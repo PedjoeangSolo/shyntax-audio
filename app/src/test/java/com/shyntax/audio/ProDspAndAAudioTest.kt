@@ -185,7 +185,7 @@ class ProDspAndAAudioTest {
         assertFalse(ProDspSettingsStore.load(context).proPeqEnabled)
         assertFalse(AAudioExclusiveSettingsStore.isEnabled(context))
 
-        assertTrue(AppBackupManager.importFromStream(context, ByteArrayInputStream(baos.toByteArray())).isSuccess)
+        assertTrue(AppBackupManager.restoreFromStream(context, ByteArrayInputStream(baos.toByteArray())).isSuccess)
         assertEquals(expected.normalized(), ProDspSettingsStore.load(context))
         assertTrue(AAudioExclusiveSettingsStore.isEnabled(context))
     }
