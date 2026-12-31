@@ -57,6 +57,7 @@ object AudioOutputMonitor {
     private var trackedAudioTrack: AudioTrack? = null
     private var routingListener: AudioRouting.OnRoutingChangedListener? = null
     private var lastNotifiedBucket: AudioRouteBucket? = null
+    private var lastNotifiedRouteSignature: String? = null
     private val routeListeners = java.util.concurrent.CopyOnWriteArrayList<(AudioRouteBucket, AudioRouteResolution) -> Unit>()
 
     fun addRouteChangeListener(listener: (AudioRouteBucket, AudioRouteResolution) -> Unit) {
@@ -369,10 +370,13 @@ object AudioOutputMonitor {
             bitPerfect = BitPerfectUsbController.currentSnapshot()
         )
         val bucket = AudioRouteBucket.fromRoute(route)
-        val prevBucket = lastNotifiedBucket
-        if (prevBucket != bucket) {
+        val modelKey = DeviceAudioProfileStore.normalizeModelKey(bucket, route.device?.productName) ?: ""
+        val routeSignature = "${bucket.storageKey}:$modelKey"
+        val prevSignature = lastNotifiedRouteSignature
+        if (prevSignature != routeSignature) {
             lastNotifiedBucket = bucket
-            if (prevBucket != null) {
+            lastNotifiedRouteSignature = routeSignature
+            if (prevSignature != null) {
                 for (listener in routeListeners) {
                     runCatching { listener(bucket, route) }
                 }

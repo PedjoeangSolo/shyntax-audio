@@ -1699,6 +1699,14 @@ fun EqualizerScreen(
                     proSettings = proDspSettings,
                     onUpdateProSettings = { next -> ProDspController.update(context, next) }
                 )
+                ConvolverFirCard(
+                    proSettings = proDspSettings,
+                    onUpdateProSettings = { next -> ProDspController.update(context, next) }
+                )
+                HarmonicWarmthAndDitherCard(
+                    proSettings = proDspSettings,
+                    onUpdateProSettings = { next -> ProDspController.update(context, next) }
+                )
                 AudiophileDspCard(
                     crossfeed = dspCrossfeed,
                     crossfeedPreset = proDspSettings.crossfeedPreset,
@@ -2604,17 +2612,18 @@ private fun EqResponseChartCard(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "20 Hz — 20 kHz • $modeBadgeText",
+                        text = "20Hz–20kHz • $modeBadgeText",
                         color = modeBadgeColor,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Medium,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
+                        softWrap = false,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     // Compact RTA spectrum overlay toggle pill (zero extra vertical height)
                     Box(
@@ -2623,13 +2632,13 @@ private fun EqResponseChartCard(
                             .background(shyntaxGlassCardBrush(highlighted = showRtaOverlay))
                             .border(1.dp, shyntaxGlassBorderBrush(highlighted = showRtaOverlay), RoundedCornerShape(10.dp))
                             .clickable { showRtaOverlay = !showRtaOverlay }
-                            .padding(horizontal = 7.dp, vertical = 5.dp),
+                            .padding(horizontal = 6.dp, vertical = 5.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
                             text = "RTA",
                             color = if (showRtaOverlay) ShyntaxIce else ShyntaxMuted,
-                            fontSize = 10.sp,
+                            fontSize = 9.5.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             softWrap = false
@@ -2642,15 +2651,15 @@ private fun EqResponseChartCard(
                             .background(shyntaxGlassCardBrush(highlighted = abs(preampDb) >= 0.1f))
                             .border(1.dp, shyntaxGlassBorderBrush(highlighted = abs(preampDb) >= 0.1f), RoundedCornerShape(10.dp))
                             .clickable(onClick = onPreampPillClick)
-                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                            .padding(horizontal = 6.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
-                        Icon(Icons.Default.GraphicEq, null, tint = ShyntaxIce, modifier = Modifier.size(13.dp))
+                        Icon(Icons.Default.GraphicEq, null, tint = ShyntaxIce, modifier = Modifier.size(12.dp))
                         Text(
                             text = "Preamp ${formatDbCompact(preampDb)} dB",
                             color = ShyntaxIce,
-                            fontSize = 10.5.sp,
+                            fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             softWrap = false

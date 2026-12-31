@@ -158,14 +158,72 @@ enum class MultibandPreset(val label: String, val config: MultibandConfig) {
 }
 
 /**
- * Single band in the 10-band Pro Parametric EQ with cascade slope order `1..4` (12/24/36/48 dB/oct).
+ * Per-band channel routing for 10-band Pro Parametric EQ matching `PeqChannelMode`
+ * in `rust-dsp/src/beta12_ext.rs` (Dual-Mono L/R & Mid/Side EQ).
+ */
+enum class PeqChannelMode(
+    val code: Int,
+    val shortLabel: String,
+    val label: String
+) {
+    STEREO(0, "L+R", "Stereo"),
+    LEFT(1, "L", "Kiri"),
+    RIGHT(2, "R", "Kanan"),
+    MID(3, "Mid", "Mid"),
+    SIDE(4, "Side", "Side");
+
+    companion object {
+        fun fromCode(code: Int): PeqChannelMode = entries.firstOrNull { it.code == code } ?: STEREO
+    }
+}
+
+/**
+ * Analog harmonic warmth topology matching `WarmthMode` in `rust-dsp/src/warmth.rs`.
+ * Automatically activates 2× Kaiser FIR oversampling in Rust DSP to prevent harmonic aliasing.
+ */
+enum class WarmthMode(
+    val code: Int,
+    val label: String,
+    val detail: String
+) {
+    OFF(0, "Mati", "Bypass murni"),
+    TUBE(1, "Tabung Triode", "Harmonik genap 2nd • Auto 2× OS"),
+    TAPE(2, "Pita Analog", "Saturasi halus + silk HF • Auto 2× OS");
+
+    companion object {
+        fun fromCode(code: Int): WarmthMode = entries.firstOrNull { it.code == code } ?: OFF
+    }
+}
+
+/**
+ * Output dither & psychoacoustic noise shaping matching `DitherMode` in `rust-dsp/src/dither.rs`.
+ */
+enum class DitherMode(
+    val code: Int,
+    val label: String
+) {
+    OFF(0, "Mati"),
+    TPDF_16(1, "TPDF 16-bit"),
+    TPDF_24(2, "TPDF 24-bit"),
+    F_WEIGHTED_16(3, "F-Weighted 16-bit"),
+    F_WEIGHTED_24(4, "F-Weighted 24-bit");
+
+    companion object {
+        fun fromCode(code: Int): DitherMode = entries.firstOrNull { it.code == code } ?: OFF
+    }
+}
+
+/**
+ * Single band in the 10-band Pro Parametric EQ with cascade slope order `1..4` (12/24/36/48 dB/oct)
+ * and independent Dual-Mono (L/R) or Mid/Side (M/S) routing.
  */
 data class ProParametricBandConfig(
     val filterType: RustFilterType = RustFilterType.PEAKING,
     val slopeOrder: Int = 1,
     val frequencyHz: Float = 1000f,
     val gainDb: Float = 0f,
-    val q: Float = 1.0f
+    val q: Float = 1.0f,
+    val channelMode: PeqChannelMode = PeqChannelMode.STEREO
 ) {
     val slopeDbPerOct: Int
         get() = slopeOrder.coerceIn(1, 4) * 12
@@ -175,7 +233,8 @@ data class ProParametricBandConfig(
         slopeOrder = slopeOrder.coerceIn(1, 4),
         frequencyHz = sanitize(frequencyHz, defaultFreqHz).coerceIn(10f, 20_000f),
         gainDb = sanitize(gainDb, 0f).coerceIn(-18f, 18f),
-        q = sanitize(q, 1.0f).coerceIn(0.1f, 18.0f)
+        q = sanitize(q, 1.0f).coerceIn(0.1f, 18.0f),
+        channelMode = channelMode
     )
 }
 
@@ -196,7 +255,8 @@ enum class MsMonitorMode(
 }
 
 /**
- * Complete Pro DSP Extension V1 configuration synchronized lock-free to the Rust DSP engine.
+ * Complete Pro DSP Extension V1 + Beta.12 Extension V2 configuration synchronized lock-free
+ * to the Rust DSP engine.
  */
 data class ProDspSettings(
     val proPeqEnabled: Boolean = false,
@@ -211,7 +271,17 @@ data class ProDspSettings(
     val msMonitorMode: MsMonitorMode = MsMonitorMode.NORMAL,
     val fineVolumeEnabled: Boolean = false,
     /** Precision IEM volume step `0..100` (0 = Mute -60 dB; 1..100 = -39.6..0.0 dB in 0.4 dB/step). */
-    val fineVolumeStep: Int = FINE_VOLUME_MAX_STEP
+    val fineVolumeStep: Int = FINE_VOLUME_MAX_STEP,
+    // Beta.12 Audiophile Pro DSP additions
+    val convolverEnabled: Boolean = false,
+    val convolverMix: Float = 0.70f,
+    val convolverGainDb: Float = 0f,
+    val convolverIrName: String = "",
+    val convolverPresetId: String = "",
+    val warmthMode: WarmthMode = WarmthMode.OFF,
+    val warmthDrive: Float = 0.35f,
+    val warmthMix: Float = 0.50f,
+    val ditherMode: DitherMode = DitherMode.OFF
 ) {
     val fineVolumeDb: Float
         get() = fineVolumeStepToDb(fineVolumeStep)
@@ -224,7 +294,11 @@ data class ProDspSettings(
         return copy(
             multiband = multiband.normalized(),
             parametricBands = safeBands,
-            fineVolumeStep = fineVolumeStep.coerceIn(0, FINE_VOLUME_MAX_STEP)
+            fineVolumeStep = fineVolumeStep.coerceIn(0, FINE_VOLUME_MAX_STEP),
+            convolverMix = sanitize(convolverMix, 0.70f).coerceIn(0f, 1f),
+            convolverGainDb = sanitize(convolverGainDb, 0f).coerceIn(-18f, 12f),
+            warmthDrive = sanitize(warmthDrive, 0.35f).coerceIn(0f, 1f),
+            warmthMix = sanitize(warmthMix, 0.50f).coerceIn(0f, 1f)
         )
     }
 
@@ -259,7 +333,8 @@ data class ProDspSettings(
                     slopeOrder = 1,
                     frequencyHz = f,
                     gainDb = 0f,
-                    q = 1.0f
+                    q = 1.0f,
+                    channelMode = PeqChannelMode.STEREO
                 )
             }
     }
@@ -422,6 +497,84 @@ object ProDspExtensionCodec {
 }
 
 /**
+ * Binary little-endian codec for the 56-byte Beta.12 Extension V2 payload.
+ * Layout MUST match `rust-dsp/src/beta12_ext.rs` byte-for-byte.
+ */
+object Beta12ExtensionCodec {
+    const val VERSION = 1
+    const val BYTE_SIZE = 56
+    const val FLAG_CONVOLVER_ENABLED = 1 shl 0
+
+    fun encodeToByteArray(settings: ProDspSettings): ByteArray {
+        val bytes = ByteArray(BYTE_SIZE)
+        val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        encodeInto(settings, buf)
+        return bytes
+    }
+
+    fun encodeInto(settings: ProDspSettings, dest: ByteBuffer): Boolean {
+        if (dest.capacity() < BYTE_SIZE) return false
+        val safe = settings.normalized()
+        val view = if (dest.order() == ByteOrder.LITTLE_ENDIAN) {
+            dest
+        } else {
+            dest.duplicate().order(ByteOrder.LITTLE_ENDIAN)
+        }
+        val flags = if (safe.convolverEnabled) FLAG_CONVOLVER_ENABLED else 0
+        view.putInt(0, VERSION)
+        view.putInt(4, flags)
+        view.putFloat(8, safe.convolverMix)
+        view.putFloat(12, if (safe.convolverGainDb == 0f) 0f else safe.convolverGainDb)
+        view.putInt(16, safe.warmthMode.code)
+        view.putFloat(20, safe.warmthDrive)
+        view.putFloat(24, safe.warmthMix)
+        view.putInt(28, safe.ditherMode.code)
+        for (i in 0 until ProDspSettings.PRO_PARAMETRIC_BAND_COUNT) {
+            view.put(32 + i, safe.parametricBands[i].channelMode.code.toByte())
+        }
+        for (i in 42 until BYTE_SIZE) {
+            view.put(i, 0.toByte())
+        }
+        return true
+    }
+
+    fun decode(bytes: ByteArray): ProDspSettings? {
+        if (bytes.size != BYTE_SIZE) return null
+        val view = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        if (view.getInt(0) != VERSION) return null
+        val flags = view.getInt(4)
+        if ((flags and FLAG_CONVOLVER_ENABLED.inv()) != 0) return null
+        val cMix = view.getFloat(8)
+        val cGain = view.getFloat(12)
+        val wMode = WarmthMode.entries.firstOrNull { it.code == view.getInt(16) } ?: return null
+        val wDrive = view.getFloat(20)
+        val wMix = view.getFloat(24)
+        val dMode = DitherMode.entries.firstOrNull { it.code == view.getInt(28) } ?: return null
+        if (!cMix.isFinite() || cMix !in 0f..1f || !cGain.isFinite() || cGain !in -18f..12f ||
+            !wDrive.isFinite() || wDrive !in 0f..1f || !wMix.isFinite() || wMix !in 0f..1f
+        ) return null
+        val bands = List(ProDspSettings.PRO_PARAMETRIC_BAND_COUNT) { i ->
+            val ch = PeqChannelMode.entries.firstOrNull { it.code == (view.get(32 + i).toInt() and 0xFF) }
+                ?: return null
+            ProParametricBandConfig(
+                frequencyHz = ProDspSettings.DEFAULT_PRO_PEQ_FREQS_HZ[i],
+                channelMode = ch
+            )
+        }
+        return ProDspSettings(
+            parametricBands = bands,
+            convolverEnabled = (flags and FLAG_CONVOLVER_ENABLED) != 0,
+            convolverMix = cMix,
+            convolverGainDb = cGain,
+            warmthMode = wMode,
+            warmthDrive = wDrive,
+            warmthMix = wMix,
+            ditherMode = dMode
+        )
+    }
+}
+
+/**
  * SharedPreferences persistence store for [ProDspSettings]. Included in `AppBackupManager`.
  */
 object ProDspSettingsStore {
@@ -455,6 +608,15 @@ object ProDspSettingsStore {
             .put("msMonitorMode", safe.msMonitorMode.code)
             .put("fineVolumeEnabled", safe.fineVolumeEnabled)
             .put("fineVolumeStep", safe.fineVolumeStep)
+            .put("convolverEnabled", safe.convolverEnabled)
+            .put("convolverMix", safe.convolverMix.toDouble())
+            .put("convolverGainDb", safe.convolverGainDb.toDouble())
+            .put("convolverIrName", safe.convolverIrName)
+            .put("convolverPresetId", safe.convolverPresetId)
+            .put("warmthMode", safe.warmthMode.code)
+            .put("warmthDrive", safe.warmthDrive.toDouble())
+            .put("warmthMix", safe.warmthMix.toDouble())
+            .put("ditherMode", safe.ditherMode.code)
         val mb = JSONObject()
             .put("enabled", safe.multiband.enabled)
             .put("lowXoverHz", safe.multiband.lowXoverHz.toDouble())
@@ -481,6 +643,7 @@ object ProDspSettingsStore {
                         .put("freqHz", p.frequencyHz.toDouble())
                         .put("gainDb", p.gainDb.toDouble())
                         .put("q", p.q.toDouble())
+                        .put("channelMode", p.channelMode.code)
                 )
             }
         })
@@ -524,7 +687,8 @@ object ProDspSettingsStore {
                     slopeOrder = o.optInt("slopeOrder", 1),
                     frequencyHz = o.optDouble("freqHz", defFreq.toDouble()).toFloat(),
                     gainDb = o.optDouble("gainDb", 0.0).toFloat(),
-                    q = o.optDouble("q", 1.0).toFloat()
+                    q = o.optDouble("q", 1.0).toFloat(),
+                    channelMode = PeqChannelMode.fromCode(o.optInt("channelMode", 0))
                 ).normalized(defFreq)
             } else {
                 ProParametricBandConfig(frequencyHz = defFreq)
@@ -542,7 +706,16 @@ object ProDspSettingsStore {
             invertR = root.optBoolean("invertR", false),
             msMonitorMode = MsMonitorMode.fromCode(root.optInt("msMonitorMode", 0)),
             fineVolumeEnabled = root.optBoolean("fineVolumeEnabled", false),
-            fineVolumeStep = root.optInt("fineVolumeStep", ProDspSettings.FINE_VOLUME_MAX_STEP)
+            fineVolumeStep = root.optInt("fineVolumeStep", ProDspSettings.FINE_VOLUME_MAX_STEP),
+            convolverEnabled = root.optBoolean("convolverEnabled", false),
+            convolverMix = root.optDouble("convolverMix", 0.70).toFloat(),
+            convolverGainDb = root.optDouble("convolverGainDb", 0.0).toFloat(),
+            convolverIrName = root.optString("convolverIrName", ""),
+            convolverPresetId = root.optString("convolverPresetId", ""),
+            warmthMode = WarmthMode.fromCode(root.optInt("warmthMode", 0)),
+            warmthDrive = root.optDouble("warmthDrive", 0.35).toFloat(),
+            warmthMix = root.optDouble("warmthMix", 0.50).toFloat(),
+            ditherMode = DitherMode.fromCode(root.optInt("ditherMode", 0))
         ).normalized()
     }.getOrNull()
 }
@@ -636,8 +809,10 @@ object ProDspController {
     fun current(): VersionedSettings = ref.get()
 
     fun initialize(context: Context) {
-        val loaded = ProDspSettingsStore.load(context.applicationContext ?: context)
+        val appCtx = context.applicationContext ?: context
+        val loaded = ProDspSettingsStore.load(appCtx)
         publish(loaded)
+        ConvolverIrLoader.restoreForSettings(appCtx, loaded)
     }
 
     fun update(context: Context, next: ProDspSettings) {

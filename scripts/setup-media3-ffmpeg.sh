@@ -10,7 +10,7 @@ MEDIA3_BRANCH="1.5.1"
 FFMPEG_BRANCH="release/6.0"
 NDK_VERSION="$(cat "$(dirname "${BASH_SOURCE[0]}")/ndk-version.txt")"
 ANDROID_API="26"
-FFMPEG_CODECS="alac"
+FFMPEG_CODECS=(alac wavpack ape dsd_lsbf dsd_msbf dsd_lsbf_planar dsd_msbf_planar)
 
 MEDIA3_SOURCE_DIR="${MEDIA3_SOURCE_DIR:-${RUNNER_TEMP:-/tmp}/androidx-media}"
 NDK_PATH="${NDK_PATH:-${ANDROID_HOME:-}/ndk/${NDK_VERSION}}"
@@ -139,20 +139,97 @@ PY
   echo "Patched DefaultAudioSink: app AudioProcessorChain now runs on the float output path"
 }
 
+FFMPEG_AUDIOPHILE_CODECS_MARKER="// SHYNTAX: audiophile lossless codecs (WavPack, APE, DSD)"
+
+patch_ffmpeg_audiophile_codecs() {
+  local lib_file="${MEDIA3_SOURCE_DIR}/libraries/decoder_ffmpeg/src/main/java/androidx/media3/decoder/ffmpeg/FfmpegLibrary.java"
+  local dec_file="${MEDIA3_SOURCE_DIR}/libraries/decoder_ffmpeg/src/main/java/androidx/media3/decoder/ffmpeg/FfmpegAudioDecoder.java"
+  if [ ! -f "${lib_file}" ] || [ ! -f "${dec_file}" ]; then
+    echo "::error::FfmpegLibrary.java or FfmpegAudioDecoder.java not found" >&2
+    exit 1
+  fi
+  if grep -Fq "${FFMPEG_AUDIOPHILE_CODECS_MARKER}" "${lib_file}" && grep -Fq "${FFMPEG_AUDIOPHILE_CODECS_MARKER}" "${dec_file}"; then
+    echo "Media3 FFmpeg audiophile codec patch already applied"
+    return 0
+  fi
+  LIB_FILE="${lib_file}" DEC_FILE="${dec_file}" MARKER="${FFMPEG_AUDIOPHILE_CODECS_MARKER}" python3 - <<'PY'
+import os
+import sys
+
+marker = os.environ["MARKER"]
+
+lib_path = os.environ["LIB_FILE"]
+with open(lib_path, "r", encoding="utf-8", newline="") as f:
+    src = f.read()
+if marker not in src:
+    anchor = "      case MimeTypes.AUDIO_ALAC:\n        return \"alac\";\n"
+    replacement = (
+        "      case MimeTypes.AUDIO_ALAC:\n"
+        "        return \"alac\";\n"
+        "      " + marker + "\n"
+        "      case \"audio/x-wavpack\":\n"
+        "        return \"wavpack\";\n"
+        "      case \"audio/x-ape\":\n"
+        "        return \"ape\";\n"
+        "      case \"audio/x-dsd-lsbf\":\n"
+        "        return \"dsd_lsbf\";\n"
+        "      case \"audio/x-dsd-msbf\":\n"
+        "        return \"dsd_msbf\";\n"
+        "      case \"audio/x-dsd-lsbf-planar\":\n"
+        "        return \"dsd_lsbf_planar\";\n"
+        "      case \"audio/x-dsd-msbf-planar\":\n"
+        "        return \"dsd_msbf_planar\";\n"
+    )
+    if src.count(anchor) != 1:
+        sys.stderr.write("FfmpegLibrary anchor not found once\n")
+        sys.exit(1)
+    with open(lib_path, "w", encoding="utf-8", newline="") as f:
+        f.write(src.replace(anchor, replacement, 1))
+
+dec_path = os.environ["DEC_FILE"]
+with open(dec_path, "r", encoding="utf-8", newline="") as f:
+    dsrc = f.read()
+if marker not in dsrc:
+    danchor = (
+        "      case MimeTypes.AUDIO_AAC:\n"
+        "      case MimeTypes.AUDIO_OPUS:\n"
+        "        return initializationData.get(0);\n"
+    )
+    drep = (
+        "      case MimeTypes.AUDIO_AAC:\n"
+        "      case MimeTypes.AUDIO_OPUS:\n"
+        "        return initializationData.get(0);\n"
+        "      " + marker + "\n"
+        "      case \"audio/x-ape\":\n"
+        "      case \"audio/x-wavpack\":\n"
+        "        return initializationData.isEmpty() ? null : initializationData.get(0);\n"
+    )
+    if dsrc.count(danchor) != 1:
+        sys.stderr.write("FfmpegAudioDecoder anchor not found once\n")
+        sys.exit(1)
+    with open(dec_path, "w", encoding="utf-8", newline="") as f:
+        f.write(dsrc.replace(danchor, drep, 1))
+PY
+  echo "Patched Media3 FFmpeg decoder for WavPack, Monkey's Audio (APE), and DSD"
+}
+
 # The marker is only written after build_ffmpeg.sh succeeds and the cache is
 # only saved after this script succeeds, so a hit with the marker and key paths
 # in place means the whole tree is ready. Anything else rebuilds from scratch.
 if [ "${CACHE_HIT}" = "true" ] && [ -f "${BUILT_MARKER}" ] \
     && grep -Fxq "ndk=${NDK_VERSION}" "${BUILT_MARKER}" \
+    && grep -Fxq "codec=${FFMPEG_CODECS[*]}" "${BUILT_MARKER}" \
     && [ -f "${MEDIA3_SOURCE_DIR}/libraries/decoder_ffmpeg/build.gradle" ] \
     && [ -d "${MEDIA3_SOURCE_DIR}/libraries/decoder_ffmpeg/src/main/jni/ffmpeg" ]; then
   echo "Media3 FFmpeg cache hit; skipping clones and FFmpeg build"
   patch_decoder_ffmpeg_min_sdk
   patch_default_audio_sink_float_chain
+  patch_ffmpeg_audiophile_codecs
 else
   clone_with_retry "${MEDIA3_BRANCH}" https://github.com/androidx/media.git "${MEDIA3_SOURCE_DIR}"
   patch_decoder_ffmpeg_min_sdk
   patch_default_audio_sink_float_chain
+  patch_ffmpeg_audiophile_codecs
 
   FFMPEG_DIR="${MEDIA3_SOURCE_DIR}/libraries/decoder_ffmpeg/src/main/jni/ffmpeg"
   clone_with_retry "${FFMPEG_BRANCH}" https://github.com/FFmpeg/FFmpeg.git "${FFMPEG_DIR}"
@@ -160,7 +237,7 @@ else
   FFMPEG_MODULE_PATH="${MEDIA3_SOURCE_DIR}/libraries/decoder_ffmpeg/src/main"
   (
     cd "${FFMPEG_MODULE_PATH}/jni"
-    bash ./build_ffmpeg.sh "${FFMPEG_MODULE_PATH}" "${NDK_PATH}" linux-x86_64 "${ANDROID_API}" "${FFMPEG_CODECS}"
+    bash ./build_ffmpeg.sh "${FFMPEG_MODULE_PATH}" "${NDK_PATH}" linux-x86_64 "${ANDROID_API}" "${FFMPEG_CODECS[@]}"
   )
 
   printf '%s\n' \
@@ -168,7 +245,7 @@ else
     "ffmpeg=${FFMPEG_BRANCH}" \
     "ndk=${NDK_VERSION}" \
     "api=${ANDROID_API}" \
-    "codec=${FFMPEG_CODECS}" > "${BUILT_MARKER}"
+    "codec=${FFMPEG_CODECS[*]}" > "${BUILT_MARKER}"
 fi
 
 if [ -n "${GITHUB_ENV:-}" ]; then

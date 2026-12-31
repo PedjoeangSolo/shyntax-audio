@@ -1,5 +1,6 @@
 package com.shyntax.audio
 
+import android.content.Context
 import java.io.File
 import java.io.InputStream
 import java.util.zip.ZipInputStream
@@ -255,4 +256,75 @@ object MilkdropPresetStore {
         val index = presets.indexOfFirst { it.id == id }
         return if (index >= 0) index else 0
     }
+
+    /**
+     * Filter daftar preset Milkdrop berdasarkan kueri pencarian (nama/kategori)
+     * dan filter favorit saja. Preset favorit selalu diurutkan lebih dulu saat
+     * kueri kosong.
+     */
+    fun filterPresets(
+        presets: List<MilkdropPreset>,
+        query: String,
+        favoritesOnly: Boolean,
+        favoriteIds: Set<String>
+    ): List<MilkdropPreset> {
+        val needle = query.trim().lowercase()
+        val matching = presets.filter { preset ->
+            if (favoritesOnly && preset.id !in favoriteIds) return@filter false
+            if (needle.isEmpty()) return@filter true
+            preset.displayName.lowercase().contains(needle) ||
+                preset.category.lowercase().contains(needle) ||
+                (preset.isUser && "saya".contains(needle))
+        }
+        return if (favoritesOnly || favoriteIds.isEmpty()) {
+            matching
+        } else {
+            matching.sortedByDescending { it.id in favoriteIds }
+        }
+    }
 }
+
+/**
+ * Penyimpanan preferensi UX Milkdrop (favorit preset, kunci preset agar tidak
+ * berganti otomatis, dan sensitivitas beat 0.5x..2.5x).
+ */
+object MilkdropUxStore {
+    const val PREFS = "shyntax_milkdrop_ux"
+    private const val KEY_FAVORITES = "favorite_preset_ids"
+    private const val KEY_LOCKED = "preset_locked"
+    private const val KEY_BEAT_SENSITIVITY = "beat_sensitivity"
+
+    const val MIN_BEAT_SENSITIVITY = 0.5f
+    const val MAX_BEAT_SENSITIVITY = 2.5f
+
+    private fun prefs(context: Context) =
+        (context.applicationContext ?: context).getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    fun loadFavorites(context: Context): Set<String> =
+        prefs(context).getStringSet(KEY_FAVORITES, emptySet()).orEmpty().toSet()
+
+    fun toggleFavorite(context: Context, presetId: String): Set<String> {
+        val next = loadFavorites(context).toMutableSet()
+        if (!next.add(presetId)) next.remove(presetId)
+        prefs(context).edit().putStringSet(KEY_FAVORITES, next).apply()
+        return next
+    }
+
+    fun isLocked(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_LOCKED, false)
+
+    fun setLocked(context: Context, locked: Boolean) {
+        prefs(context).edit().putBoolean(KEY_LOCKED, locked).apply()
+    }
+
+    fun loadBeatSensitivity(context: Context): Float =
+        prefs(context).getFloat(KEY_BEAT_SENSITIVITY, 1.0f)
+            .coerceIn(MIN_BEAT_SENSITIVITY, MAX_BEAT_SENSITIVITY)
+
+    fun saveBeatSensitivity(context: Context, sensitivity: Float): Float {
+        val clamped = sensitivity.coerceIn(MIN_BEAT_SENSITIVITY, MAX_BEAT_SENSITIVITY)
+        prefs(context).edit().putFloat(KEY_BEAT_SENSITIVITY, clamped).apply()
+        return clamped
+    }
+}
+

@@ -42,18 +42,21 @@ object AutoEqTxtParser {
     private val BW_OCT_REGEX = Regex("""\bBW\s+Oct\s+([+-]?\d+(?:[.,]\d+)?)""", RegexOption.IGNORE_CASE)
     private val SLOPE_DB_REGEX = Regex("""\b(12|24|36|48)\s*dB(?:/oct)?\b""", RegexOption.IGNORE_CASE)
 
+    const val MAX_INPUT_CHARS: Int = 256 * 1024
+
     /**
      * Parses an EqualizerAPO / AutoEQ / REW text payload into up to 10 [ProParametricBandConfig]
      * bands plus optional preamp. Returns `null` if neither Preamp nor any valid Filter was found.
      */
-    fun parse(rawText: String): ParseResult? {
-        if (rawText.isBlank()) return null
+    fun parse(rawText: String?): ParseResult? {
+        if (rawText.isNullOrBlank() || rawText.length > MAX_INPUT_CHARS) return null
 
         var preampDb: Float? = null
         val parsed = ArrayList<ProParametricBandConfig>(16)
 
-        for (rawLine in rawText.lineSequence()) {
-            val line = rawLine.substringBefore('#').substringBefore("//").trim()
+        val cleaned = rawText.removePrefix("\uFEFF")
+        for (rawLine in cleaned.lineSequence()) {
+            val line = rawLine.substringBefore('#').substringBefore("//").substringBefore(';').trim()
             if (line.isEmpty()) continue
 
             val preampMatch = PREAMP_REGEX.find(line)

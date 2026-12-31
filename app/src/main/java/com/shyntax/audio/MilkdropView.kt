@@ -30,6 +30,7 @@ class MilkdropView(context: Context) : GLSurfaceView(context) {
     private val pcmBuffer = FloatArray(MilkdropPcmBridge.SAMPLE_COUNT)
 
     @Volatile private var targetFps: Int = 30
+    @Volatile private var beatSensitivity: Float = 1.0f
     @Volatile private var pendingPreset: MilkdropPreset? = null
     @Volatile private var currentPreset: MilkdropPreset? = null
     @Volatile private var surfaceReady: Boolean = false
@@ -58,6 +59,10 @@ class MilkdropView(context: Context) : GLSurfaceView(context) {
         if (surfaceReady) {
             queueEvent { engine.setFps(targetFps) }
         }
+    }
+
+    fun setBeatSensitivity(sensitivity: Float) {
+        beatSensitivity = sensitivity.coerceIn(0.5f, 2.5f)
     }
 
     /**
@@ -137,7 +142,7 @@ class MilkdropView(context: Context) : GLSurfaceView(context) {
                 GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
                 return
             }
-            MilkdropPcmBridge.fillFromFeed(pcmBuffer)
+            MilkdropPcmBridge.fillFromFeed(pcmBuffer, beatSensitivity)
             engine.addPcmFloat(pcmBuffer)
             engine.renderFrame()
         }

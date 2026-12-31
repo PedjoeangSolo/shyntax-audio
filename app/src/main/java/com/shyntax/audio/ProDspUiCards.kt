@@ -235,8 +235,9 @@ internal fun ProParametric10BandEditor(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
+                        val chSuffix = if (band.channelMode != PeqChannelMode.STEREO) " • ${band.channelMode.shortLabel}" else ""
                         Text(
-                            text = "B${idx + 1} • ${proFilterShortLabel(band.filterType)}",
+                            text = "B${idx + 1} • ${proFilterShortLabel(band.filterType)}$chSuffix",
                             color = if (isSel) ShyntaxIce else ShyntaxMuted,
                             fontSize = 9.5.sp,
                             fontWeight = FontWeight.Bold,
@@ -285,12 +286,13 @@ internal fun ProParametric10BandEditor(
                 ) {
                     Column(modifier = Modifier.weight(1f).padding(end = 6.dp)) {
                         Text(
-                            text = "PRO BAND ${safeBand + 1}/10 • ${proFilterFullLabel(active.filterType)}",
+                            text = "PRO BAND ${safeBand + 1}/10 • ${proFilterFullLabel(active.filterType)} • ${active.channelMode.label}",
                             color = ShyntaxIce,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
                             letterSpacing = 1.1.sp,
-                            maxLines = 1
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Text(
                             text = "${formatProFreqFull(active.frequencyHz)} • ${active.slopeDbPerOct} dB/oct • Q ${String.format(Locale.US, "%.2f", active.q)}",
@@ -413,6 +415,44 @@ internal fun ProParametric10BandEditor(
                             ) {
                                 Text(
                                     text = lbl,
+                                    color = if (isSel) ShyntaxOnIce else ShyntaxText,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Dual-Mono (L / R) & Mid/Side (M / S) Per-Band Routing
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        "KANAL (DUAL-MONO L/R • MID/SIDE)",
+                        color = ShyntaxMuted,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.sp
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        PeqChannelMode.entries.forEach { mode ->
+                            val isSel = active.channelMode == mode
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(if (isSel) shyntaxIceGlowBrush() else shyntaxGlassCardBrush())
+                                    .border(1.dp, shyntaxGlassBorderBrush(highlighted = isSel), RoundedCornerShape(9.dp))
+                                    .clickable { updateBand(safeBand) { it.copy(channelMode = mode) } }
+                                    .padding(vertical = 6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = mode.shortLabel,
                                     color = if (isSel) ShyntaxOnIce else ShyntaxText,
                                     fontSize = 10.5.sp,
                                     fontWeight = FontWeight.Bold,
@@ -1713,4 +1753,393 @@ private fun StudioMeterMiniTile(
         )
     }
 }
+
+/**
+ * Partitioned FFT FIR Convolver card (built-in Studio IR presets + custom `.wav` IR import,
+ * dry/wet mix 0..100%, trim gain -18..+12 dB).
+ */
+@Composable
+internal fun ConvolverFirCard(
+    proSettings: ProDspSettings,
+    onUpdateProSettings: (ProDspSettings) -> Unit
+) {
+    val context = LocalContext.current
+    var statusMsg by remember { mutableStateOf<String?>(null) }
+    val loadedIr = ConvolverIrMailbox.current().ir
+
+    val wavPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            val displayName = uri.lastPathSegment?.substringAfterLast('/') ?: "Custom IR.wav"
+            val decoded = ConvolverIrLoader.importFromUri(context, uri, displayName)
+            if (decoded != null) {
+                statusMsg = "Dimuat: ${decoded.name} (${decoded.channels}ch, ${decoded.sampleRate / 1000} kHz, ${decoded.durationMs} ms)"
+                onUpdateProSettings(
+                    proSettings.copy(
+                        convolverEnabled = true,
+                        convolverIrName = decoded.name,
+                        convolverPresetId = "custom"
+                    )
+                )
+            } else {
+                statusMsg = "Berkas WAV tidak valid (mendukung PCM 16/24/32-bit & Float32, mono/stereo, maks 16 MB)."
+            }
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(shyntaxGlassCardBrush(highlighted = proSettings.convolverEnabled))
+            .border(1.dp, shyntaxGlassBorderBrush(highlighted = proSettings.convolverEnabled), RoundedCornerShape(18.dp))
+            .padding(14.dp)
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                    Text(
+                        text = "CONVOLVER FIR (IMPULSE RESPONSE)",
+                        color = ShyntaxIce,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.1.sp,
+                        maxLines = 1
+                    )
+                    Text(
+                        text = "FFT Overlap-Add stereo • Preset ruang & impor .WAV IR",
+                        color = ShyntaxMuted,
+                        fontSize = 11.sp
+                    )
+                }
+                Switch(
+                    checked = proSettings.convolverEnabled,
+                    onCheckedChange = { enable ->
+                        if (enable && ConvolverIrMailbox.current().ir == null) {
+                            val preset = BuiltInConvolverPreset.fromId(proSettings.convolverPresetId)
+                                ?: BuiltInConvolverPreset.STUDIO_ROOM
+                            val ir = ConvolverIrLoader.generateBuiltInPreset(preset)
+                            ConvolverIrMailbox.publish(ir)
+                            onUpdateProSettings(
+                                proSettings.copy(
+                                    convolverEnabled = true,
+                                    convolverIrName = ir.name,
+                                    convolverPresetId = preset.id
+                                )
+                            )
+                        } else {
+                            onUpdateProSettings(proSettings.copy(convolverEnabled = enable))
+                        }
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = ShyntaxOnIce,
+                        checkedTrackColor = ShyntaxIce,
+                        uncheckedThumbColor = ShyntaxMuted,
+                        uncheckedTrackColor = ShyntaxPanelRaised,
+                        uncheckedBorderColor = ShyntaxBorder
+                    )
+                )
+            }
+
+            // Built-in studio IR preset pills
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                BuiltInConvolverPreset.entries.forEach { preset ->
+                    val isSel = proSettings.convolverPresetId == preset.id
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (isSel) shyntaxIceGlowBrush() else shyntaxGlassCardBrush())
+                            .border(1.dp, shyntaxGlassBorderBrush(highlighted = isSel), RoundedCornerShape(10.dp))
+                            .clickable {
+                                val ir = ConvolverIrLoader.generateBuiltInPreset(preset)
+                                ConvolverIrMailbox.publish(ir)
+                                statusMsg = "${preset.label} aktif (${preset.detail})"
+                                onUpdateProSettings(
+                                    proSettings.copy(
+                                        convolverEnabled = true,
+                                        convolverIrName = preset.label,
+                                        convolverPresetId = preset.id
+                                    )
+                                )
+                            }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = preset.label,
+                            color = if (isSel) ShyntaxOnIce else ShyntaxText,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            }
+
+            // Import custom .wav IR & Clear actions
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(ShyntaxIce.copy(alpha = 0.14f))
+                        .border(1.dp, ShyntaxIce.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                        .clickable { wavPicker.launch(arrayOf("audio/wav", "audio/x-wav", "audio/*", "*/*")) }
+                        .padding(vertical = 8.dp, horizontal = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "Impor .WAV IR…",
+                        color = ShyntaxIce,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+                if (proSettings.convolverIrName.isNotBlank() || loadedIr != null) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(ShyntaxPanelRaised)
+                            .border(1.dp, ShyntaxBorder, RoundedCornerShape(10.dp))
+                            .clickable {
+                                ConvolverIrMailbox.publish(null)
+                                statusMsg = "IR dilepas."
+                                onUpdateProSettings(
+                                    proSettings.copy(
+                                        convolverEnabled = false,
+                                        convolverIrName = "",
+                                        convolverPresetId = ""
+                                    )
+                                )
+                            }
+                            .padding(vertical = 8.dp, horizontal = 12.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Lepas IR",
+                            color = ShyntaxMuted,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            }
+
+            val activeLabel = when {
+                loadedIr != null -> "IR Aktif: ${loadedIr.name} • ${loadedIr.channels}ch • ${loadedIr.sampleRate / 1000} kHz • ${loadedIr.durationMs} ms"
+                proSettings.convolverIrName.isNotBlank() -> "IR Tersimpan: ${proSettings.convolverIrName}"
+                else -> "Belum ada IR dimuat. Pilih preset ruang atau impor berkas .wav."
+            }
+            Text(
+                text = statusMsg ?: activeLabel,
+                color = if (proSettings.convolverEnabled) ShyntaxIce else ShyntaxMuted,
+                fontSize = 11.sp
+            )
+
+            if (proSettings.convolverEnabled) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("Dry / Wet Mix", color = ShyntaxText, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                        Text("${(proSettings.convolverMix * 100f).roundToInt()}%", color = ShyntaxIce, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                    }
+                    ShyntaxAudioSlider(
+                        value = proSettings.convolverMix,
+                        onValueChange = { onUpdateProSettings(proSettings.copy(convolverMix = it)) },
+                        valueRange = 0f..1f
+                    )
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("Gain Trim IR", color = ShyntaxText, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                        Text(String.format(Locale.US, "%+.1f dB", proSettings.convolverGainDb), color = ShyntaxIce, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                    }
+                    ShyntaxAudioSlider(
+                        value = proSettings.convolverGainDb,
+                        onValueChange = { onUpdateProSettings(proSettings.copy(convolverGainDb = it)) },
+                        valueRange = -18f..12f
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Tube Triode / Analog Tape Harmonic Warmth (auto 2× Kaiser FIR oversampled) +
+ * Psychoacoustic F-Weighted Noise-Shaped Dither control card.
+ */
+@Composable
+internal fun HarmonicWarmthAndDitherCard(
+    proSettings: ProDspSettings,
+    onUpdateProSettings: (ProDspSettings) -> Unit
+) {
+    val warmthActive = proSettings.warmthMode != WarmthMode.OFF
+    val highlighted = warmthActive || proSettings.ditherMode != DitherMode.OFF
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(shyntaxGlassCardBrush(highlighted = highlighted))
+            .border(1.dp, shyntaxGlassBorderBrush(highlighted = highlighted), RoundedCornerShape(18.dp))
+            .padding(14.dp)
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "HARMONIK ANALOG & NOISE-SHAPED DITHER",
+                    color = ShyntaxIce,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.1.sp,
+                    maxLines = 1
+                )
+                Text(
+                    text = "Saturasi Tabung/Pita 2× oversampled anti-aliasing + F-Weighted psychoacoustic dither",
+                    color = ShyntaxMuted,
+                    fontSize = 11.sp
+                )
+            }
+
+            // Warmth Mode Selector (Mati / Tabung Triode / Pita Analog)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                WarmthMode.entries.forEach { mode ->
+                    val isSel = proSettings.warmthMode == mode
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (isSel) shyntaxIceGlowBrush() else shyntaxGlassCardBrush())
+                            .border(1.dp, shyntaxGlassBorderBrush(highlighted = isSel), RoundedCornerShape(10.dp))
+                            .clickable { onUpdateProSettings(proSettings.copy(warmthMode = mode)) }
+                            .padding(vertical = 7.dp, horizontal = 4.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = mode.label,
+                            color = if (isSel) ShyntaxOnIce else ShyntaxText,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            if (warmthActive) {
+                Text(
+                    text = "${proSettings.warmthMode.detail} — bebas lipatan aliasing frekuensi tinggi",
+                    color = ShyntaxIce,
+                    fontSize = 11.sp
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("Drive Harmonik", color = ShyntaxText, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                        Text("${(proSettings.warmthDrive * 100f).roundToInt()}%", color = ShyntaxIce, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                    }
+                    ShyntaxAudioSlider(
+                        value = proSettings.warmthDrive,
+                        onValueChange = { onUpdateProSettings(proSettings.copy(warmthDrive = it)) },
+                        valueRange = 0f..1f
+                    )
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("Campuran (Mix)", color = ShyntaxText, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                        Text("${(proSettings.warmthMix * 100f).roundToInt()}%", color = ShyntaxIce, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                    }
+                    ShyntaxAudioSlider(
+                        value = proSettings.warmthMix,
+                        onValueChange = { onUpdateProSettings(proSettings.copy(warmthMix = it)) },
+                        valueRange = 0f..1f
+                    )
+                }
+            }
+
+            HorizontalDivider(color = ShyntaxBorder.copy(alpha = 0.55f))
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "DITHER KELUARAN (TPDF / F-WEIGHTED)",
+                    color = ShyntaxMuted,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.sp
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    DitherMode.entries.forEach { dMode ->
+                        val isSel = proSettings.ditherMode == dMode
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (isSel) shyntaxIceGlowBrush() else shyntaxGlassCardBrush())
+                                .border(1.dp, shyntaxGlassBorderBrush(highlighted = isSel), RoundedCornerShape(10.dp))
+                                .clickable { onUpdateProSettings(proSettings.copy(ditherMode = dMode)) }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = dMode.label,
+                                color = if (isSel) ShyntaxOnIce else ShyntaxText,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = when (proSettings.ditherMode) {
+                        DitherMode.OFF -> "Off — output Float32 tanpa tambahan noise kuantisasi."
+                        DitherMode.TPDF_16 -> "TPDF 16-bit standar — ideal untuk DAC/Bluetooth 16-bit."
+                        DitherMode.TPDF_24 -> "TPDF 24-bit halus — untuk DAC USB/internal 24-bit."
+                        DitherMode.F_WEIGHTED_16 -> "F-Weighted 16-bit — menggeser noise kuantisasi menjauh dari 1–5 kHz ke >16 kHz."
+                        DitherMode.F_WEIGHTED_24 -> "F-Weighted 24-bit mastering — lantai noise psikoakustik ultra-senyap."
+                    },
+                    color = ShyntaxMuted,
+                    fontSize = 11.sp
+                )
+            }
+        }
+    }
+}
+
 

@@ -377,6 +377,13 @@ internal interface RustDspBackend {
         RustDspBridge.STATUS_OK
     fun applyProExtension(handle: Long, payload: ByteBuffer, byteLength: Int): Int =
         RustDspBridge.STATUS_OK
+    fun applyBeta12Extension(handle: Long, payload: ByteBuffer, byteLength: Int): Int =
+        RustDspBridge.STATUS_OK
+    fun loadConvolverIr(handle: Long, irSamples: FloatArray, irChannels: Int, irSampleRate: Int): Int =
+        RustDspBridge.STATUS_OK
+    fun clearConvolverIr(handle: Long): Int = RustDspBridge.STATUS_OK
+    fun startCrossfadeTail(handle: Long, interleavedTail: FloatArray): Int = RustDspBridge.STATUS_OK
+    fun clearCrossfadeTail(handle: Long): Int = RustDspBridge.STATUS_OK
     fun applySnapshot(handle: Long, snapshot: ByteBuffer, byteLength: Int): Int
     fun readMeter(handle: Long, outBuffer: ByteBuffer, byteLength: Int): Int
     fun readStudioMeter(handle: Long, outValues: FloatArray): Int =
@@ -478,6 +485,8 @@ class RustDspEngine internal constructor(
         ByteBuffer.allocateDirect(RustDspBridge.SNAPSHOT_V2_BYTE_SIZE).order(ByteOrder.LITTLE_ENDIAN)
     private val proExtBuffer: ByteBuffer =
         ByteBuffer.allocateDirect(ProDspExtensionCodec.BYTE_SIZE).order(ByteOrder.LITTLE_ENDIAN)
+    private val beta12ExtBuffer: ByteBuffer =
+        ByteBuffer.allocateDirect(Beta12ExtensionCodec.BYTE_SIZE).order(ByteOrder.LITTLE_ENDIAN)
     private val meterBuffer: ByteBuffer =
         ByteBuffer.allocateDirect(RustDspBridge.METER_V1_BYTE_SIZE).order(ByteOrder.LITTLE_ENDIAN)
 
@@ -534,8 +543,9 @@ class RustDspEngine internal constructor(
     }
 
     /**
-     * Encodes and atomically applies the 292-byte Pro DSP Extension V1 sideband
-     * (10-band Pro PEQ, 3-band Multiband Compressor, BS2B preset, 2x Oversampling, Float64 internal).
+     * Encodes and atomically applies both the 292-byte Pro DSP Extension V1 sideband
+     * and the 56-byte Beta.12 Extension V2 sideband (Convolver FIR, Dual-Mono/Mid-Side PEQ,
+     * Tube/Tape Harmonic Warmth, F-Weighted Dither).
      */
     fun applyProExtension(settings: ProDspSettings): Int {
         if (isClosed) return RustDspBridge.STATUS_INVALID_HANDLE
@@ -544,10 +554,65 @@ class RustDspEngine internal constructor(
                 RustDspBridge.STATUS_INVALID_SNAPSHOT
             } else {
                 try {
-                    backend.applyProExtension(handle, proExtBuffer, ProDspExtensionCodec.BYTE_SIZE)
+                    val statusV1 = backend.applyProExtension(handle, proExtBuffer, ProDspExtensionCodec.BYTE_SIZE)
+                    if (statusV1 != RustDspBridge.STATUS_OK) {
+                        statusV1
+                    } else if (!Beta12ExtensionCodec.encodeInto(settings, beta12ExtBuffer)) {
+                        RustDspBridge.STATUS_INVALID_SNAPSHOT
+                    } else {
+                        backend.applyBeta12Extension(handle, beta12ExtBuffer, Beta12ExtensionCodec.BYTE_SIZE)
+                    }
                 } catch (_: LinkageError) {
                     RustDspBridge.STATUS_NATIVE_UNAVAILABLE
                 }
+            }
+        }
+    }
+
+    fun loadConvolverIr(samples: FloatArray, irChannels: Int, irSampleRate: Int): Int {
+        if (isClosed) return RustDspBridge.STATUS_INVALID_HANDLE
+        if (samples.isEmpty() || irChannels !in 1..2 || irSampleRate !in 8_000..384_000) {
+            return RustDspBridge.STATUS_INVALID_SNAPSHOT
+        }
+        return withPinnedHandle(RustDspBridge.STATUS_INVALID_HANDLE) { handle ->
+            try {
+                backend.loadConvolverIr(handle, samples, irChannels, irSampleRate)
+            } catch (_: LinkageError) {
+                RustDspBridge.STATUS_NATIVE_UNAVAILABLE
+            }
+        }
+    }
+
+    fun clearConvolverIr(): Int {
+        if (isClosed) return RustDspBridge.STATUS_INVALID_HANDLE
+        return withPinnedHandle(RustDspBridge.STATUS_INVALID_HANDLE) { handle ->
+            try {
+                backend.clearConvolverIr(handle)
+            } catch (_: LinkageError) {
+                RustDspBridge.STATUS_NATIVE_UNAVAILABLE
+            }
+        }
+    }
+
+    fun startCrossfadeTail(interleavedTail: FloatArray): Int {
+        if (isClosed) return RustDspBridge.STATUS_INVALID_HANDLE
+        if (interleavedTail.isEmpty()) return RustDspBridge.STATUS_INVALID_SNAPSHOT
+        return withPinnedHandle(RustDspBridge.STATUS_INVALID_HANDLE) { handle ->
+            try {
+                backend.startCrossfadeTail(handle, interleavedTail)
+            } catch (_: LinkageError) {
+                RustDspBridge.STATUS_NATIVE_UNAVAILABLE
+            }
+        }
+    }
+
+    fun clearCrossfadeTail(): Int {
+        if (isClosed) return RustDspBridge.STATUS_INVALID_HANDLE
+        return withPinnedHandle(RustDspBridge.STATUS_INVALID_HANDLE) { handle ->
+            try {
+                backend.clearCrossfadeTail(handle)
+            } catch (_: LinkageError) {
+                RustDspBridge.STATUS_NATIVE_UNAVAILABLE
             }
         }
     }
@@ -1035,6 +1100,21 @@ object RustDspBridge {
         override fun applyProExtension(handle: Long, payload: ByteBuffer, byteLength: Int): Int =
             nativeApplyProExtension(handle, payload, byteLength)
 
+        override fun applyBeta12Extension(handle: Long, payload: ByteBuffer, byteLength: Int): Int =
+            nativeApplyBeta12Extension(handle, payload, byteLength)
+
+        override fun loadConvolverIr(handle: Long, irSamples: FloatArray, irChannels: Int, irSampleRate: Int): Int =
+            nativeLoadConvolverIr(handle, irSamples, irChannels, irSampleRate)
+
+        override fun clearConvolverIr(handle: Long): Int =
+            nativeClearConvolverIr(handle)
+
+        override fun startCrossfadeTail(handle: Long, interleavedTail: FloatArray): Int =
+            nativeStartCrossfadeTail(handle, interleavedTail)
+
+        override fun clearCrossfadeTail(handle: Long): Int =
+            nativeClearCrossfadeTail(handle)
+
         override fun applySnapshot(handle: Long, snapshot: ByteBuffer, byteLength: Int): Int =
             nativeApplySnapshot(handle, snapshot, byteLength)
 
@@ -1260,6 +1340,53 @@ object RustDspBridge {
         try { nativeAAudioClose(handle) } catch (_: LinkageError) {}
     }
 
+    // Safe DSD 1-bit FIR Decimator wrappers (never throw on host JVM)
+    fun dsdCreate(channels: Int, decimationFactor: Int, lsbFirst: Boolean): Long {
+        if (!loader.isAvailable()) return 0L
+        return try { nativeDsdCreate(channels, decimationFactor, lsbFirst) } catch (_: LinkageError) { 0L }
+    }
+
+    fun dsdDecodePlanar(handle: Long, planarBytes: ByteArray, bytesPerChannel: Int, outPcm: FloatArray): Int {
+        if (!loader.isAvailable() || handle == 0L) return STATUS_NATIVE_UNAVAILABLE
+        return try { nativeDsdDecodePlanar(handle, planarBytes, bytesPerChannel, outPcm) } catch (_: LinkageError) { STATUS_NATIVE_UNAVAILABLE }
+    }
+
+    fun dsdDecodeInterleaved(handle: Long, interleavedBytes: ByteArray, byteLength: Int, outPcm: FloatArray): Int {
+        if (!loader.isAvailable() || handle == 0L) return STATUS_NATIVE_UNAVAILABLE
+        return try { nativeDsdDecodeInterleaved(handle, interleavedBytes, byteLength, outPcm) } catch (_: LinkageError) { STATUS_NATIVE_UNAVAILABLE }
+    }
+
+    fun dsdReset(handle: Long): Int {
+        if (!loader.isAvailable() || handle == 0L) return STATUS_NATIVE_UNAVAILABLE
+        return try { nativeDsdReset(handle) } catch (_: LinkageError) { STATUS_NATIVE_UNAVAILABLE }
+    }
+
+    fun dsdDestroy(handle: Long) {
+        if (!loader.isAvailable() || handle == 0L) return
+        try { nativeDsdDestroy(handle) } catch (_: LinkageError) {}
+    }
+
+    // Safe Offline EBU R128 / ReplayGain 2.0 Analyzer wrappers
+    fun r128Create(sampleRate: Int, channels: Int): Long {
+        if (!loader.isAvailable()) return 0L
+        return try { nativeR128Create(sampleRate, channels) } catch (_: LinkageError) { 0L }
+    }
+
+    fun r128Feed(handle: Long, interleavedSamples: FloatArray, sampleCount: Int): Int {
+        if (!loader.isAvailable() || handle == 0L) return STATUS_NATIVE_UNAVAILABLE
+        return try { nativeR128Feed(handle, interleavedSamples, sampleCount) } catch (_: LinkageError) { STATUS_NATIVE_UNAVAILABLE }
+    }
+
+    fun r128Finish(handle: Long, outValues: FloatArray): Int {
+        if (!loader.isAvailable() || handle == 0L) return STATUS_NATIVE_UNAVAILABLE
+        return try { nativeR128Finish(handle, outValues) } catch (_: LinkageError) { STATUS_NATIVE_UNAVAILABLE }
+    }
+
+    fun r128Destroy(handle: Long) {
+        if (!loader.isAvailable() || handle == 0L) return
+        try { nativeR128Destroy(handle) } catch (_: LinkageError) {}
+    }
+
     private external fun nativeCreate(sampleRate: Int, channels: Int): Long
     private external fun nativeSetEnabled(handle: Long, enabled: Boolean): Int
     private external fun nativeSetGain(handle: Long, gain: Float): Int
@@ -1270,6 +1397,16 @@ object RustDspBridge {
         ditherBits: Int
     ): Int
     private external fun nativeApplyProExtension(handle: Long, payload: ByteBuffer, byteLength: Int): Int
+    private external fun nativeApplyBeta12Extension(handle: Long, payload: ByteBuffer, byteLength: Int): Int
+    private external fun nativeLoadConvolverIr(
+        handle: Long,
+        irSamples: FloatArray,
+        irChannels: Int,
+        irSampleRate: Int
+    ): Int
+    private external fun nativeClearConvolverIr(handle: Long): Int
+    private external fun nativeStartCrossfadeTail(handle: Long, interleavedTail: FloatArray): Int
+    private external fun nativeClearCrossfadeTail(handle: Long): Int
     private external fun nativeApplySnapshot(handle: Long, snapshot: ByteBuffer, byteLength: Int): Int
     private external fun nativeReadMeter(handle: Long, outBuffer: ByteBuffer, byteLength: Int): Int
     private external fun nativeReadStudioMeter(handle: Long, outValues: FloatArray): Int
@@ -1277,6 +1414,27 @@ object RustDspBridge {
     private external fun nativeResetState(handle: Long): Int
     private external fun nativeProcess(handle: Long, buffer: ByteBuffer, sampleCount: Int): Int
     private external fun nativeDestroy(handle: Long)
+
+    private external fun nativeDsdCreate(channels: Int, decimationFactor: Int, lsbFirst: Boolean): Long
+    private external fun nativeDsdDecodePlanar(
+        handle: Long,
+        planarBytes: ByteArray,
+        bytesPerChannel: Int,
+        outPcm: FloatArray
+    ): Int
+    private external fun nativeDsdDecodeInterleaved(
+        handle: Long,
+        interleavedBytes: ByteArray,
+        byteLength: Int,
+        outPcm: FloatArray
+    ): Int
+    private external fun nativeDsdReset(handle: Long): Int
+    private external fun nativeDsdDestroy(handle: Long)
+
+    private external fun nativeR128Create(sampleRate: Int, channels: Int): Long
+    private external fun nativeR128Feed(handle: Long, interleavedSamples: FloatArray, sampleCount: Int): Int
+    private external fun nativeR128Finish(handle: Long, outValues: FloatArray): Int
+    private external fun nativeR128Destroy(handle: Long)
 
     private external fun nativeAAudioProbe(sampleRate: Int, channels: Int, outStats: IntArray): Int
     private external fun nativeAAudioOpen(

@@ -116,10 +116,15 @@ class PlaybackService : MediaLibraryService() {
                 )
             }
         }
-        // Media3 1.5.1 ships no AIFF extractor, so append the app's own AiffExtractor to the
-        // default extractors; every other format keeps using the stock Media3 extractors.
+        // Media3 1.5.1 ships no AIFF/DSD/WavPack/APE extractors, so append Shyntax's own
+        // lossless audiophile extractors alongside the stock Media3 extractors.
         val extractorsFactory = ExtractorsFactory {
-            DefaultExtractorsFactory().createExtractors() + AiffExtractor()
+            DefaultExtractorsFactory().createExtractors() + arrayOf(
+                AiffExtractor(),
+                DsdExtractor(),
+                WavPackExtractor(),
+                ApeExtractor()
+            )
         }
         val mediaSourceFactory = DefaultMediaSourceFactory(this, extractorsFactory)
         val player = ExoPlayer.Builder(this, renderersFactory)
@@ -161,6 +166,11 @@ class PlaybackService : MediaLibraryService() {
             }
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO &&
+                    !ShyntaxFeatureSettingsStore.load(this@PlaybackService).gaplessPlayback
+                ) {
+                    antiPop.requestFadeOut()
+                }
                 AudioOutputMonitor.updateLoadedPlayerTrack(player)
                 pushWidgetUpdate(player)
             }
@@ -171,6 +181,14 @@ class PlaybackService : MediaLibraryService() {
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 AudioOutputMonitor.onAudioTrackLifecycleHint(expectingPlayback = isPlaying)
+                if (GlobalEqController.isEnabled(this@PlaybackService)) {
+                    GlobalEqController.sync(
+                        context = this@PlaybackService,
+                        settings = AudioEffectSettingsStore.load(this@PlaybackService),
+                        limiterEnabled = AudioEffectSettingsStore.loadLimiterEnabled(this@PlaybackService),
+                        shyntaxIsPlaying = isPlaying
+                    )
+                }
                 pushWidgetUpdate(player)
             }
 
@@ -316,6 +334,9 @@ class PlaybackService : MediaLibraryService() {
             val shortCodec = when {
                 mime.contains("flac") -> "FLAC"
                 mime.contains("alac") -> "ALAC"
+                mime.contains("wavpack") -> "WV"
+                mime.contains("ape") -> "APE"
+                mime.contains("dsd") -> "DSD"
                 mime.contains("opus") -> "OPUS"
                 mime.contains("vorbis") -> "OGG"
                 mime.contains("mpeg") || mime.contains("mp3") -> "MP3"

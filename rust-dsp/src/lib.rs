@@ -25,7 +25,12 @@
 //!   and explicit `from_*_bytes` / `to_*_bytes`.
 
 pub mod aaudio;
+pub mod beta12_ext;
 pub mod biquad;
+pub mod convolver;
+pub mod crossfade;
+pub mod dither;
+pub mod dsd;
 pub mod engine;
 pub mod limiter;
 pub mod loudness;
@@ -37,21 +42,24 @@ pub mod pro_ext;
 pub mod resampler;
 pub mod reverb;
 pub mod stereo;
+pub mod warmth;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 
-use jni::objects::{JByteBuffer, JFloatArray, JIntArray, JObject};
+use jni::objects::{JByteArray, JByteBuffer, JFloatArray, JIntArray, JObject};
 use jni::sys::{jboolean, jfloat, jint, jlong, JNI_FALSE};
 use jni::JNIEnv;
 
 use crate::aaudio::{AAUDIO_ERR_INVALID_HANDLE, AAUDIO_OK};
+use crate::beta12_ext::BETA12_EXT_BYTE_SIZE;
+use crate::dsd::DsdDecimator;
 use crate::engine::{
     DspEngine, STATUS_BUFFER_TOO_SMALL, STATUS_INTERNAL_PANIC, STATUS_INVALID_CONFIG,
     STATUS_INVALID_HANDLE, STATUS_INVALID_SAMPLE_COUNT, STATUS_INVALID_SNAPSHOT,
     STATUS_NOT_DIRECT_BUFFER, STATUS_NULL_BUFFER, STATUS_OK,
 };
-use crate::meter::{METER_V1_BYTE_SIZE, STUDIO_METER_LEN};
+use crate::meter::{EbuR128OfflineAnalyzer, METER_V1_BYTE_SIZE, STUDIO_METER_LEN};
 use crate::params::SNAPSHOT_V2_BYTE_SIZE;
 use crate::pro_ext::PRO_EXT_BYTE_SIZE;
 use crate::resampler::{Resampler, ResamplerQuality};
@@ -1052,6 +1060,390 @@ pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeAAudioClose<'l
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
         aaudio::close_stream(handle);
+    }));
+}
+
+// =============================================================================
+// Beta.12 Pro Extension V2, Convolver FIR, Equal-Power Crossfade, DSD & EBU R128 JNI
+// =============================================================================
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeApplyBeta12Extension<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    payload: JByteBuffer<'local>,
+    byte_length: jint,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(engine_ptr) = handle_to_ptr(handle) else {
+            return STATUS_INVALID_HANDLE;
+        };
+        if payload.is_null() {
+            return STATUS_NULL_BUFFER;
+        }
+        if byte_length != BETA12_EXT_BYTE_SIZE as i32 {
+            return STATUS_INVALID_SNAPSHOT;
+        }
+        let capacity_bytes = match env.get_direct_buffer_capacity(&payload) {
+            Ok(cap) => cap,
+            Err(_) => return STATUS_NOT_DIRECT_BUFFER,
+        };
+        if capacity_bytes < BETA12_EXT_BYTE_SIZE {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        let ptr = match env.get_direct_buffer_address(&payload) {
+            Ok(addr) if !addr.is_null() => addr,
+            _ => return STATUS_NOT_DIRECT_BUFFER,
+        };
+        unsafe {
+            let bytes = slice::from_raw_parts(ptr as *const u8, BETA12_EXT_BYTE_SIZE);
+            (&mut *engine_ptr).apply_beta12_extension_bytes(bytes)
+        }
+    }))
+    .unwrap_or(STATUS_INTERNAL_PANIC)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeLoadConvolverIr<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    ir_samples: JFloatArray<'local>,
+    ir_channels: jint,
+    ir_sample_rate: jint,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(engine_ptr) = handle_to_ptr(handle) else {
+            return STATUS_INVALID_HANDLE;
+        };
+        if ir_samples.is_null() {
+            return STATUS_NULL_BUFFER;
+        }
+        if ir_channels <= 0 || ir_sample_rate <= 0 {
+            return STATUS_INVALID_CONFIG;
+        }
+        let len = match env.get_array_length(&ir_samples) {
+            Ok(n) if n > 0 => n as usize,
+            _ => return STATUS_INVALID_SNAPSHOT,
+        };
+        let mut buf = vec![0.0_f32; len];
+        if env.get_float_array_region(&ir_samples, 0, &mut buf).is_err() {
+            return STATUS_INTERNAL_PANIC;
+        }
+        match unsafe {
+            (&mut *engine_ptr).load_convolver_ir(&buf, ir_channels as usize, ir_sample_rate as u32)
+        } {
+            Ok(loaded_frames) => i32::try_from(loaded_frames).unwrap_or(STATUS_OK),
+            Err(code) => code,
+        }
+    }))
+    .unwrap_or(STATUS_INTERNAL_PANIC)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeClearConvolverIr<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(engine_ptr) = handle_to_ptr(handle) else {
+            return STATUS_INVALID_HANDLE;
+        };
+        unsafe { (&mut *engine_ptr).clear_convolver_ir() }
+    }))
+    .unwrap_or(STATUS_INTERNAL_PANIC)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeStartCrossfadeTail<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    interleaved_tail: JFloatArray<'local>,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(engine_ptr) = handle_to_ptr(handle) else {
+            return STATUS_INVALID_HANDLE;
+        };
+        if interleaved_tail.is_null() {
+            return STATUS_NULL_BUFFER;
+        }
+        let len = match env.get_array_length(&interleaved_tail) {
+            Ok(n) if n > 0 => n as usize,
+            _ => return STATUS_INVALID_SNAPSHOT,
+        };
+        let mut buf = vec![0.0_f32; len];
+        if env.get_float_array_region(&interleaved_tail, 0, &mut buf).is_err() {
+            return STATUS_INTERNAL_PANIC;
+        }
+        match unsafe { (&mut *engine_ptr).start_crossfade_tail(&buf) } {
+            Ok(frames) => i32::try_from(frames).unwrap_or(STATUS_OK),
+            Err(code) => code,
+        }
+    }))
+    .unwrap_or(STATUS_INTERNAL_PANIC)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeClearCrossfadeTail<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(engine_ptr) = handle_to_ptr(handle) else {
+            return STATUS_INVALID_HANDLE;
+        };
+        unsafe { (&mut *engine_ptr).clear_crossfade_tail() }
+    }))
+    .unwrap_or(STATUS_INTERNAL_PANIC)
+}
+
+// --- DSD 1-bit FIR Decimator JNI ---
+
+#[inline]
+fn dsd_handle_to_ptr(handle: i64) -> Option<*mut DsdDecimator> {
+    if handle == 0 {
+        return None;
+    }
+    let ptr = handle as usize as *mut DsdDecimator;
+    if ptr.is_null() { None } else { Some(ptr) }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeDsdCreate<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    channels: jint,
+    decimation_factor: jint,
+    lsb_first: jboolean,
+) -> jlong {
+    catch_unwind(AssertUnwindSafe(|| {
+        if channels <= 0 || decimation_factor <= 0 {
+            return 0;
+        }
+        match DsdDecimator::new(channels as usize, decimation_factor as usize, lsb_first != JNI_FALSE) {
+            Ok(dec) => Box::into_raw(Box::new(dec)) as usize as i64,
+            Err(()) => 0,
+        }
+    }))
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeDsdDecodePlanar<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    planar_bytes: JByteArray<'local>,
+    bytes_per_channel: jint,
+    out_pcm: JFloatArray<'local>,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(ptr) = dsd_handle_to_ptr(handle) else {
+            return STATUS_INVALID_HANDLE;
+        };
+        if planar_bytes.is_null() || out_pcm.is_null() {
+            return STATUS_NULL_BUFFER;
+        }
+        if bytes_per_channel <= 0 {
+            return STATUS_INVALID_SAMPLE_COUNT;
+        }
+        let Ok(in_bytes) = env.convert_byte_array(&planar_bytes) else {
+            return STATUS_INTERNAL_PANIC;
+        };
+        let Ok(out_len) = env.get_array_length(&out_pcm) else {
+            return STATUS_BUFFER_TOO_SMALL;
+        };
+        if out_len <= 0 {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        let mut pcm = vec![0.0_f32; out_len as usize];
+        let dec = unsafe { &mut *ptr };
+        let frames = dec.decode_planar(&in_bytes, bytes_per_channel as usize, &mut pcm);
+        let samples = frames * dec.channels();
+        if samples > 0 && env.set_float_array_region(&out_pcm, 0, &pcm[..samples]).is_err() {
+            return STATUS_INTERNAL_PANIC;
+        }
+        i32::try_from(frames).unwrap_or(STATUS_INVALID_SAMPLE_COUNT)
+    }))
+    .unwrap_or(STATUS_INTERNAL_PANIC)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeDsdDecodeInterleaved<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    interleaved_bytes: JByteArray<'local>,
+    byte_length: jint,
+    out_pcm: JFloatArray<'local>,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(ptr) = dsd_handle_to_ptr(handle) else {
+            return STATUS_INVALID_HANDLE;
+        };
+        if interleaved_bytes.is_null() || out_pcm.is_null() {
+            return STATUS_NULL_BUFFER;
+        }
+        if byte_length <= 0 {
+            return STATUS_INVALID_SAMPLE_COUNT;
+        }
+        let Ok(in_bytes) = env.convert_byte_array(&interleaved_bytes) else {
+            return STATUS_INTERNAL_PANIC;
+        };
+        let valid_len = (byte_length as usize).min(in_bytes.len());
+        let Ok(out_len) = env.get_array_length(&out_pcm) else {
+            return STATUS_BUFFER_TOO_SMALL;
+        };
+        if out_len <= 0 {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        let mut pcm = vec![0.0_f32; out_len as usize];
+        let dec = unsafe { &mut *ptr };
+        let frames = dec.decode_interleaved(&in_bytes[..valid_len], &mut pcm);
+        let samples = frames * dec.channels();
+        if samples > 0 && env.set_float_array_region(&out_pcm, 0, &pcm[..samples]).is_err() {
+            return STATUS_INTERNAL_PANIC;
+        }
+        i32::try_from(frames).unwrap_or(STATUS_INVALID_SAMPLE_COUNT)
+    }))
+    .unwrap_or(STATUS_INTERNAL_PANIC)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeDsdReset<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(ptr) = dsd_handle_to_ptr(handle) else {
+            return STATUS_INVALID_HANDLE;
+        };
+        unsafe { (&mut *ptr).reset() };
+        STATUS_OK
+    }))
+    .unwrap_or(STATUS_INTERNAL_PANIC)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeDsdDestroy<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(ptr) = dsd_handle_to_ptr(handle) {
+            unsafe { drop(Box::from_raw(ptr)) };
+        }
+    }));
+}
+
+// --- Offline EBU R128 / ReplayGain 2.0 Scanner JNI ---
+
+#[inline]
+fn r128_handle_to_ptr(handle: i64) -> Option<*mut EbuR128OfflineAnalyzer> {
+    if handle == 0 {
+        return None;
+    }
+    let ptr = handle as usize as *mut EbuR128OfflineAnalyzer;
+    if ptr.is_null() { None } else { Some(ptr) }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeR128Create<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    sample_rate: jint,
+    channels: jint,
+) -> jlong {
+    catch_unwind(AssertUnwindSafe(|| {
+        if sample_rate <= 0 || channels <= 0 {
+            return 0;
+        }
+        match EbuR128OfflineAnalyzer::new(sample_rate as u32, channels as usize) {
+            Ok(a) => Box::into_raw(Box::new(a)) as usize as i64,
+            Err(()) => 0,
+        }
+    }))
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeR128Feed<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    interleaved_samples: JFloatArray<'local>,
+    sample_count: jint,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(ptr) = r128_handle_to_ptr(handle) else {
+            return STATUS_INVALID_HANDLE;
+        };
+        if interleaved_samples.is_null() {
+            return STATUS_NULL_BUFFER;
+        }
+        if sample_count <= 0 {
+            return STATUS_OK;
+        }
+        let Ok(arr_len) = env.get_array_length(&interleaved_samples) else {
+            return STATUS_BUFFER_TOO_SMALL;
+        };
+        let n = (sample_count as usize).min(arr_len.max(0) as usize);
+        let mut buf = vec![0.0_f32; n];
+        if env.get_float_array_region(&interleaved_samples, 0, &mut buf).is_err() {
+            return STATUS_INTERNAL_PANIC;
+        }
+        unsafe { (&mut *ptr).feed_interleaved(&buf) };
+        STATUS_OK
+    }))
+    .unwrap_or(STATUS_INTERNAL_PANIC)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeR128Finish<'local>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    out_values: JFloatArray<'local>,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(ptr) = r128_handle_to_ptr(handle) else {
+            return STATUS_INVALID_HANDLE;
+        };
+        if out_values.is_null() {
+            return STATUS_NULL_BUFFER;
+        }
+        let Ok(len) = env.get_array_length(&out_values) else {
+            return STATUS_BUFFER_TOO_SMALL;
+        };
+        if len < 3 {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        let res = unsafe { (&*ptr).finish() };
+        let arr = [res.integrated_lufs, res.track_gain_db, res.true_peak_linear];
+        match env.set_float_array_region(&out_values, 0, &arr) {
+            Ok(()) => STATUS_OK,
+            Err(_) => STATUS_INTERNAL_PANIC,
+        }
+    }))
+    .unwrap_or(STATUS_INTERNAL_PANIC)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shyntax_audio_RustDspBridge_nativeR128Destroy<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(ptr) = r128_handle_to_ptr(handle) {
+            unsafe { drop(Box::from_raw(ptr)) };
+        }
     }));
 }
 

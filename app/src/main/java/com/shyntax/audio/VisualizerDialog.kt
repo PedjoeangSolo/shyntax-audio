@@ -15,6 +15,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Waves
 import androidx.compose.material.icons.filled.Delete
@@ -88,12 +93,14 @@ fun VisualizerBackground(
     milkdropPreset: MilkdropPreset?,
     onMilkdropPresetResult: (MilkdropPreset, Boolean) -> Unit,
     onMilkdropUnavailable: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    beatSensitivity: Float = 1.0f
 ) {
     if (mode == VISUALIZER_MODE_MILKDROP) {
         MilkdropSurface(
             preset = milkdropPreset,
             fps = fps,
+            beatSensitivity = beatSensitivity,
             onPresetResult = onMilkdropPresetResult,
             onUnavailable = onMilkdropUnavailable,
             modifier = modifier
@@ -107,6 +114,7 @@ fun VisualizerBackground(
 private fun MilkdropSurface(
     preset: MilkdropPreset?,
     fps: Int,
+    beatSensitivity: Float = 1.0f,
     onPresetResult: (MilkdropPreset, Boolean) -> Unit,
     onUnavailable: () -> Unit,
     modifier: Modifier = Modifier
@@ -135,6 +143,7 @@ private fun MilkdropSurface(
         }
     }
     LaunchedEffect(view, fps) { view.setFps(fps) }
+    LaunchedEffect(view, beatSensitivity) { view.setBeatSensitivity(beatSensitivity) }
     LaunchedEffect(view, preset?.id) {
         preset?.let { view.loadPreset(it) }
     }
@@ -192,8 +201,7 @@ fun VisualizerModeButton(
 
 /**
  * Pengaturan visualizer: mode tampilan, mode visual (termasuk Milkdrop),
- * FPS, kualitas, dan untuk Milkdrop: ganti preset (sebelumnya/berikutnya/
- * acak/daftar), impor preset sendiri, hapus preset saya, dan lisensi.
+ * FPS, kualitas, sensitivitas beat, favorit, pencarian & kunci preset Milkdrop.
  */
 @Composable
 fun VisualizerSettingsDialog(
@@ -216,7 +224,13 @@ fun VisualizerSettingsDialog(
     onRandomPreset: () -> Unit,
     onImportPreset: () -> Unit,
     onDeletePreset: (MilkdropPreset) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    favoritePresetIds: Set<String> = emptySet(),
+    onToggleFavoritePreset: (MilkdropPreset) -> Unit = {},
+    presetLocked: Boolean = false,
+    onTogglePresetLock: () -> Unit = {},
+    beatSensitivity: Float = 1.0f,
+    onBeatSensitivityChange: (Float) -> Unit = {}
 ) {
     var showPresetList by remember { mutableStateOf(false) }
     var showLicense by remember { mutableStateOf(false) }
@@ -242,9 +256,8 @@ fun VisualizerSettingsDialog(
                 }
                 Text(
                     "Mati: pemutar biasa, visualizer berhenti total. Background: visualizer " +
-                        "di belakang UI pemutar. Fullscreen: background, lalu UI hilang " +
-                        "sesudah 2 detik tanpa sentuhan; sentuh layar untuk memunculkannya, " +
-                        "Back kembali ke Background.",
+                        "di belakang UI pemutar. Fullscreen: UI hilang otomatis; geser kiri/kanan " +
+                        "untuk ganti preset Milkdrop, ketuk untuk munculkan kontrol.",
                     color = ShyntaxMuted,
                     style = MaterialTheme.typography.bodySmall
                 )
@@ -274,18 +287,45 @@ fun VisualizerSettingsDialog(
                         )
                     }
                 }
-                // Bagian preset SELALU tampil (beta.5): sebelumnya hanya
-                // muncul bila mode visual sudah Milkdrop, jadi King yang
-                // mode tersimpannya Spectrum hanya melihat 6 mode visual
-                // dan mengira cuma 6 preset yang bisa dipakai. Memilih
-                // preset di sini otomatis memindah mode ke Milkdrop.
                 run {
                     HorizontalDivider(color = ShyntaxBorder)
-                    Text("Preset Milkdrop", color = ShyntaxText, style = MaterialTheme.typography.labelLarge)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Preset Milkdrop", color = ShyntaxText, style = MaterialTheme.typography.labelLarge)
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                            if (selectedPreset != null) {
+                                val isFav = selectedPreset.id in favoritePresetIds
+                                IconButton(
+                                    onClick = { onToggleFavoritePreset(selectedPreset) },
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Icon(
+                                        if (isFav) Icons.Default.Star else Icons.Default.StarBorder,
+                                        contentDescription = if (isFav) "Hapus dari favorit preset" else "Favoritkan preset",
+                                        tint = if (isFav) ShyntaxIce else ShyntaxMuted
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = onTogglePresetLock,
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(
+                                    if (presetLocked) Icons.Default.Lock else Icons.Default.LockOpen,
+                                    contentDescription = if (presetLocked) "Buka kunci preset" else "Kunci preset aktif",
+                                    tint = if (presetLocked) ShyntaxIce else ShyntaxMuted
+                                )
+                            }
+                        }
+                    }
                     Text(
-                        "${presets.count { !it.isUser }} preset bawaan" +
-                            (if (presets.any { it.isUser }) " + ${presets.count { it.isUser }} preset saya" else "") +
-                            " — ketuk Daftar preset untuk memilih semuanya",
+                        "${presets.count { !it.isUser }} bawaan" +
+                            (if (presets.any { it.isUser }) " + ${presets.count { it.isUser }} saya" else "") +
+                            (if (favoritePresetIds.isNotEmpty()) " • ${favoritePresetIds.size} favorit" else "") +
+                            (if (presetLocked) " • Terkunci" else ""),
                         color = ShyntaxMuted,
                         style = MaterialTheme.typography.bodySmall
                     )
@@ -293,9 +333,22 @@ fun VisualizerSettingsDialog(
                         selectedPreset?.let {
                             "${it.displayName}  •  ${if (it.isUser) "Saya" else it.category}"
                         } ?: "Belum ada preset",
-                        color = ShyntaxMuted,
+                        color = ShyntaxIce,
                         style = MaterialTheme.typography.bodySmall
                     )
+                    // Beat sensitivity slider (0.5x – 2.5x)
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            "Sensitivitas Beat: ${String.format(java.util.Locale.US, "%.2f×", beatSensitivity)}",
+                            color = ShyntaxText,
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                        Slider(
+                            value = beatSensitivity,
+                            onValueChange = { onBeatSensitivityChange(it.coerceIn(0.5f, 2.5f)) },
+                            valueRange = 0.5f..2.5f
+                        )
+                    }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -312,7 +365,7 @@ fun VisualizerSettingsDialog(
                         TextButton(onClick = { showPresetList = true }) {
                             Icon(Icons.Default.List, contentDescription = null, tint = ShyntaxIce)
                             Spacer(Modifier.width(4.dp))
-                            Text("Daftar preset", color = ShyntaxIce)
+                            Text("Cari & Pilih", color = ShyntaxIce)
                         }
                     }
                     Row(
@@ -350,6 +403,8 @@ fun VisualizerSettingsDialog(
             presets = presets,
             failedPresetIds = failedPresetIds,
             selectedId = selectedPreset?.id,
+            favoriteIds = favoritePresetIds,
+            onToggleFavorite = onToggleFavoritePreset,
             onSelect = {
                 onSelectPreset(it)
                 showPresetList = false
@@ -368,55 +423,95 @@ private fun MilkdropPresetListDialog(
     presets: List<MilkdropPreset>,
     failedPresetIds: Set<String> = emptySet(),
     selectedId: String?,
+    favoriteIds: Set<String> = emptySet(),
+    onToggleFavorite: (MilkdropPreset) -> Unit = {},
     onSelect: (MilkdropPreset) -> Unit,
     onDelete: (MilkdropPreset) -> Unit,
     onDismiss: () -> Unit
 ) {
+    var searchQuery by remember { mutableStateOf("") }
+    var favoritesOnly by remember { mutableStateOf(false) }
+    val filtered = remember(presets, searchQuery, favoritesOnly, favoriteIds) {
+        MilkdropPresetStore.filterPresets(presets, searchQuery, favoritesOnly, favoriteIds)
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = ShyntaxPanel,
         title = { Text("Pilih preset Milkdrop", color = ShyntaxText) },
         text = {
-            if (presets.isEmpty()) {
-                Text("Belum ada preset.", color = ShyntaxMuted)
-            } else {
-                LazyColumn(Modifier.heightIn(max = 420.dp)) {
-                    items(presets, key = { it.id }) { preset ->
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .clickable { onSelect(preset) }
-                                .padding(vertical = 8.dp, horizontal = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    preset.displayName,
-                                    color = if (preset.id == selectedId) ShyntaxIce else ShyntaxText,
-                                    style = MaterialTheme.typography.bodyMedium
-                                )
-                                Text(
-                                    (if (preset.isUser) "Saya" else preset.category) +
-                                        if (preset.id in failedPresetIds) {
-                                            "  •  gagal dimuat di perangkat ini (tetap bisa dicoba lagi)"
-                                        } else {
-                                            ""
-                                        },
-                                    color = if (preset.id in failedPresetIds) {
-                                        ShyntaxDanger
-                                    } else {
-                                        ShyntaxMuted
-                                    },
-                                    style = MaterialTheme.typography.labelSmall
-                                )
-                            }
-                            if (preset.isUser) {
-                                IconButton(onClick = { onDelete(preset) }) {
-                                    Icon(
-                                        Icons.Default.Delete,
-                                        contentDescription = "Hapus preset ${preset.displayName}",
-                                        tint = ShyntaxDanger
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    singleLine = true,
+                    placeholder = { Text("Cari preset atau kategori…", color = ShyntaxMuted) },
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = ShyntaxIce) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(
+                        selected = !favoritesOnly,
+                        onClick = { favoritesOnly = false },
+                        label = { Text("Semua (${presets.size})") }
+                    )
+                    FilterChip(
+                        selected = favoritesOnly,
+                        onClick = { favoritesOnly = true },
+                        label = { Text("Favorit (${presets.count { it.id in favoriteIds }})") }
+                    )
+                }
+                if (filtered.isEmpty()) {
+                    Text(
+                        if (favoritesOnly) "Belum ada preset favorit. Ketuk bintang untuk menandai." else "Tidak ada preset yang cocok.",
+                        color = ShyntaxMuted
+                    )
+                } else {
+                    LazyColumn(Modifier.heightIn(max = 360.dp)) {
+                        items(filtered, key = { it.id }) { preset ->
+                            val isFav = preset.id in favoriteIds
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onSelect(preset) }
+                                    .padding(vertical = 7.dp, horizontal = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        preset.displayName,
+                                        color = if (preset.id == selectedId) ShyntaxIce else ShyntaxText,
+                                        style = MaterialTheme.typography.bodyMedium
                                     )
+                                    Text(
+                                        (if (preset.isUser) "Saya" else preset.category) +
+                                            if (preset.id in failedPresetIds) {
+                                                "  •  gagal dimuat di perangkat ini (tetap bisa dicoba lagi)"
+                                            } else {
+                                                ""
+                                            },
+                                        color = if (preset.id in failedPresetIds) {
+                                            ShyntaxDanger
+                                        } else {
+                                            ShyntaxMuted
+                                        },
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                }
+                                IconButton(onClick = { onToggleFavorite(preset) }) {
+                                    Icon(
+                                        if (isFav) Icons.Default.Star else Icons.Default.StarBorder,
+                                        contentDescription = if (isFav) "Hapus favorit ${preset.displayName}" else "Favoritkan ${preset.displayName}",
+                                        tint = if (isFav) ShyntaxIce else ShyntaxMuted
+                                    )
+                                }
+                                if (preset.isUser) {
+                                    IconButton(onClick = { onDelete(preset) }) {
+                                        Icon(
+                                            Icons.Default.Delete,
+                                            contentDescription = "Hapus preset ${preset.displayName}",
+                                            tint = ShyntaxDanger
+                                        )
+                                    }
                                 }
                             }
                         }

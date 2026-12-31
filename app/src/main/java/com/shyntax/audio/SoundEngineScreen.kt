@@ -96,6 +96,11 @@ fun SoundEngineScreen(
     onSaveDeviceProfile: (AudioRouteBucket) -> Unit = {},
     onApplyDeviceProfile: (AudioRouteBucket) -> Unit = {},
     onDeleteDeviceProfile: (AudioRouteBucket) -> Unit = {},
+    activeDeviceModelName: String? = null,
+    savedModelProfiles: List<SavedModelProfileEntry> = emptyList(),
+    onSaveModelProfile: (AudioRouteBucket, String) -> Unit = { _, _ -> },
+    onApplyModelProfile: (String) -> Unit = {},
+    onDeleteModelProfile: (String) -> Unit = {},
     onExportDiagnostics: ((String) -> Unit)? = null,
     bitPerfectUsbEnabled: Boolean = false,
     onToggleBitPerfectUsb: ((Boolean) -> Unit)? = null
@@ -217,6 +222,11 @@ fun SoundEngineScreen(
                     onSaveDeviceProfile = onSaveDeviceProfile,
                     onApplyDeviceProfile = onApplyDeviceProfile,
                     onDeleteDeviceProfile = onDeleteDeviceProfile,
+                    activeDeviceModelName = activeDeviceModelName,
+                    savedModelProfiles = savedModelProfiles,
+                    onSaveModelProfile = onSaveModelProfile,
+                    onApplyModelProfile = onApplyModelProfile,
+                    onDeleteModelProfile = onDeleteModelProfile,
                     bitPerfectUsbEnabled = bitPerfectUsbEnabled,
                     onToggleBitPerfectUsb = onToggleBitPerfectUsb
                 )
@@ -250,6 +260,11 @@ private fun SoundEngineControlsTab(
     onSaveDeviceProfile: (AudioRouteBucket) -> Unit = {},
     onApplyDeviceProfile: (AudioRouteBucket) -> Unit = {},
     onDeleteDeviceProfile: (AudioRouteBucket) -> Unit = {},
+    activeDeviceModelName: String? = null,
+    savedModelProfiles: List<SavedModelProfileEntry> = emptyList(),
+    onSaveModelProfile: (AudioRouteBucket, String) -> Unit = { _, _ -> },
+    onApplyModelProfile: (String) -> Unit = {},
+    onDeleteModelProfile: (String) -> Unit = {},
     bitPerfectUsbEnabled: Boolean = false,
     onToggleBitPerfectUsb: ((Boolean) -> Unit)? = null
 ) {
@@ -448,12 +463,18 @@ private fun SoundEngineControlsTab(
         DeviceAutoProfileCard(
             activeBucket = AudioRouteBucket.fromRoute(diagnostics.output.route),
             routeDisplayLabel = diagnostics.output.route.displayLabel,
+            activeDeviceModelName = activeDeviceModelName
+                ?: diagnostics.output.route.device?.productName?.takeIf { it.isNotBlank() },
             autoSwitchEnabled = deviceAutoProfileEnabled,
             savedBuckets = savedDeviceBuckets,
+            savedModelProfiles = savedModelProfiles,
             onToggleAutoSwitch = onToggleDeviceAutoProfile,
             onSaveProfile = onSaveDeviceProfile,
             onApplyProfile = onApplyDeviceProfile,
-            onDeleteProfile = onDeleteDeviceProfile
+            onDeleteProfile = onDeleteDeviceProfile,
+            onSaveModelProfile = onSaveModelProfile,
+            onApplyModelProfile = onApplyModelProfile,
+            onDeleteModelProfile = onDeleteModelProfile
         )
 
         // 5c. Mode Bit-Perfect USB (Android 14+ API 34+)
@@ -746,14 +767,23 @@ private fun SoundEngineCard(
 private fun DeviceAutoProfileCard(
     activeBucket: AudioRouteBucket,
     routeDisplayLabel: String,
+    activeDeviceModelName: String?,
     autoSwitchEnabled: Boolean,
     savedBuckets: Set<AudioRouteBucket>,
+    savedModelProfiles: List<SavedModelProfileEntry>,
     onToggleAutoSwitch: (Boolean) -> Unit,
     onSaveProfile: (AudioRouteBucket) -> Unit,
     onApplyProfile: (AudioRouteBucket) -> Unit,
-    onDeleteProfile: (AudioRouteBucket) -> Unit
+    onDeleteProfile: (AudioRouteBucket) -> Unit,
+    onSaveModelProfile: (AudioRouteBucket, String) -> Unit,
+    onApplyModelProfile: (String) -> Unit,
+    onDeleteModelProfile: (String) -> Unit
 ) {
     var statusMessage by remember { mutableStateOf("") }
+    val normalizedActiveModel = activeDeviceModelName?.trim()?.takeIf { it.length >= 2 }
+    val activeModelKey = normalizedActiveModel?.let {
+        DeviceAudioProfileStore.normalizeModelKey(activeBucket, it)
+    }
 
     SoundEngineCard(title = "Auto-Profil Perangkat Output") {
         Row(
@@ -789,13 +819,45 @@ private fun DeviceAutoProfileCard(
             )
         }
 
+        if (normalizedActiveModel != null) {
+            OutlinedButton(
+                onClick = {
+                    onSaveModelProfile(activeBucket, normalizedActiveModel)
+                    statusMessage = "Profil khusus model \"$normalizedActiveModel\" disimpan."
+                },
+                border = BorderStroke(1.dp, ShyntaxIce),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = ShyntaxIce),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 44.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Check,
+                    contentDescription = null,
+                    tint = ShyntaxIce,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "Simpan Khusus Model ($normalizedActiveModel)",
+                    color = ShyntaxIce,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
         OutlinedButton(
             onClick = {
                 onSaveProfile(activeBucket)
                 statusMessage = "Profil EQ & DSP saat ini disimpan untuk ${activeBucket.label}."
             },
-            border = BorderStroke(1.dp, ShyntaxIce),
-            colors = ButtonDefaults.outlinedButtonColors(contentColor = ShyntaxIce),
+            border = BorderStroke(1.dp, if (normalizedActiveModel != null) ShyntaxBorder else ShyntaxIce),
+            colors = ButtonDefaults.outlinedButtonColors(
+                contentColor = if (normalizedActiveModel != null) ShyntaxText else ShyntaxIce
+            ),
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = 44.dp)
@@ -803,18 +865,106 @@ private fun DeviceAutoProfileCard(
             Icon(
                 imageVector = Icons.Default.Check,
                 contentDescription = null,
-                tint = ShyntaxIce,
+                tint = if (normalizedActiveModel != null) ShyntaxText else ShyntaxIce,
                 modifier = Modifier.size(16.dp)
             )
             Spacer(Modifier.width(6.dp))
             Text(
-                text = "Simpan Profil Saat Ini untuk ${activeBucket.label}",
-                color = ShyntaxIce,
+                text = "Simpan Profil Kategori (${activeBucket.label})",
+                color = if (normalizedActiveModel != null) ShyntaxText else ShyntaxIce,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+        }
+
+        if (savedModelProfiles.isNotEmpty()) {
+            HorizontalDivider(color = ShyntaxBorder)
+            Text(
+                text = "Profil Per-Model USB DAC / Bluetooth (prioritas utama)",
+                color = ShyntaxMuted,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            savedModelProfiles.forEach { entry ->
+                val isCurrentModel = activeModelKey != null && entry.modelKey == activeModelKey
+                val icon = when (entry.bucket) {
+                    AudioRouteBucket.SPEAKER -> Icons.Default.Speaker
+                    AudioRouteBucket.WIRED -> Icons.Default.Headphones
+                    AudioRouteBucket.BLUETOOTH -> Icons.Default.Bluetooth
+                    AudioRouteBucket.USB_DAC -> Icons.Default.Usb
+                }
+                Surface(
+                    color = if (isCurrentModel) ShyntaxSelectedFill else ShyntaxPanelRaised,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, if (isCurrentModel) ShyntaxIce else ShyntaxBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = null,
+                            tint = ShyntaxIce,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(1.dp)
+                        ) {
+                            Text(
+                                text = if (isCurrentModel) "${entry.displayName} • Aktif" else entry.displayName,
+                                color = if (isCurrentModel) ShyntaxIce else ShyntaxText,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "${entry.bucket.label} • Profil model eksak",
+                                color = ShyntaxMuted,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Text(
+                            text = "Terapkan",
+                            color = ShyntaxIce,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(ShyntaxIce.copy(alpha = 0.14f))
+                                .clickable {
+                                    onApplyModelProfile(entry.modelKey)
+                                    statusMessage = "Profil model \"${entry.displayName}\" diterapkan."
+                                }
+                                .padding(horizontal = 9.dp, vertical = 5.dp)
+                        )
+                        IconButton(
+                            onClick = {
+                                onDeleteModelProfile(entry.modelKey)
+                                statusMessage = "Profil model \"${entry.displayName}\" dihapus."
+                            },
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Delete,
+                                contentDescription = "Hapus profil model ${entry.displayName}",
+                                tint = ShyntaxMuted,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         HorizontalDivider(color = ShyntaxBorder)

@@ -17,6 +17,8 @@ import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.provider.MediaStore
+import android.view.KeyEvent
+import android.view.WindowManager
 import androidx.documentfile.provider.DocumentFile
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -40,6 +42,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -128,7 +131,10 @@ data class Track(
     val albumSource: MetadataSource = MetadataSource.NONE,
     val artworkSource: MetadataSource = MetadataSource.NONE,
     val onlineLookupStatus: OnlineLookupStatus = OnlineLookupStatus.NONE,
-    val onlineReleaseMbid: String = ""
+    val onlineReleaseMbid: String = "",
+    val clipStartMs: Long = 0L,
+    val clipEndMs: Long = 0L,
+    val cueSource: String = ""
 )
 
 /** Folder (path + display name) containing the file at [filePath]; "" to "" when unknown. */
@@ -183,13 +189,14 @@ class MainActivity : ComponentActivity() {
     private var bitPerfectUsbEnabled by mutableStateOf(false)
     private var deviceAutoProfileEnabled by mutableStateOf(false)
     private var savedDeviceBuckets by mutableStateOf<Set<AudioRouteBucket>>(emptySet())
+    private var savedModelProfiles by mutableStateOf<List<SavedModelProfileEntry>>(emptyList())
     private var manualCoverVersion by mutableIntStateOf(0)
     private var pendingDiagnosticReportText: String? = null
     private var pendingManualCoverTrackUri: String? = null
-    private val routeProfileListener: (AudioRouteBucket, AudioRouteResolution) -> Unit = { bucket, _ ->
+    private val routeProfileListener: (AudioRouteBucket, AudioRouteResolution) -> Unit = { bucket, route ->
         runOnUiThread {
             if (!isFinishing && !isDestroyed && deviceAutoProfileEnabled) {
-                applySavedDeviceProfile(bucket)
+                applySavedDeviceProfile(bucket, route.device?.productName)
             }
         }
     }
@@ -210,7 +217,22 @@ class MainActivity : ComponentActivity() {
     private var milkdropLastGoodPresetId by mutableStateOf<String?>(null)
     private var milkdropPresetMessage by mutableStateOf("")
     private var milkdropFailedPresetIds by mutableStateOf<Set<String>>(emptySet())
+    private var milkdropFavorites by mutableStateOf<Set<String>>(emptySet())
+    private var milkdropPresetLocked by mutableStateOf(false)
+    private var milkdropBeatSensitivity by mutableFloatStateOf(1.0f)
     private var featureSettings by mutableStateOf(ShyntaxFeatureSettings())
+    private var lockScreenSettings by mutableStateOf(LockScreenControlSettings())
+    private var scrobbleSettings by mutableStateOf(ScrobbleSettings())
+    private var globalEqStatus by mutableStateOf(GlobalEqStatus())
+    private var replayGainScanBusy by mutableStateOf(false)
+    private var replayGainScanStatus by mutableStateOf("")
+    private var replayGainScannedCount by mutableIntStateOf(0)
+    private var replayGainScanJob: Job? = null
+    private var crossfadePrepareJob: Job? = null
+    @Volatile private var preparedCrossfadeTail: CrossfadeTailDecoder.DecodedTail? = null
+    @Volatile private var crossfadePreparedUri: String? = null
+    @Volatile private var crossfadeTriggeredUri: String? = null
+    private val volumeLongPressTracker = VolumeLongPressTracker()
     private var currentReplayGainDb by mutableStateOf<Double?>(null)
     private var currentReplayGainTags by mutableStateOf(ReplayGainTags.EMPTY)
     private var sleepTimerState by mutableStateOf(SleepTimerState.OFF)
@@ -389,6 +411,17 @@ class MainActivity : ComponentActivity() {
         BitPerfectUsbController.initialize(this)
         deviceAutoProfileEnabled = DeviceAudioProfileStore.isAutoSwitchEnabled(this)
         savedDeviceBuckets = DeviceAudioProfileStore.savedBuckets(this)
+        savedModelProfiles = DeviceAudioProfileStore.savedModelProfiles(this)
+        milkdropFavorites = MilkdropUxStore.loadFavorites(this)
+        milkdropPresetLocked = MilkdropUxStore.isLocked(this)
+        milkdropBeatSensitivity = MilkdropUxStore.loadBeatSensitivity(this)
+        lockScreenSettings = LockScreenControlStore.load(this)
+        applyLockScreenWindowFlags()
+        scrobbleSettings = ScrobbleSettingsStore.load(this)
+        replayGainScannedCount = ScannedReplayGainStore.count(this)
+        if (GlobalEqController.isEnabled(this)) {
+            globalEqStatus = GlobalEqController.sync(this, currentAudioEffectSettings(), limiterEnabled, false)
+        }
         excludedFolders = FolderBlacklistStore.loadExcluded(this)
         trackStats = TrackStatsAndRatingsStore.loadAll(this)
         AudioOutputMonitor.addRouteChangeListener(routeProfileListener)
@@ -459,13 +492,73 @@ class MainActivity : ComponentActivity() {
                         if (player.isPlaying) player.pause()
                         sleepTimerState = SleepTimerState.OFF
                     }
+                    val activeTrack = tracks.getOrNull(currentTrackIndex)
+                    if (activeTrack != null && player.isPlaying) {
+                        ScrobbleManager.onPlaybackTick(
+                            context = this@MainActivity,
+                            trackKey = trackScrobbleKey(activeTrack),
+                            title = activeTrack.title,
+                            artist = activeTrack.artist,
+                            album = activeTrack.album,
+                            durationMs = if (duration > 0L) duration else activeTrack.durationMs,
+                            positionMs = position,
+                            isPlaying = true
+                        )
+                    }
+                    val isBitPerfect = bitPerfectUsbEnabled &&
+                        BitPerfectUsbController.currentSnapshot().isActivelyBitPerfect
+                    val crossfadeMs = featureSettings.crossfadeSeconds * 1000L
+                    val currentItemKey = activeTrack?.let(::trackScrobbleKey)
+                    val rustNativeActive = DspRuntimeState.currentStatus().nativeEngineActive
+                    var rustCrossfadeArmed = false
+                    if (!isBitPerfect && rustNativeActive && crossfadeMs > 0L &&
+                        player.isPlaying && player.hasNextMediaItem() &&
+                        duration > crossfadeMs + 3_000L && activeTrack != null && currentItemKey != null
+                    ) {
+                        val remainingMs = (duration - position).coerceAtLeast(0L)
+                        if (remainingMs <= crossfadeMs + 2_500L && remainingMs > crossfadeMs &&
+                            crossfadePreparedUri != currentItemKey && crossfadePrepareJob?.isActive != true
+                        ) {
+                            crossfadePreparedUri = currentItemKey
+                            val tailStartMs = (activeTrack.clipStartMs + duration - crossfadeMs).coerceAtLeast(0L)
+                            crossfadePrepareJob = lifecycleScope.launch(Dispatchers.IO) {
+                                val decoded = CrossfadeTailDecoder.decodeTail(
+                                    context = this@MainActivity,
+                                    uri = activeTrack.uri,
+                                    startMs = tailStartMs,
+                                    durationMs = crossfadeMs
+                                )
+                                if (isActive && crossfadePreparedUri == currentItemKey) {
+                                    preparedCrossfadeTail = decoded
+                                }
+                            }
+                        }
+                        val tail = preparedCrossfadeTail
+                        if (tail != null && crossfadePreparedUri == currentItemKey) {
+                            rustCrossfadeArmed = true
+                            if (remainingMs <= crossfadeMs && crossfadeTriggeredUri != currentItemKey) {
+                                crossfadeTriggeredUri = currentItemKey
+                                preparedCrossfadeTail = null
+                                CrossfadeTailMailbox.armTail(
+                                    interleavedSamples = tail.interleavedSamples,
+                                    sampleRate = tail.sampleRate,
+                                    channels = tail.channels
+                                )
+                                player.seekToNextMediaItem()
+                            }
+                        }
+                    }
                     // Pudarsilang, ReplayGain, dan fade-out timer tidur dilewati saat Mode Bit-Perfect USB aktif agar bit PCM utuh.
-                    val targetVolume = if (bitPerfectUsbEnabled && BitPerfectUsbController.currentSnapshot().isActivelyBitPerfect) {
+                    val targetVolume = if (isBitPerfect) {
                         1f
                     } else {
-                        val fadeVolume = ShyntaxFeatureLogic.crossfadeVolume(
-                            position, duration, featureSettings.crossfadeSeconds
-                        )
+                        val fadeVolume = if (rustCrossfadeArmed || crossfadeTriggeredUri == currentItemKey) {
+                            1f
+                        } else {
+                            ShyntaxFeatureLogic.crossfadeVolume(
+                                position, duration, featureSettings.crossfadeSeconds
+                            )
+                        }
                         val rgConfig = ReplayGainSettingsStore.load(this@MainActivity)
                         val gainVolume = if (rgConfig.mode != ReplayGainMode.OFF) {
                             ReplayGainTagParser.computeLinearVolume(currentReplayGainTags, rgConfig)
@@ -550,7 +643,7 @@ class MainActivity : ComponentActivity() {
                             else -> Player.REPEAT_MODE_OFF
                         }
                     } },
-                    onImport = { picker.launch(arrayOf("audio/*", "audio/aiff", "audio/x-aiff", "audio/x-aif")) },
+                    onImport = { picker.launch(arrayOf("audio/*", "audio/aiff", "audio/x-aiff", "audio/x-aif", "audio/x-wavpack", "audio/x-ape", "audio/x-dsf", "audio/x-dff")) },
                     scanStatus = scanStatus,
                     onScan = { requestMusicScan(force = true) },
                     onChooseMusicFolder = { chooseMusicFolder() },
@@ -563,9 +656,9 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onPlayPause = { togglePlayback() },
-                    onNext = { controller?.seekToNextMediaItem() },
-                    onPrevious = { controller?.seekToPreviousMediaItem() },
-                    onSeek = { controller?.seekTo(it) },
+                    onNext = { CrossfadeTailMailbox.requestClear(); controller?.seekToNextMediaItem() },
+                    onPrevious = { CrossfadeTailMailbox.requestClear(); controller?.seekToPreviousMediaItem() },
+                    onSeek = { CrossfadeTailMailbox.requestClear(); controller?.seekTo(it) },
                     abRepeatStart = abRepeatStart, abRepeatEnd = abRepeatEnd,
                     onSetAbStart = { abRepeatStart = controller?.currentPosition?.coerceAtLeast(0L); abRepeatEnd = null },
                     onSetAbEnd = { val now = controller?.currentPosition?.coerceAtLeast(0L); if (abRepeatStart != null && now != null && now > abRepeatStart!!) abRepeatEnd = now },
@@ -806,8 +899,9 @@ class MainActivity : ComponentActivity() {
                             deviceAutoProfileEnabled = enabled
                             DeviceAudioProfileStore.setAutoSwitchEnabled(this, enabled)
                             if (enabled) {
-                                val currentBucket = AudioRouteBucket.fromRoute(AudioOutputMonitor.outputLayer.route)
-                                applySavedDeviceProfile(currentBucket)
+                                val route = AudioOutputMonitor.outputLayer.route
+                                val currentBucket = AudioRouteBucket.fromRoute(route)
+                                applySavedDeviceProfile(currentBucket, route.device?.productName)
                             }
                         },
                         onSaveDeviceProfile = { bucket ->
@@ -825,6 +919,24 @@ class MainActivity : ComponentActivity() {
                         onDeleteDeviceProfile = { bucket ->
                             DeviceAudioProfileStore.deleteProfile(this, bucket)
                             savedDeviceBuckets = DeviceAudioProfileStore.savedBuckets(this)
+                        },
+                        savedModelProfiles = savedModelProfiles,
+                        onSaveModelProfile = { bucket, deviceName ->
+                            DeviceAudioProfileStore.saveModelProfile(
+                                this,
+                                bucket,
+                                deviceName,
+                                currentAudioEffectSettings(),
+                                limiterEnabled
+                            )
+                            savedModelProfiles = DeviceAudioProfileStore.savedModelProfiles(this)
+                        },
+                        onApplyModelProfile = { modelKey ->
+                            applySavedModelProfile(modelKey)
+                        },
+                        onDeleteModelProfile = { modelKey ->
+                            DeviceAudioProfileStore.deleteModelProfile(this, modelKey)
+                            savedModelProfiles = DeviceAudioProfileStore.savedModelProfiles(this)
                         },
                         onExportDiagnostics = { reportText ->
                             pendingDiagnosticReportText = reportText
@@ -880,6 +992,58 @@ class MainActivity : ComponentActivity() {
                         onUpdateExcludedFolders = { updated ->
                             excludedFolders = updated
                             FolderBlacklistStore.saveExcluded(this, updated)
+                        },
+                        milkdropFavorites = milkdropFavorites,
+                        onToggleMilkdropFavorite = { preset ->
+                            milkdropFavorites = MilkdropUxStore.toggleFavorite(this, preset.id)
+                        },
+                        milkdropPresetLocked = milkdropPresetLocked,
+                        onToggleMilkdropPresetLock = {
+                            milkdropPresetLocked = !milkdropPresetLocked
+                            MilkdropUxStore.setLocked(this, milkdropPresetLocked)
+                        },
+                        milkdropBeatSensitivity = milkdropBeatSensitivity,
+                        onMilkdropBeatSensitivityChange = { next ->
+                            milkdropBeatSensitivity = MilkdropUxStore.saveBeatSensitivity(this, next)
+                        },
+                        lockScreenSettings = lockScreenSettings,
+                        onLockScreenSettingsChange = { next ->
+                            lockScreenSettings = next
+                            LockScreenControlStore.save(this, next)
+                            applyLockScreenWindowFlags()
+                        },
+                        scrobbleSettings = scrobbleSettings,
+                        onScrobbleSettingsChange = { next ->
+                            val safe = next.sanitized()
+                            scrobbleSettings = safe
+                            ScrobbleSettingsStore.save(this, safe)
+                        },
+                        globalEqStatus = globalEqStatus,
+                        onToggleGlobalEq = { enabled ->
+                            globalEqStatus = GlobalEqController.setEnabled(
+                                context = this,
+                                enabled = enabled,
+                                settings = currentAudioEffectSettings(),
+                                limiterEnabled = limiterEnabled,
+                                shyntaxIsPlaying = playing
+                            )
+                        },
+                        replayGainScanBusy = replayGainScanBusy,
+                        replayGainScanStatus = replayGainScanStatus,
+                        replayGainScannedCount = replayGainScannedCount,
+                        onScanActiveTrackLufs = {
+                            val active = tracks.getOrNull(currentTrackIndex)
+                            if (active != null) {
+                                startOfflineReplayGainScan(listOf(active))
+                            } else {
+                                replayGainScanStatus = "Pilih atau putar lagu dulu untuk memindai LUFS."
+                            }
+                        },
+                        onScanAllTracksLufs = {
+                            startOfflineReplayGainScan(tracks.toList())
+                        },
+                        onCancelLufsScan = {
+                            cancelOfflineReplayGainScan()
                         }
                     )
                 )
@@ -930,8 +1094,11 @@ class MainActivity : ComponentActivity() {
             withContext(Dispatchers.IO) {
                 val root = DocumentFile.fromTreeUri(this@MainActivity, treeUri)
                     ?: return@withContext null
-                val supported = setOf("mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "wma", "aif", "aiff", "aifc", "alac")
-                val reusable = existingTracks.associateBy { it.uri.toString() }
+                val supported = setOf(
+                    "mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "wma",
+                    "aif", "aiff", "aifc", "alac", "dsf", "dff", "wv", "ape"
+                )
+                val reusable = existingTracks.filter { it.cueSource.isBlank() }.associateBy { it.uri.toString() }
                 val oldIndex = runCatching { oldIndexText?.let(::JSONObject) ?: JSONObject() }.getOrDefault(JSONObject())
                 val newIndex = JSONObject()
                 val result = mutableListOf<Track>()
@@ -940,44 +1107,120 @@ class MainActivity : ComponentActivity() {
 
                 fun visit(directory: DocumentFile, relative: String, depth: Int) {
                     if (depth > 20) return
-                    directory.listFiles().forEach { child ->
+                    val children = directory.listFiles()
+                    val subDirs = mutableListOf<Pair<DocumentFile, String>>()
+                    val audioFiles = mutableListOf<Pair<DocumentFile, String>>()
+                    val cueFiles = mutableListOf<Pair<DocumentFile, String>>()
+
+                    children.forEach { child ->
                         val name = child.name ?: return@forEach
-                        if (child.isDirectory) {
-                            visit(child, if (relative.isBlank()) name else "$relative/$name", depth + 1)
-                        } else if (child.isFile && name.substringAfterLast('.', "").lowercase() in supported) {
-                            val uri = child.uri
-                            val key = uri.toString()
-                            val size = child.length()
-                            val modified = child.lastModified()
-                            val previous = oldIndex.optJSONObject(key)
-                            val cachedTrack = reusable[key]
-                            val metadataAvailable = size > 0L && modified > 0L
-                            val unchanged = metadataAvailable && previous != null && cachedTrack != null &&
-                                previous.optLong("size", -1L) == size &&
-                                previous.optLong("modified", -1L) == modified
-                            val folder = relative.ifBlank { root.name ?: "Musik" }
-                            val track = if (unchanged) {
-                                reusedCount++
-                                cachedTrack!!
-                            } else {
-                                readCount++
-                                val fresh = runCatching {
-                                    readTrack(uri, displayNameHint = name, folderPathHint = folder)
-                                }.getOrNull()
-                                if (fresh != null && cachedTrack != null) {
-                                    MetadataPrecedence.mergeTrack(
-                                        existing = cachedTrack.toCachedTrack(),
-                                        fresh = fresh.toCachedTrack()
-                                    ).toTrack() ?: fresh
-                                } else {
-                                    fresh
+                        when {
+                            child.isDirectory -> subDirs.add(child to name)
+                            child.isFile -> {
+                                val ext = name.substringAfterLast('.', "").lowercase()
+                                if (ext in supported) {
+                                    audioFiles.add(child to name)
+                                } else if (ext == "cue") {
+                                    cueFiles.add(child to name)
                                 }
-                            } ?: return@forEach
-                            if (metadataAvailable) {
-                                newIndex.put(key, JSONObject().put("size", size).put("modified", modified))
                             }
-                            result.add(track.copy(folderPath = folder, folderName = folder.substringAfterLast('/')))
                         }
+                    }
+
+                    val folder = relative.ifBlank { root.name ?: "Musik" }
+                    val folderDisplayName = folder.substringAfterLast('/')
+                    val cueConsumedAudioUris = mutableSetOf<String>()
+
+                    cueFiles.forEach { (cueDoc, cueName) ->
+                        val rawCue = runCatching {
+                            contentResolver.openInputStream(cueDoc.uri)?.bufferedReader()?.use { reader ->
+                                val buf = CharArray(CueSheetParser.MAX_CUE_CHARS)
+                                val count = reader.read(buf)
+                                if (count > 0) String(buf, 0, count) else null
+                            }
+                        }.getOrNull() ?: return@forEach
+                        val parsed = CueSheetParser.parse(rawCue) ?: return@forEach
+                        if (parsed.tracks.size < 2) return@forEach
+
+                        val backingDurationCache = mutableMapOf<String, Long>()
+                        parsed.tracks.forEach { entry ->
+                            val targetName = entry.backingFileName.substringAfterLast('/').substringAfterLast('\\')
+                            val targetStem = targetName.substringBeforeLast('.')
+                            val matched = audioFiles.firstOrNull { (_, n) -> n.equals(targetName, ignoreCase = true) }
+                                ?: audioFiles.firstOrNull { (_, n) -> n.substringBeforeLast('.').equals(targetStem, ignoreCase = true) }
+                                ?: if (audioFiles.size == 1) audioFiles.first() else null
+                            val (backingDoc, backingName) = matched ?: return@forEach
+                            val backingKey = backingDoc.uri.toString()
+                            val backingDur = backingDurationCache.getOrPut(backingKey) {
+                                runCatching {
+                                    readTrack(backingDoc.uri, displayNameHint = backingName, folderPathHint = folder)?.durationMs
+                                }.getOrNull() ?: 0L
+                            }
+                            val effectiveDuration = when {
+                                entry.estimatedDurationMs > 0L -> entry.estimatedDurationMs
+                                backingDur > entry.clipStartMs -> backingDur - entry.clipStartMs
+                                else -> 0L
+                            }
+                            cueConsumedAudioUris.add(backingKey)
+                            result.add(
+                                Track(
+                                    uri = backingDoc.uri,
+                                    title = entry.title,
+                                    artist = entry.artist.ifBlank { parsed.albumPerformer.ifBlank { "Artis tidak diketahui" } },
+                                    album = entry.album.ifBlank { parsed.albumTitle.ifBlank { folderDisplayName } },
+                                    durationMs = effectiveDuration,
+                                    folderPath = folder,
+                                    folderName = folderDisplayName,
+                                    genre = entry.genre.ifBlank { parsed.genre },
+                                    year = entry.year.ifBlank { parsed.year },
+                                    titleSource = MetadataSource.EMBEDDED,
+                                    artistSource = MetadataSource.EMBEDDED,
+                                    albumSource = MetadataSource.EMBEDDED,
+                                    clipStartMs = entry.clipStartMs,
+                                    clipEndMs = entry.clipEndMs,
+                                    cueSource = cueName
+                                )
+                            )
+                        }
+                    }
+
+                    audioFiles.forEach { (child, name) ->
+                        val uri = child.uri
+                        val key = uri.toString()
+                        if (key in cueConsumedAudioUris) return@forEach
+                        val size = child.length()
+                        val modified = child.lastModified()
+                        val previous = oldIndex.optJSONObject(key)
+                        val cachedTrack = reusable[key]
+                        val metadataAvailable = size > 0L && modified > 0L
+                        val unchanged = metadataAvailable && previous != null && cachedTrack != null &&
+                            previous.optLong("size", -1L) == size &&
+                            previous.optLong("modified", -1L) == modified
+                        val track = if (unchanged) {
+                            reusedCount++
+                            cachedTrack!!
+                        } else {
+                            readCount++
+                            val fresh = runCatching {
+                                readTrack(uri, displayNameHint = name, folderPathHint = folder)
+                            }.getOrNull()
+                            if (fresh != null && cachedTrack != null) {
+                                MetadataPrecedence.mergeTrack(
+                                    existing = cachedTrack.toCachedTrack(),
+                                    fresh = fresh.toCachedTrack()
+                                ).toTrack() ?: fresh
+                            } else {
+                                fresh
+                            }
+                        } ?: return@forEach
+                        if (metadataAvailable) {
+                            newIndex.put(key, JSONObject().put("size", size).put("modified", modified))
+                        }
+                        result.add(track.copy(folderPath = folder, folderName = folderDisplayName))
+                    }
+
+                    subDirs.forEach { (child, name) ->
+                        visit(child, if (relative.isBlank()) name else "$relative/$name", depth + 1)
                     }
                 }
 
@@ -1231,6 +1474,25 @@ class MainActivity : ComponentActivity() {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 playing = isPlaying
                 refreshVisualizerController()
+                if (GlobalEqController.isEnabled(this@MainActivity)) {
+                    globalEqStatus = GlobalEqController.sync(
+                        this@MainActivity,
+                        currentAudioEffectSettings(),
+                        limiterEnabled,
+                        isPlaying
+                    )
+                }
+                tracks.getOrNull(currentTrackIndex)?.let { active ->
+                    ScrobbleManager.onPlayStateChanged(
+                        context = this@MainActivity,
+                        title = active.title,
+                        artist = active.artist,
+                        album = active.album,
+                        durationMs = player.duration.takeIf { it > 0 } ?: active.durationMs,
+                        positionMs = player.currentPosition.coerceAtLeast(0L),
+                        isPlaying = isPlaying
+                    )
+                }
                 if (!isPlaying) persistLastPlayback(player)
             }
             override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
@@ -1265,6 +1527,14 @@ class MainActivity : ComponentActivity() {
                 }
             }
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                crossfadePrepareJob?.cancel()
+                crossfadePrepareJob = null
+                preparedCrossfadeTail = null
+                crossfadePreparedUri = null
+                crossfadeTriggeredUri = null
+                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) {
+                    CrossfadeTailMailbox.requestClear()
+                }
                 if (sleepTimerState.mode == SleepTimerMode.END_OF_TRACK &&
                     reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO
                 ) {
@@ -1272,14 +1542,27 @@ class MainActivity : ComponentActivity() {
                     sleepTimerState = SleepTimerState.OFF
                 }
                 val queueIndex = player.currentMediaItemIndex.coerceAtLeast(0)
-                currentTrackIndex = playbackQueue.getOrNull(queueIndex)
-                    ?.let { queueTrack -> tracks.indexOfFirst { it.uri == queueTrack.uri } }
+                val queueTrack = playbackQueue.getOrNull(queueIndex)
+                currentTrackIndex = queueTrack
+                    ?.let { qt ->
+                        tracks.indexOfFirst {
+                            it.uri == qt.uri && it.clipStartMs == qt.clipStartMs && it.clipEndMs == qt.clipEndMs
+                        }
+                    }
                     ?.takeIf { it >= 0 } ?: queueIndex
                 abRepeatStart = null
                 abRepeatEnd = null
                 tracks.getOrNull(currentTrackIndex)?.let {
                     recordPlayedTrack(it.uri)
                     readReplayGain(it.uri)
+                    ScrobbleManager.onTrackStarted(
+                        context = this@MainActivity,
+                        trackKey = trackScrobbleKey(it),
+                        title = it.title,
+                        artist = it.artist,
+                        album = it.album,
+                        durationMs = it.durationMs
+                    )
                 }
                 AudioAnalysisState.reset()
                 loadLyricsForCurrentTrack()
@@ -1388,11 +1671,7 @@ class MainActivity : ComponentActivity() {
         val player = controller ?: return
         val uriText = fastRestoredUri ?: return
         val activeIndex = tracks.indexOfFirst { it.uri.toString() == uriText }
-        fun itemOf(track: Track) = MediaItem.Builder().setUri(track.uri)
-            .setMediaMetadata(
-                MediaMetadata.Builder().setTitle(track.title)
-                    .setArtist(track.artist).setAlbumTitle(track.album).build()
-            ).build()
+        fun itemOf(track: Track) = buildMediaItemForTrack(track)
 
         if (!fastQueueExpanded && player.mediaItemCount == 1 && playbackQueue.size <= 1) {
             val savedQueueUris = PlaybackQueuePersistence.parseQueueUris(
@@ -1477,7 +1756,11 @@ class MainActivity : ComponentActivity() {
             .setArtist(track?.artist ?: prefs.getString("last_artist", "") ?: "")
             .setAlbumTitle(track?.album ?: prefs.getString("last_album", "") ?: "")
             .build()
-        val item = MediaItem.Builder().setUri(uri).setMediaMetadata(metadata).build()
+        val item = if (track != null && (track.clipStartMs > 0L || track.clipEndMs > 0L)) {
+            buildMediaItemForTrack(track)
+        } else {
+            MediaItem.Builder().setUri(uri).setMediaMetadata(metadata).build()
+        }
         val player = controller ?: return false
         currentTitle = resolvedTitle
         fastRestoredUri = uriText
@@ -1771,6 +2054,20 @@ class MainActivity : ComponentActivity() {
         playbackSpeed = playback.speed
         pitchSemitones = playback.pitch
         applyPlaybackParameters()
+        savedDeviceBuckets = DeviceAudioProfileStore.savedBuckets(this)
+        savedModelProfiles = DeviceAudioProfileStore.savedModelProfiles(this)
+        milkdropFavorites = MilkdropUxStore.loadFavorites(this)
+        milkdropPresetLocked = MilkdropUxStore.isLocked(this)
+        milkdropBeatSensitivity = MilkdropUxStore.loadBeatSensitivity(this)
+        lockScreenSettings = LockScreenControlStore.load(this)
+        applyLockScreenWindowFlags()
+        scrobbleSettings = ScrobbleSettingsStore.load(this)
+        replayGainScannedCount = ScannedReplayGainStore.count(this)
+        globalEqStatus = if (GlobalEqController.isEnabled(this)) {
+            GlobalEqController.sync(this, currentAudioEffectSettings(), limiterEnabled, playing)
+        } else {
+            GlobalEqStatus(enabled = false)
+        }
     }
 
     private fun loadAudioEffectSettings() {
@@ -1849,8 +2146,14 @@ class MainActivity : ComponentActivity() {
         persistAndDispatchAudioEffects(saveDsp = true, saveEq = true)
     }
 
-    private fun applySavedDeviceProfile(bucket: AudioRouteBucket): Boolean {
-        val profile = DeviceAudioProfileStore.loadProfile(this, bucket) ?: return false
+    private fun applySavedDeviceProfile(bucket: AudioRouteBucket, deviceName: String? = null): Boolean {
+        val profile = DeviceAudioProfileStore.loadBestProfile(this, bucket, deviceName) ?: return false
+        applyAudioEffectSettingsSnapshot(profile.settings, profile.limiterEnabled)
+        return true
+    }
+
+    private fun applySavedModelProfile(modelKey: String): Boolean {
+        val profile = DeviceAudioProfileStore.loadModelProfileByKey(this, modelKey) ?: return false
         applyAudioEffectSettingsSnapshot(profile.settings, profile.limiterEnabled)
         return true
     }
@@ -1918,6 +2221,9 @@ class MainActivity : ComponentActivity() {
         if (saveDsp) AudioEffectSettingsStore.saveDsp(this, snapshot)
         if (saveEq) AudioEffectSettingsStore.saveEq(this, snapshot)
         AudioEffectsBridge.dispatchSettings(snapshot)
+        if (GlobalEqController.isEnabled(this)) {
+            globalEqStatus = GlobalEqController.sync(this, snapshot, limiterEnabled, playing)
+        }
     }
 
     private fun decodeScaledBitmap(bytes: ByteArray): Bitmap? {
@@ -2561,9 +2867,44 @@ class MainActivity : ComponentActivity() {
         playQueue(list, positionInList, globalIndex)
     }
 
+    private fun buildMediaItemForTrack(track: Track): MediaItem {
+        val builder = MediaItem.Builder()
+            .setUri(track.uri)
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(track.title)
+                    .setArtist(track.artist)
+                    .setAlbumTitle(track.album)
+                    .build()
+            )
+        if (track.clipStartMs > 0L || track.clipEndMs > 0L) {
+            builder.setMediaId("${track.uri}#${track.clipStartMs}-${track.clipEndMs}")
+            val clip = MediaItem.ClippingConfiguration.Builder()
+                .setStartPositionMs(track.clipStartMs.coerceAtLeast(0L))
+            if (track.clipEndMs > track.clipStartMs) {
+                clip.setEndPositionMs(track.clipEndMs)
+            }
+            builder.setClippingConfiguration(clip.build())
+        }
+        return builder.build()
+    }
+
+    private fun trackScrobbleKey(track: Track): String =
+        if (track.clipStartMs > 0L || track.clipEndMs > 0L) {
+            "${track.uri}#${track.clipStartMs}-${track.clipEndMs}"
+        } else {
+            track.uri.toString()
+        }
+
     private fun playQueue(queue: List<Track>, startIndex: Int, globalIndex: Int) {
         if (startIndex !in queue.indices) return
         withController { c ->
+        CrossfadeTailMailbox.requestClear()
+        crossfadePrepareJob?.cancel()
+        crossfadePrepareJob = null
+        preparedCrossfadeTail = null
+        crossfadePreparedUri = null
+        crossfadeTriggeredUri = null
         playbackQueue.clear()
         playbackQueue.addAll(queue)
         currentTrackIndex = if (globalIndex in tracks.indices) globalIndex else startIndex
@@ -2573,16 +2914,19 @@ class MainActivity : ComponentActivity() {
         loadLyricsForCurrentTrack()
         loadArtwork(startTrack)
         scheduleOnlineEnrichment(priorityUri = startTrack.uri.toString())
-        val items = queue.map { track ->
-            MediaItem.Builder().setUri(track.uri)
-                .setMediaMetadata(MediaMetadata.Builder()
-                    .setTitle(track.title).setArtist(track.artist).setAlbumTitle(track.album).build())
-                .build()
-        }
+        val items = queue.map(::buildMediaItemForTrack)
         c.setMediaItems(items, startIndex, 0L)
         refreshSourceMetadata(startTrack.uri)
         c.prepare()
         c.play()
+        ScrobbleManager.onTrackStarted(
+            context = this,
+            trackKey = trackScrobbleKey(startTrack),
+            title = startTrack.title,
+            artist = startTrack.artist,
+            album = startTrack.album,
+            durationMs = startTrack.durationMs
+        )
         persistLastPlayback(c)
         }
     }
@@ -2592,15 +2936,128 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 
-    /** Baca tag REPLAYGAIN / R128 lengkap (FLAC/Ogg/Opus/MP3 ID3v2/MP4). */
+    /** Baca tag REPLAYGAIN / R128 lengkap, jatuh ke hasil pindai EBU R128 offline bila tag kosong. */
     private fun readReplayGain(uri: Uri) {
         lifecycleScope.launch(Dispatchers.IO) {
-            val tags = ReplayGainTagParser.parseFromUri(this@MainActivity, uri)
+            val embedded = ReplayGainTagParser.parseFromUri(this@MainActivity, uri)
+            val tags = if (embedded.trackGainDb != null || embedded.albumGainDb != null) {
+                embedded
+            } else {
+                ScannedReplayGainStore.get(this@MainActivity, uri.toString())?.toReplayGainTags() ?: embedded
+            }
             withContext(Dispatchers.Main) {
                 currentReplayGainTags = tags
                 currentReplayGainDb = tags.trackGainDb ?: tags.albumGainDb
             }
         }
+    }
+
+    private fun startOfflineReplayGainScan(targets: List<Track>) {
+        if (targets.isEmpty()) {
+            replayGainScanStatus = "Tidak ada lagu untuk dipindai."
+            return
+        }
+        replayGainScanJob?.cancel()
+        replayGainScanBusy = true
+        replayGainScanStatus = "Memindai EBU R128 (0/${targets.size})…"
+        replayGainScanJob = lifecycleScope.launch(Dispatchers.IO) {
+            var scannedOk = 0
+            var failed = 0
+            val activeUriStr = tracks.getOrNull(currentTrackIndex)?.uri?.toString()
+            for ((idx, track) in targets.withIndex()) {
+                if (!isActive) break
+                withContext(Dispatchers.Main) {
+                    replayGainScanStatus = "Memindai (${idx + 1}/${targets.size}): ${track.title}"
+                }
+                val entry = ReplayGainScanner.scanTrackUri(
+                    context = this@MainActivity,
+                    uri = track.uri,
+                    clipStartMs = track.clipStartMs,
+                    clipEndMs = track.clipEndMs,
+                    isCancelled = { !isActive }
+                )
+                if (entry != null) {
+                    ScannedReplayGainStore.put(this@MainActivity, track.uri.toString(), entry)
+                    scannedOk++
+                    if (track.uri.toString() == activeUriStr) {
+                        withContext(Dispatchers.Main) {
+                            if (currentReplayGainTags.trackGainDb == null && currentReplayGainTags.albumGainDb == null) {
+                                currentReplayGainTags = entry.toReplayGainTags()
+                                currentReplayGainDb = entry.trackGainDb.toDouble()
+                            }
+                        }
+                    }
+                } else {
+                    failed++
+                }
+            }
+            val totalSaved = ScannedReplayGainStore.count(this@MainActivity)
+            withContext(Dispatchers.Main) {
+                replayGainScanBusy = false
+                replayGainScannedCount = totalSaved
+                replayGainScanStatus = if (targets.size == 1 && scannedOk == 1) {
+                    val e = ScannedReplayGainStore.get(this@MainActivity, targets.first().uri.toString())
+                    if (e != null) {
+                        String.format(
+                            java.util.Locale.US,
+                            "Selesai: %.1f LUFS (gain %+.1f dB, peak %.2f)",
+                            e.integratedLufs, e.trackGainDb, e.trackPeak
+                        )
+                    } else {
+                        "Pemindaian selesai."
+                    }
+                } else {
+                    "Selesai: $scannedOk dipindai${if (failed > 0) ", $failed dilewati" else ""}."
+                }
+            }
+        }
+    }
+
+    private fun cancelOfflineReplayGainScan() {
+        replayGainScanJob?.cancel()
+        replayGainScanJob = null
+        replayGainScanBusy = false
+        replayGainScanStatus = "Pemindaian EBU R128 dihentikan."
+    }
+
+    private fun applyLockScreenWindowFlags() {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
+            runCatching { setShowWhenLocked(lockScreenSettings.showOverLockScreen) }
+        }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (lockScreenSettings.volumeLongPressSkip &&
+            (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP || event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)
+        ) {
+            when (event.action) {
+                KeyEvent.ACTION_DOWN -> {
+                    when (volumeLongPressTracker.onKeyDown(event.keyCode, event.repeatCount)) {
+                        VolumeKeySkipAction.NEXT -> {
+                            CrossfadeTailMailbox.requestClear()
+                            controller?.seekToNextMediaItem()
+                            return true
+                        }
+                        VolumeKeySkipAction.PREVIOUS -> {
+                            CrossfadeTailMailbox.requestClear()
+                            controller?.seekToPreviousMediaItem()
+                            return true
+                        }
+                        VolumeKeySkipAction.NONE -> {
+                            if (volumeLongPressTracker.isHoldingHandledKey(event.keyCode)) {
+                                return true
+                            }
+                        }
+                    }
+                }
+                KeyEvent.ACTION_UP -> {
+                    if (volumeLongPressTracker.onKeyUp(event.keyCode)) {
+                        return true
+                    }
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     private fun updateFeatureSettings(settings: ShyntaxFeatureSettings) {
@@ -2652,6 +3109,10 @@ class MainActivity : ComponentActivity() {
         controller?.let { persistLastPlayback(it) }
         onlineEnrichmentJob?.cancel()
         sourceProbeJob?.cancel()
+        replayGainScanJob?.cancel()
+        crossfadePrepareJob?.cancel()
+        CrossfadeTailMailbox.requestClear()
+        volumeLongPressTracker.reset()
         AudioOutputMonitor.removeRouteChangeListener(routeProfileListener)
         AudioOutputMonitor.stop()
         headsetReceiver?.let { runCatching { unregisterReceiver(it) } }
@@ -2727,6 +3188,10 @@ private data class AudioProFeatures(
     val onSaveDeviceProfile: (AudioRouteBucket) -> Unit,
     val onApplyDeviceProfile: (AudioRouteBucket) -> Unit,
     val onDeleteDeviceProfile: (AudioRouteBucket) -> Unit,
+    val savedModelProfiles: List<SavedModelProfileEntry> = emptyList(),
+    val onSaveModelProfile: (AudioRouteBucket, String) -> Unit = { _, _ -> },
+    val onApplyModelProfile: (String) -> Unit = {},
+    val onDeleteModelProfile: (String) -> Unit = {},
     val onExportDiagnostics: (String) -> Unit,
     val hasManualCover: (String) -> Boolean,
     val onPickManualCover: (String) -> Unit,
@@ -2741,7 +3206,25 @@ private data class AudioProFeatures(
     val trackStats: Map<String, TrackPlayStat>,
     val onSetTrackRating: (String, Int) -> Unit,
     val excludedFolders: Set<String>,
-    val onUpdateExcludedFolders: (Set<String>) -> Unit
+    val onUpdateExcludedFolders: (Set<String>) -> Unit,
+    val milkdropFavorites: Set<String> = emptySet(),
+    val onToggleMilkdropFavorite: (MilkdropPreset) -> Unit = {},
+    val milkdropPresetLocked: Boolean = false,
+    val onToggleMilkdropPresetLock: () -> Unit = {},
+    val milkdropBeatSensitivity: Float = 1.0f,
+    val onMilkdropBeatSensitivityChange: (Float) -> Unit = {},
+    val lockScreenSettings: LockScreenControlSettings = LockScreenControlSettings(),
+    val onLockScreenSettingsChange: (LockScreenControlSettings) -> Unit = {},
+    val scrobbleSettings: ScrobbleSettings = ScrobbleSettings(),
+    val onScrobbleSettingsChange: (ScrobbleSettings) -> Unit = {},
+    val globalEqStatus: GlobalEqStatus = GlobalEqStatus(),
+    val onToggleGlobalEq: (Boolean) -> Unit = {},
+    val replayGainScanBusy: Boolean = false,
+    val replayGainScanStatus: String = "",
+    val replayGainScannedCount: Int = 0,
+    val onScanActiveTrackLufs: () -> Unit = {},
+    val onScanAllTracksLufs: () -> Unit = {},
+    val onCancelLufsScan: () -> Unit = {}
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -3044,7 +3527,13 @@ private fun AudioHome(
             onRandomPreset = onRandomMilkdropPreset,
             onImportPreset = onImportMilkdropPreset,
             onDeletePreset = onDeleteMilkdropPreset,
-            onDismiss = { onShowVisualizerSettings(false) }
+            onDismiss = { onShowVisualizerSettings(false) },
+            favoritePresetIds = proFeatures.milkdropFavorites,
+            onToggleFavoritePreset = proFeatures.onToggleMilkdropFavorite,
+            presetLocked = proFeatures.milkdropPresetLocked,
+            onTogglePresetLock = proFeatures.onToggleMilkdropPresetLock,
+            beatSensitivity = proFeatures.milkdropBeatSensitivity,
+            onBeatSensitivityChange = proFeatures.onMilkdropBeatSensitivityChange
         )
     }
     if (showBackupDialog) {
@@ -3125,7 +3614,19 @@ private fun AudioHome(
             onImport = { showSettings = false; onImport() },
             onOpenBackup = { showSettings = false; onShowBackupDialog(true) },
             onOpenSmartPlaylists = { showSettings = false; showSmartPlaylists = true },
-            onOpenFolderBrowser = { showSettings = false; showFolderBrowser = true }
+            onOpenFolderBrowser = { showSettings = false; showFolderBrowser = true },
+            lockScreenSettings = proFeatures.lockScreenSettings,
+            onLockScreenSettingsChange = proFeatures.onLockScreenSettingsChange,
+            scrobbleSettings = proFeatures.scrobbleSettings,
+            onScrobbleSettingsChange = proFeatures.onScrobbleSettingsChange,
+            globalEqStatus = proFeatures.globalEqStatus,
+            onToggleGlobalEq = proFeatures.onToggleGlobalEq,
+            replayGainScanBusy = proFeatures.replayGainScanBusy,
+            replayGainScanStatus = proFeatures.replayGainScanStatus,
+            replayGainScannedCount = proFeatures.replayGainScannedCount,
+            onScanActiveTrackLufs = proFeatures.onScanActiveTrackLufs,
+            onScanAllTracksLufs = proFeatures.onScanAllTracksLufs,
+            onCancelLufsScan = proFeatures.onCancelLufsScan
         )
     }
     if (showSleepTimer) {
@@ -3228,6 +3729,11 @@ private fun AudioHome(
             onSaveDeviceProfile = proFeatures.onSaveDeviceProfile,
             onApplyDeviceProfile = proFeatures.onApplyDeviceProfile,
             onDeleteDeviceProfile = proFeatures.onDeleteDeviceProfile,
+            activeDeviceModelName = diagnostics.output.route.device?.productName?.takeIf { it.isNotBlank() },
+            savedModelProfiles = proFeatures.savedModelProfiles,
+            onSaveModelProfile = proFeatures.onSaveModelProfile,
+            onApplyModelProfile = proFeatures.onApplyModelProfile,
+            onDeleteModelProfile = proFeatures.onDeleteModelProfile,
             onExportDiagnostics = proFeatures.onExportDiagnostics,
             bitPerfectUsbEnabled = proFeatures.bitPerfectUsbEnabled,
             onToggleBitPerfectUsb = proFeatures.onToggleBitPerfectUsb,
@@ -4021,9 +4527,9 @@ private fun AudioHome(
         }
         var dynamicBackground by remember { mutableStateOf(true) }
         val maxArtworkSize = when {
-            screenHeightDp < 700 -> 208.dp
-            screenHeightDp < 800 -> 244.dp
-            else -> 308.dp
+            screenHeightDp < 700 -> 176.dp
+            screenHeightDp < 840 -> 206.dp
+            else -> 288.dp
         }
         fun timeLabel(ms: Long): String {
             val total = (ms.coerceAtLeast(0L) / 1000L).toInt()
@@ -4046,13 +4552,15 @@ private fun AudioHome(
                 onVisualizerFadeTimer()
             }
         }
-        // Durasi preset Milkdrop: ganti otomatis sesudah durasi terpilih.
+        // Durasi preset Milkdrop: ganti otomatis sesudah durasi terpilih (kecuali preset dikunci).
         LaunchedEffect(
             visualizerMode, visualizerDisplayState.mode,
-            featureSettings.presetDurationSeconds, milkdropSelectedPreset?.id
+            featureSettings.presetDurationSeconds, milkdropSelectedPreset?.id,
+            proFeatures.milkdropPresetLocked
         ) {
             val seconds = featureSettings.presetDurationSeconds
-            if (seconds > 0 && visualizerMode == VISUALIZER_MODE_MILKDROP &&
+            if (seconds > 0 && !proFeatures.milkdropPresetLocked &&
+                visualizerMode == VISUALIZER_MODE_MILKDROP &&
                 visualizerDisplayState.visualizerActive
             ) {
                 delay(seconds * 1000L)
@@ -4076,8 +4584,22 @@ private fun AudioHome(
                 if (fullscreenHidden) controller?.show(WindowInsetsCompat.Type.systemBars())
             }
         }
+        val keepScreenOn = proFeatures.lockScreenSettings.keepScreenOnNowPlaying
+        DisposableEffect(keepScreenOn) {
+            val window = (nowPlayingView.context as? android.app.Activity)?.window
+            if (keepScreenOn) {
+                window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+            onDispose {
+                if (keepScreenOn) {
+                    window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
+        }
         val fullscreenHiddenState = rememberUpdatedState(fullscreenHidden)
         val visualizerTouchState = rememberUpdatedState(onVisualizerTouch)
+        val nextPresetState = rememberUpdatedState(onNextMilkdropPreset)
+        val prevPresetState = rememberUpdatedState(onPreviousMilkdropPreset)
         val isDarkNowPlaying = ShyntaxThemeState.palette.isDark
         Box(
             Modifier
@@ -4095,6 +4617,7 @@ private fun AudioHome(
                     milkdropPreset = milkdropSelectedPreset,
                     onMilkdropPresetResult = onMilkdropPresetResult,
                     onMilkdropUnavailable = onMilkdropUnavailable,
+                    beatSensitivity = proFeatures.milkdropBeatSensitivity,
                     modifier = Modifier.fillMaxSize()
                 )
                 Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = visualizerScrimAlpha)))
@@ -4185,12 +4708,38 @@ private fun AudioHome(
                 )
             }
             if (fullscreenHidden) {
-                // Sentuhan saat fullscreen tersembunyi hanya memunculkan UI.
+                // Ketuk untuk memunculkan UI; geser kiri/kanan saat mode Milkdrop untuk ganti preset.
                 Box(
-                    Modifier.fillMaxSize().clickable(
-                        interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
-                        indication = null
-                    ) { onVisualizerTouch() }
+                    Modifier
+                        .fillMaxSize()
+                        .pointerInput(visualizerMode) {
+                            if (visualizerMode == VISUALIZER_MODE_MILKDROP) {
+                                var totalDragX = 0f
+                                detectHorizontalDragGestures(
+                                    onDragStart = { totalDragX = 0f },
+                                    onDragCancel = { totalDragX = 0f },
+                                    onDragEnd = {
+                                        val thresholdPx = 72.dp.toPx()
+                                        if (totalDragX <= -thresholdPx) {
+                                            nextPresetState.value()
+                                        } else if (totalDragX >= thresholdPx) {
+                                            prevPresetState.value()
+                                        }
+                                        totalDragX = 0f
+                                    },
+                                    onHorizontalDrag = { change, dragAmount ->
+                                        totalDragX += dragAmount
+                                        if (kotlin.math.abs(totalDragX) > 20f) {
+                                            change.consume()
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                        .clickable(
+                            interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                            indication = null
+                        ) { visualizerTouchState.value() }
                 )
             }
         }
@@ -4483,7 +5032,7 @@ private fun NowPlayingMainBody(
                 }
             }
 
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(6.dp))
 
             // Luminous framed square album art
             Box(
@@ -4513,12 +5062,12 @@ private fun NowPlayingMainBody(
                         ),
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(Icons.Default.MusicNote, null, tint = Ice, modifier = Modifier.size(86.dp))
+                        Icon(Icons.Default.MusicNote, null, tint = Ice, modifier = Modifier.size(76.dp))
                     }
                 }
             }
 
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(10.dp))
 
             // Title + artist on left, Favorite & Metadata actions on right
             Row(
@@ -4535,7 +5084,7 @@ private fun NowPlayingMainBody(
                     Text(
                         text = activeTrack?.title ?: "Belum ada lagu",
                         color = ShyntaxText,
-                        fontSize = 21.sp,
+                        fontSize = 20.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -4549,7 +5098,7 @@ private fun NowPlayingMainBody(
                             }
                         ).joinToString(" • ").ifBlank { "Pilih lagu dari pustaka" },
                         color = if (isDarkNowPlaying) Ice.copy(alpha = 0.80f) else MutedText,
-                        fontSize = 13.5.sp,
+                        fontSize = 13.sp,
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -4573,7 +5122,7 @@ private fun NowPlayingMainBody(
                 }
             }
 
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(6.dp))
 
             // Lossless / Audio Quality + Diagnostic Output Row (tapping opens Sound Engine Diagnostics)
             val sourceSummaryText = compactSourceSummary(diagnostics.source)
@@ -4581,7 +5130,12 @@ private fun NowPlayingMainBody(
                 sourceSummaryText.contains("ALAC", ignoreCase = true) ||
                 sourceSummaryText.contains("WAV", ignoreCase = true) ||
                 sourceSummaryText.contains("AIFF", ignoreCase = true) ||
-                sourceSummaryText.contains("PCM", ignoreCase = true)
+                sourceSummaryText.contains("PCM", ignoreCase = true) ||
+                sourceSummaryText.contains("DSD", ignoreCase = true) ||
+                sourceSummaryText.contains("DSF", ignoreCase = true) ||
+                sourceSummaryText.contains("DFF", ignoreCase = true) ||
+                sourceSummaryText.contains("WAVPACK", ignoreCase = true) ||
+                sourceSummaryText.contains("APE", ignoreCase = true)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -4617,7 +5171,7 @@ private fun NowPlayingMainBody(
                 )
             }
 
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(6.dp))
 
             // Luminous ice-blue waveform visualizer strip
             val barHeights = remember(title) {
@@ -4631,7 +5185,7 @@ private fun NowPlayingMainBody(
             Canvas(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(52.dp)
+                    .height(44.dp)
             ) {
                 val count = barHeights.size
                 if (count > 0) {
@@ -4692,7 +5246,7 @@ private fun NowPlayingMainBody(
                         )
                     }
                 },
-                modifier = Modifier.fillMaxWidth().height(24.dp)
+                modifier = Modifier.fillMaxWidth().height(22.dp)
             )
 
             Row(
@@ -4710,20 +5264,33 @@ private fun NowPlayingMainBody(
                     val aActive = abRepeatStart != null
                     val bActive = abRepeatEnd != null
                     val canSetB = abRepeatStart != null && position > (abRepeatStart ?: Long.MAX_VALUE)
-                    TextButton(onClick = onSetAbStart, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) {
+                    TextButton(
+                        onClick = onSetAbStart,
+                        modifier = Modifier.height(32.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                    ) {
                         Text(
                             if (abRepeatStart == null) "Set A" else "A ${timeLabel(abRepeatStart!!)}",
                             color = if (aActive) Ice else MutedText, fontSize = 10.5.sp, maxLines = 1
                         )
                     }
-                    TextButton(onClick = onSetAbEnd, enabled = canSetB, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) {
+                    TextButton(
+                        onClick = onSetAbEnd,
+                        enabled = canSetB,
+                        modifier = Modifier.height(32.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                    ) {
                         Text(
                             if (abRepeatEnd == null) "Set B" else "B ${timeLabel(abRepeatEnd!!)}",
                             color = if (bActive) Ice else MutedText, fontSize = 10.5.sp, maxLines = 1
                         )
                     }
                     if (aActive || bActive) {
-                        TextButton(onClick = onClearAbRepeat, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) {
+                        TextButton(
+                            onClick = onClearAbRepeat,
+                            modifier = Modifier.height(32.dp),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                        ) {
                             Text("Reset A–B", color = ShyntaxDanger, fontSize = 10.5.sp, maxLines = 1)
                         }
                     }
@@ -4736,7 +5303,7 @@ private fun NowPlayingMainBody(
                 )
             }
 
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(4.dp))
 
             // Iconic Black Ice Blue transport row
             Row(
@@ -4750,12 +5317,12 @@ private fun NowPlayingMainBody(
                     active = shuffleEnabled,
                     onClick = onToggleShuffle
                 )
-                IconButton(onClick = onPrevious, modifier = Modifier.size(48.dp)) {
-                    Icon(Icons.Default.SkipPrevious, "Sebelumnya", tint = ShyntaxText, modifier = Modifier.size(32.dp))
+                IconButton(onClick = onPrevious, modifier = Modifier.size(46.dp)) {
+                    Icon(Icons.Default.SkipPrevious, "Sebelumnya", tint = ShyntaxText, modifier = Modifier.size(30.dp))
                 }
                 Box(
                     modifier = Modifier
-                        .size(78.dp)
+                        .size(72.dp)
                         .clip(CircleShape)
                         .background(
                             if (isDarkNowPlaying) Ice.copy(alpha = 0.16f) else ShyntaxSelectedFill
@@ -4764,7 +5331,7 @@ private fun NowPlayingMainBody(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(66.dp)
+                            .size(62.dp)
                             .clip(CircleShape)
                             .background(shyntaxIceCircleBrush())
                             .border(1.5.dp, Color.White.copy(alpha = if (isDarkNowPlaying) 0.45f else 0.25f), CircleShape)
@@ -4775,12 +5342,12 @@ private fun NowPlayingMainBody(
                             if (playing) Icons.Default.Pause else Icons.Default.PlayArrow,
                             contentDescription = "Putar/Jeda",
                             tint = ShyntaxOnIce,
-                            modifier = Modifier.size(36.dp)
+                            modifier = Modifier.size(34.dp)
                         )
                     }
                 }
-                IconButton(onClick = onNext, modifier = Modifier.size(48.dp)) {
-                    Icon(Icons.Default.SkipNext, "Berikutnya", tint = ShyntaxText, modifier = Modifier.size(32.dp))
+                IconButton(onClick = onNext, modifier = Modifier.size(46.dp)) {
+                    Icon(Icons.Default.SkipNext, "Berikutnya", tint = ShyntaxText, modifier = Modifier.size(30.dp))
                 }
                 TransportToggleIconButton(
                     icon = if (repeatMode == Player.REPEAT_MODE_ONE) Icons.Default.RepeatOne else Icons.Default.Repeat,
@@ -4794,7 +5361,7 @@ private fun NowPlayingMainBody(
                 )
             }
 
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(6.dp))
 
             // 4-icon quick utility strip
             Row(
@@ -5120,12 +5687,27 @@ private fun ShyntaxSettingsDialog(
     onImport: () -> Unit,
     onOpenBackup: () -> Unit,
     onOpenSmartPlaylists: () -> Unit = {},
-    onOpenFolderBrowser: () -> Unit = {}
+    onOpenFolderBrowser: () -> Unit = {},
+    lockScreenSettings: LockScreenControlSettings = LockScreenControlSettings(),
+    onLockScreenSettingsChange: (LockScreenControlSettings) -> Unit = {},
+    scrobbleSettings: ScrobbleSettings = ScrobbleSettings(),
+    onScrobbleSettingsChange: (ScrobbleSettings) -> Unit = {},
+    globalEqStatus: GlobalEqStatus = GlobalEqStatus(),
+    onToggleGlobalEq: (Boolean) -> Unit = {},
+    replayGainScanBusy: Boolean = false,
+    replayGainScanStatus: String = "",
+    replayGainScannedCount: Int = 0,
+    onScanActiveTrackLufs: () -> Unit = {},
+    onScanAllTracksLufs: () -> Unit = {},
+    onCancelLufsScan: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var expanded by remember { mutableStateOf<String?>(null) }
     var notice by remember { mutableStateOf("") }
     var showChangelog by remember { mutableStateOf(false) }
+    var listenBrainzTokenDraft by remember(scrobbleSettings.listenBrainzToken) {
+        mutableStateOf(scrobbleSettings.listenBrainzToken)
+    }
 
     fun toggle(name: String) {
         expanded = if (expanded == name) null else name
@@ -5193,13 +5775,38 @@ private fun ShyntaxSettingsDialog(
 
                 SettingsMenuRow(
                     Icons.Default.VolumeUp, "Suara",
-                    "Pudarsilang, replay gain, volume, output",
+                    "Gapless, pudarsilang DSP, ReplayGain / EBU R128 LUFS",
                     expanded == "suara"
                 ) { toggle("suara") }
                 if (expanded == "suara") {
-                    Column(Modifier.padding(start = 52.dp, bottom = 8.dp)) {
+                    Column(
+                        Modifier.padding(start = 52.dp, bottom = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    "Pemutaran Gapless (tanpa jeda)",
+                                    color = ShyntaxText, fontSize = 13.sp
+                                )
+                                Text(
+                                    "Menghilangkan celah antar lagu album live/konsep secara mulus.",
+                                    color = MutedText, fontSize = 11.sp
+                                )
+                            }
+                            Switch(
+                                checked = featureSettings.gaplessPlayback,
+                                onCheckedChange = { enabled ->
+                                    onFeatureSettings(featureSettings.copy(gaplessPlayback = enabled))
+                                }
+                            )
+                        }
                         Text(
-                            "Pudarsilang ${featureSettings.crossfadeSeconds} detik",
+                            if (featureSettings.crossfadeSeconds == 0) {
+                                "Pudarsilang DSP (Equal-Power): Mati"
+                            } else {
+                                "Pudarsilang DSP (Equal-Power): ${featureSettings.crossfadeSeconds} detik"
+                            },
                             color = ShyntaxText, fontSize = 13.sp
                         )
                         Slider(
@@ -5211,7 +5818,7 @@ private fun ShyntaxSettingsDialog(
                         )
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
-                                "Replay gain dari tag lagu (Track/Album)",
+                                "ReplayGain / EBU R128 LUFS (Track/Album)",
                                 color = ShyntaxText, fontSize = 13.sp, modifier = Modifier.weight(1f)
                             )
                             Switch(
@@ -5226,9 +5833,66 @@ private fun ShyntaxSettingsDialog(
                                 }
                             )
                         }
-                        ShyntaxActionRow(Icons.Default.Tune, "Equalizer", "EQ grafis/parametrik, Auto-Preamp & AutoEQ", onOpenEqualizer)
-                        ShyntaxActionRow(Icons.Default.GraphicEq, "Mesin Suara & DSP", "Mode Native/Legacy, limiter, resampler", onOpenSoundEngine)
-                        ShyntaxActionRow(Icons.Default.Headphones, "Output Audio", "Bit-Perfect USB, Anti-Pop, ReplayGain Pro & resampler", onOpenAudioOutput)
+                        Surface(
+                            color = PanelRaised,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, ShyntaxBorder),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    "Pemindai Loudness Offline (EBU R128 / -18 LUFS)",
+                                    color = ShyntaxText, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    "Tersimpan: $replayGainScannedCount lagu. Dipakai otomatis bila lagu belum punya tag ReplayGain.",
+                                    color = MutedText, fontSize = 11.sp
+                                )
+                                if (replayGainScanStatus.isNotBlank()) {
+                                    Text(replayGainScanStatus, color = Ice, fontSize = 11.sp)
+                                }
+                                if (replayGainScanBusy) {
+                                    OutlinedButton(
+                                        onClick = onCancelLufsScan,
+                                        border = BorderStroke(1.dp, ShyntaxDanger),
+                                        colors = ButtonDefaults.outlinedButtonColors(contentColor = ShyntaxDanger),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text("Hentikan Pemindaian LUFS", fontSize = 12.sp)
+                                    }
+                                } else {
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        OutlinedButton(
+                                            onClick = onScanActiveTrackLufs,
+                                            border = BorderStroke(1.dp, Ice),
+                                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Ice),
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text("Pindai Lagu Aktif", fontSize = 11.5.sp, maxLines = 1)
+                                        }
+                                        OutlinedButton(
+                                            onClick = onScanAllTracksLufs,
+                                            border = BorderStroke(1.dp, ShyntaxBorder),
+                                            colors = ButtonDefaults.outlinedButtonColors(contentColor = ShyntaxText),
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text("Pindai Semua", fontSize = 11.5.sp, maxLines = 1)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ShyntaxActionRow(Icons.Default.Tune, "Equalizer", "EQ grafis/parametrik Dual-Mono & M/S, AutoEQ", onOpenEqualizer)
+                        ShyntaxActionRow(Icons.Default.GraphicEq, "Mesin Suara & DSP", "Convolver FIR, Tube/Tape, Dither, Resampler", onOpenSoundEngine)
+                        ShyntaxActionRow(Icons.Default.Headphones, "Output Audio", "Bit-Perfect USB, AAudio Eksklusif, Anti-Pop", onOpenAudioOutput)
                     }
                 }
 
@@ -5267,7 +5931,7 @@ private fun ShyntaxSettingsDialog(
                             },
                             valueRange = 0f..120f, steps = 23
                         )
-                        ShyntaxActionRow(Icons.Default.Waves, "Pengaturan Visualizer & Preset", "Mode, preset Milkdrop, impor preset", onOpenVisualizer)
+                        ShyntaxActionRow(Icons.Default.Waves, "Pengaturan Visualizer & Preset", "Mode, favorit, pencarian, kunci preset & beat", onOpenVisualizer)
                     }
                 }
 
@@ -5347,12 +6011,12 @@ private fun ShyntaxSettingsDialog(
 
                 SettingsMenuRow(
                     Icons.Default.Folder, "Pustaka",
-                    "Pindai ulang, folder bertingkat, filter folder, smart playlist",
+                    "Pindai ulang, CUE sheet, folder bertingkat, smart playlist",
                     expanded == "pustaka"
                 ) { toggle("pustaka") }
                 if (expanded == "pustaka") {
                     Column(Modifier.padding(start = 52.dp, bottom = 8.dp)) {
-                        ShyntaxActionRow(Icons.Default.Refresh, "Pindai Ulang", "Pindai ulang folder musik", onScan)
+                        ShyntaxActionRow(Icons.Default.Refresh, "Pindai Ulang", "Pindai ulang folder musik (termasuk DSD/WV/APE/CUE)", onScan)
                         ShyntaxActionRow(Icons.Default.FolderOpen, "Folder Musik", "Pilih folder yang boleh dipindai", onChooseMusicFolder)
                         ShyntaxActionRow(Icons.Default.Folder, "Browser & Filter Folder", "Jelajah hierarki folder & kecualikan WhatsApp/Rekaman", onOpenFolderBrowser)
                         ShyntaxActionRow(Icons.Default.Star, "Smart Playlist & Statistik", "Hi-Res/Lossless, Sering Diputar, Rating & Jam Dengar", onOpenSmartPlaylists)
@@ -5400,30 +6064,163 @@ private fun ShyntaxSettingsDialog(
                 }
 
                 SettingsMenuRow(
-                    Icons.Default.Lock, "Kunci Layar",
-                    "Opsi layar kunci Shyntax",
-                    expanded == "kunci", soon = true
+                    Icons.Default.Lock, "Kunci Layar & Tombol Volume",
+                    "Buka di atas layar kunci, tahan Vol +/- ganti lagu, layar menyala",
+                    expanded == "kunci"
                 ) { toggle("kunci") }
                 if (expanded == "kunci") {
-                    Text(
-                        "Segera hadir. Kontrol layar kunci saat ini memakai notifikasi media Android.",
-                        color = MutedText, fontSize = 12.sp,
-                        modifier = Modifier.padding(start = 52.dp, bottom = 8.dp)
-                    )
+                    Column(
+                        Modifier.padding(start = 52.dp, bottom = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "Tampilkan sampul & kontrol di layar kunci",
+                                color = ShyntaxText, fontSize = 13.sp, modifier = Modifier.weight(1f)
+                            )
+                            Switch(
+                                checked = lockScreenSettings.showArtworkOnLockScreen,
+                                onCheckedChange = {
+                                    onLockScreenSettingsChange(lockScreenSettings.copy(showArtworkOnLockScreen = it))
+                                }
+                            )
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "Buka pemutar di atas layar kunci",
+                                color = ShyntaxText, fontSize = 13.sp, modifier = Modifier.weight(1f)
+                            )
+                            Switch(
+                                checked = lockScreenSettings.showOverLockScreen,
+                                onCheckedChange = {
+                                    onLockScreenSettingsChange(lockScreenSettings.copy(showOverLockScreen = it))
+                                }
+                            )
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "Tahan tombol Volume +/- untuk Berikutnya/Sebelumnya",
+                                color = ShyntaxText, fontSize = 13.sp, modifier = Modifier.weight(1f)
+                            )
+                            Switch(
+                                checked = lockScreenSettings.volumeLongPressSkip,
+                                onCheckedChange = {
+                                    onLockScreenSettingsChange(lockScreenSettings.copy(volumeLongPressSkip = it))
+                                }
+                            )
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "Jaga layar tetap menyala di layar Putar",
+                                color = ShyntaxText, fontSize = 13.sp, modifier = Modifier.weight(1f)
+                            )
+                            Switch(
+                                checked = lockScreenSettings.keepScreenOnNowPlaying,
+                                onCheckedChange = {
+                                    onLockScreenSettingsChange(lockScreenSettings.copy(keepScreenOnNowPlaying = it))
+                                }
+                            )
+                        }
+                        Text(
+                            "Tekan pendek tombol volume tetap mengatur volume normal; tahan ≥ 0,4 detik saat di Shyntax untuk ganti lagu.",
+                            color = MutedText, fontSize = 11.5.sp
+                        )
+                    }
                 }
 
                 SettingsMenuRow(
                     Icons.Default.MoreHoriz, "Lain-lain",
-                    "Android Auto, timer tidur pro, lirik, diagnostik",
+                    "Android Auto, Scrobbling, timer tidur pro, lirik, diagnostik",
                     expanded == "lain"
                 ) { toggle("lain") }
                 if (expanded == "lain") {
-                    Column(Modifier.padding(start = 52.dp, bottom = 8.dp)) {
+                    val scrobbleStatus = ScrobbleManager.status
+                    Column(
+                        Modifier.padding(start = 52.dp, bottom = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         Text(
                             "Android Auto & Wear OS: Aktif (MediaLibraryService mengekspos Lagu, Favorit, Hi-Res, Album, Artis, Playlist & Pencarian).",
-                            color = Ice, fontSize = 11.5.sp, modifier = Modifier.padding(vertical = 4.dp)
+                            color = Ice, fontSize = 11.5.sp, modifier = Modifier.padding(vertical = 2.dp)
                         )
-                        SoonRow("Scrobbling")
+                        Surface(
+                            color = PanelRaised,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, ShyntaxBorder),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    "Scrobbling (Last.fm / Pano / ListenBrainz)",
+                                    color = ShyntaxText, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold
+                                )
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        "Broadcast Pano Scrobbler / Last.fm",
+                                        color = ShyntaxText, fontSize = 12.5.sp, modifier = Modifier.weight(1f)
+                                    )
+                                    Switch(
+                                        checked = scrobbleSettings.broadcastEnabled,
+                                        onCheckedChange = {
+                                            onScrobbleSettingsChange(scrobbleSettings.copy(broadcastEnabled = it))
+                                        }
+                                    )
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        "ListenBrainz API v1 (antrean offline)",
+                                        color = ShyntaxText, fontSize = 12.5.sp, modifier = Modifier.weight(1f)
+                                    )
+                                    Switch(
+                                        checked = scrobbleSettings.listenBrainzEnabled,
+                                        onCheckedChange = {
+                                            onScrobbleSettingsChange(scrobbleSettings.copy(listenBrainzEnabled = it))
+                                        }
+                                    )
+                                }
+                                if (scrobbleSettings.listenBrainzEnabled) {
+                                    OutlinedTextField(
+                                        value = listenBrainzTokenDraft,
+                                        onValueChange = { listenBrainzTokenDraft = it },
+                                        singleLine = true,
+                                        label = { Text("Token Pengguna ListenBrainz", fontSize = 11.sp) },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    TextButton(
+                                        onClick = {
+                                            onScrobbleSettingsChange(
+                                                scrobbleSettings.copy(listenBrainzToken = listenBrainzTokenDraft.trim())
+                                            )
+                                            notice = "Token ListenBrainz disimpan."
+                                        }
+                                    ) {
+                                        Text("Simpan Token ListenBrainz", color = Ice, fontSize = 12.sp)
+                                    }
+                                }
+                                if (scrobbleStatus.lastScrobbledSummary.isNotBlank() ||
+                                    scrobbleStatus.pendingQueueCount > 0 ||
+                                    !scrobbleStatus.lastError.isNullOrBlank()
+                                ) {
+                                    val summary = buildString {
+                                        if (scrobbleStatus.lastScrobbledSummary.isNotBlank()) {
+                                            append("Terakhir: ${scrobbleStatus.lastScrobbledSummary}")
+                                        }
+                                        if (scrobbleStatus.pendingQueueCount > 0) {
+                                            if (isNotEmpty()) append(" • ")
+                                            append("Antrean offline: ${scrobbleStatus.pendingQueueCount}")
+                                        }
+                                        if (!scrobbleStatus.lastError.isNullOrBlank()) {
+                                            if (isNotEmpty()) append(" • ")
+                                            append(scrobbleStatus.lastError)
+                                        }
+                                    }
+                                    Text(summary, color = Ice, fontSize = 11.sp)
+                                }
+                            }
+                        }
                         ShyntaxActionRow(Icons.Default.Timer, "Timer Tidur Pro", "Preset cepat, akhir lagu & fade-out halus", onSleepTimer)
                         ShyntaxActionRow(Icons.Default.Lyrics, "Lirik", "Lirik layar penuh, tap-to-seek & offset ±0.1s", onOpenLyrics)
                         ShyntaxActionRow(Icons.Default.Info, "Diagnostik Audio", "Sumber, proses DSP, rute output", onOpenDiagnostics)
@@ -5443,13 +6240,14 @@ private fun ShyntaxSettingsDialog(
                         }
                         if (showChangelog) {
                             Text(
-                                "beta.5: tampilan pemutar baru, satu tombol visualizer 3 mode, " +
-                                    "preset Milkdrop selalu terjangkau, bilah bawah mini player + " +
-                                    "navigasi, daftar Pengaturan lengkap, pudarsilang, replay gain, " +
-                                    "headset jeda/lanjut, ekspor/impor termasuk preset pengguna.\n" +
-                                    "beta.4: mesin Milkdrop projectM + 40 preset + preset pengguna.\n" +
-                                    "beta.3: visualizer PCM tanpa izin mikrofon, restore cepat.\n" +
-                                    "beta.2: EQ Native di hi-res, sampul, tema Gelap/Terang/Auto.",
+                                "beta.12: Convolver FIR (4 preset + WAV IR), Dual-Mono & Mid/Side PEQ 10-band, " +
+                                    "Tube/Tape Warmth 2× OS, Psychoacoustic F-Weighted Dither, DSD64/128 (.dsf/.dff), " +
+                                    "WavPack (.wv), APE (.ape), CUE Sheet splitter, Pemindai EBU R128 LUFS offline, " +
+                                    "Gapless & Crossfade DSP Equal-Power, Global EQ Spotify/YouTube Music, Scrobbling " +
+                                    "Last.fm/ListenBrainz, Kontrol Layar Kunci & Volume Long-Press, Auto-Profil Per-Model " +
+                                    "USB DAC/Bluetooth, serta Favorit/Cari/Kunci/Swipe/Beat Sensitivity Milkdrop.\n" +
+                                    "beta.11: PEQ Pro 10-band, Kompresor Multiband, Crossfeed BS2B, 2× Oversampling, AAudio Eksklusif, Float64.\n" +
+                                    "beta.5: tampilan pemutar baru, satu tombol visualizer 3 mode, Milkdrop projectM.",
                                 color = MutedText, fontSize = 12.sp
                             )
                         }
@@ -5462,15 +6260,43 @@ private fun ShyntaxSettingsDialog(
                 )
                 SettingsMenuRow(
                     Icons.Default.GraphicEq, "Equalizer untuk Spotify dan YouTube Music",
-                    "Equalizer untuk pemutar streaming lain",
-                    expanded == "eqstreaming", soon = true
+                    "Equalizer global sesi-0 untuk pemutar streaming lain",
+                    expanded == "eqstreaming"
                 ) { toggle("eqstreaming") }
                 if (expanded == "eqstreaming") {
-                    Text(
-                        "Segera hadir. Shyntax saat ini hanya mengolah audio lagunya sendiri.",
-                        color = MutedText, fontSize = 12.sp,
-                        modifier = Modifier.padding(start = 52.dp, bottom = 8.dp)
-                    )
+                    Column(
+                        Modifier.padding(start = 52.dp, bottom = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    "Aktifkan Global EQ (Spotify, YouTube Music, dll.)",
+                                    color = ShyntaxText, fontSize = 13.sp
+                                )
+                                Text(
+                                    "Status: ${globalEqStatus.activeBackend}",
+                                    color = if (globalEqStatus.enabled) Ice else MutedText,
+                                    fontSize = 11.5.sp
+                                )
+                            }
+                            Switch(
+                                checked = globalEqStatus.enabled,
+                                onCheckedChange = onToggleGlobalEq
+                            )
+                        }
+                        if (!globalEqStatus.errorDetail.isNullOrBlank()) {
+                            Text(
+                                globalEqStatus.errorDetail,
+                                color = ShyntaxWarning,
+                                fontSize = 11.5.sp
+                            )
+                        }
+                        Text(
+                            "Menyinkronkan kurva EQ 10-band, Preamp, dan Bass Boost Shyntax ke output global Android (sesi 0) dan otomatis dijeda saat Shyntax memutar agar DSP tidak ganda.",
+                            color = MutedText, fontSize = 11.5.sp
+                        )
+                    }
                 }
                 SettingsMenuRow(
                     Icons.Default.Help, "Dapatkan Dukungan",
@@ -5632,22 +6458,6 @@ private fun SettingsMenuRow(
                 modifier = Modifier.size(20.dp)
             )
         }
-    }
-}
-
-@Composable
-private fun SoonRow(label: String) {
-    Row(
-        Modifier.fillMaxWidth().padding(vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(label, color = MutedText, fontSize = 13.sp, modifier = Modifier.weight(1f))
-        Text(
-            "Segera hadir", color = Ice, fontSize = 10.sp, fontWeight = FontWeight.Bold,
-            modifier = Modifier
-                .background(ShyntaxSelectedFill, RoundedCornerShape(999.dp))
-                .padding(horizontal = 7.dp, vertical = 2.dp)
-        )
     }
 }
 

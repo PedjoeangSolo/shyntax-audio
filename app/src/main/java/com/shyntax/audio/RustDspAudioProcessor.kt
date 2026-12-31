@@ -6,6 +6,47 @@ import androidx.media3.common.audio.BaseAudioProcessor
 import androidx.media3.common.util.UnstableApi
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Lock-free handoff of an outgoing track's pre-decoded PCM tail (or explicit clear signal)
+ * from the playback coordinator to [RustDspAudioProcessor]'s equal-power crossfade blender.
+ */
+object CrossfadeTailMailbox {
+    data class PendingTail(
+        val interleavedSamples: FloatArray,
+        val sampleRate: Int,
+        val channels: Int
+    )
+
+    private sealed interface Command {
+        data class Start(val tail: PendingTail) : Command
+        data object Clear : Command
+    }
+
+    private val pending = AtomicReference<Command?>(null)
+    @Volatile var activeSampleRate: Int = 48_000
+        internal set
+    @Volatile var activeChannels: Int = 2
+        internal set
+
+    fun armTail(interleavedSamples: FloatArray, sampleRate: Int, channels: Int) {
+        if (interleavedSamples.isEmpty() || sampleRate <= 0 || channels <= 0) return
+        pending.set(Command.Start(PendingTail(interleavedSamples, sampleRate, channels)))
+    }
+
+    fun requestClear() {
+        pending.set(Command.Clear)
+    }
+
+    internal fun consume(): Pair<Boolean, PendingTail?> {
+        return when (val cmd = pending.getAndSet(null)) {
+            null -> false to null
+            is Command.Clear -> true to null
+            is Command.Start -> false to cmd.tail
+        }
+    }
+}
 
 /**
  * Media3 [AudioProcessor] that hosts the Stage 3 Rust DSP engine in the live
@@ -51,6 +92,7 @@ class RustDspAudioProcessor internal constructor(
     private var engine: RustDspEngine? = null
     private var lastAppliedVersion: Long = 0L
     private var lastAppliedProVersion: Long = 0L
+    private var lastAppliedIrVersion: Long = -1L
     private var wasProcessingNative: Boolean = false
     private var workBuffer: ByteBuffer? = null
     private var workBufferCapacityBytes: Int = 0
@@ -87,6 +129,8 @@ class RustDspAudioProcessor internal constructor(
             wasProcessingNative = false
         }
 
+        CrossfadeTailMailbox.activeSampleRate = inputAudioFormat.sampleRate
+        CrossfadeTailMailbox.activeChannels = inputAudioFormat.channelCount
         coordinator.onFormatConfigured(
             sampleRate = inputAudioFormat.sampleRate,
             channelCount = inputAudioFormat.channelCount,
@@ -156,6 +200,36 @@ class RustDspAudioProcessor internal constructor(
             val proStatus = safeApplyProExtension(activeEngine, proSnap.settings)
             if (proStatus == RustDspBridge.STATUS_OK) {
                 lastAppliedProVersion = proSnap.version
+            }
+        }
+
+        val irSnap = ConvolverIrMailbox.current()
+        if (irSnap.version != lastAppliedIrVersion) {
+            val ir = irSnap.ir
+            if (ir != null) {
+                activeEngine.loadConvolverIr(ir.samples, ir.channels, ir.sampleRate)
+            } else {
+                activeEngine.clearConvolverIr()
+            }
+            lastAppliedIrVersion = irSnap.version
+        }
+
+        val (clearCrossfade, pendingTail) = CrossfadeTailMailbox.consume()
+        if (clearCrossfade) {
+            activeEngine.clearCrossfadeTail()
+        } else if (pendingTail != null && pendingTail.channels == channels) {
+            val adapted = if (pendingTail.sampleRate == sampleRate) {
+                pendingTail.interleavedSamples
+            } else {
+                resampleInterleavedLinear(
+                    pendingTail.interleavedSamples,
+                    pendingTail.channels,
+                    pendingTail.sampleRate,
+                    sampleRate
+                )
+            }
+            if (adapted.isNotEmpty()) {
+                activeEngine.startCrossfadeTail(adapted)
             }
         }
 
@@ -287,6 +361,7 @@ class RustDspAudioProcessor internal constructor(
         engine = created
         lastAppliedVersion = 0L
         lastAppliedProVersion = 0L
+        lastAppliedIrVersion = -1L
         coordinator.onNativeEngineActiveChanged(true)
         return created
     }
@@ -364,6 +439,8 @@ class RustDspAudioProcessor internal constructor(
         val existing = engine
         engine = null
         lastAppliedVersion = 0L
+        lastAppliedProVersion = 0L
+        lastAppliedIrVersion = -1L
         if (existing != null) {
             runCatching { existing.close() }
             coordinator.onNativeEngineActiveChanged(false)
@@ -397,6 +474,36 @@ class RustDspAudioProcessor internal constructor(
             C.ENCODING_DTS -> "DTS passthrough"
             C.ENCODING_INVALID -> "Tidak valid"
             else -> "Encoding $encoding"
+        }
+
+        internal fun resampleInterleavedLinear(
+            src: FloatArray,
+            channels: Int,
+            srcRate: Int,
+            dstRate: Int
+        ): FloatArray {
+            if (src.isEmpty() || channels <= 0 || srcRate <= 0 || dstRate <= 0) return FloatArray(0)
+            if (srcRate == dstRate) return src
+            val srcFrames = src.size / channels
+            if (srcFrames <= 1) return src
+            val dstFrames = ((srcFrames.toDouble() * dstRate) / srcRate).toInt().coerceIn(1, 1_152_000)
+            val out = FloatArray(dstFrames * channels)
+            val step = srcRate.toDouble() / dstRate.toDouble()
+            val lastIdx = srcFrames - 1
+            for (f in 0 until dstFrames) {
+                val pos = f * step
+                val i0 = pos.toInt().coerceIn(0, lastIdx)
+                val i1 = (i0 + 1).coerceAtMost(lastIdx)
+                val frac = (pos - i0).toFloat()
+                val inv = 1f - frac
+                val base0 = i0 * channels
+                val base1 = i1 * channels
+                val outBase = f * channels
+                for (ch in 0 until channels) {
+                    out[outBase + ch] = src[base0 + ch] * inv + src[base1 + ch] * frac
+                }
+            }
+            return out
         }
     }
 }

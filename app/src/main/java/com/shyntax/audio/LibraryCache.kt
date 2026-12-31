@@ -36,7 +36,10 @@ data class CachedTrack(
     val albumSource: MetadataSource = MetadataSource.NONE,
     val artworkSource: MetadataSource = MetadataSource.NONE,
     val onlineLookupStatus: OnlineLookupStatus = OnlineLookupStatus.NONE,
-    val onlineReleaseMbid: String = ""
+    val onlineReleaseMbid: String = "",
+    val clipStartMs: Long = 0L,
+    val clipEndMs: Long = 0L,
+    val cueSource: String = ""
 )
 
 sealed class LibraryCacheReadResult {
@@ -90,31 +93,36 @@ object LibraryCache {
     private const val KEY_ARTWORK_SOURCE = "artworkSource"
     private const val KEY_ONLINE_LOOKUP_STATUS = "onlineLookupStatus"
     private const val KEY_ONLINE_RELEASE_MBID = "onlineReleaseMbid"
+    private const val KEY_CLIP_START_MS = "clipStartMs"
+    private const val KEY_CLIP_END_MS = "clipEndMs"
+    private const val KEY_CUE_SOURCE = "cueSource"
 
     fun encode(tracks: List<CachedTrack>): String {
         val array = JSONArray()
         tracks.forEach { track ->
-            array.put(
-                JSONObject()
-                    .put(KEY_URI, track.uri)
-                    .put(KEY_TITLE, track.title)
-                    .put(KEY_ARTIST, track.artist)
-                    .put(KEY_ALBUM, track.album)
-                    .put(KEY_DURATION_MS, track.durationMs.coerceAtLeast(0L))
-                    .put(KEY_IS_FAVORITE, track.isFavorite)
-                    .put(KEY_FOLDER_PATH, track.folderPath)
-                    .put(KEY_FOLDER_NAME, track.folderName)
-                    .put(KEY_GENRE, track.genre)
-                    .put(KEY_YEAR, track.year)
-                    .put(KEY_COMPOSER, track.composer)
-                    .put(KEY_ALBUM_ARTIST, track.albumArtist)
-                    .put(KEY_TITLE_SOURCE, track.titleSource.name)
-                    .put(KEY_ARTIST_SOURCE, track.artistSource.name)
-                    .put(KEY_ALBUM_SOURCE, track.albumSource.name)
-                    .put(KEY_ARTWORK_SOURCE, track.artworkSource.name)
-                    .put(KEY_ONLINE_LOOKUP_STATUS, track.onlineLookupStatus.name)
-                    .put(KEY_ONLINE_RELEASE_MBID, track.onlineReleaseMbid)
-            )
+            val obj = JSONObject()
+                .put(KEY_URI, track.uri)
+                .put(KEY_TITLE, track.title)
+                .put(KEY_ARTIST, track.artist)
+                .put(KEY_ALBUM, track.album)
+                .put(KEY_DURATION_MS, track.durationMs.coerceAtLeast(0L))
+                .put(KEY_IS_FAVORITE, track.isFavorite)
+                .put(KEY_FOLDER_PATH, track.folderPath)
+                .put(KEY_FOLDER_NAME, track.folderName)
+                .put(KEY_GENRE, track.genre)
+                .put(KEY_YEAR, track.year)
+                .put(KEY_COMPOSER, track.composer)
+                .put(KEY_ALBUM_ARTIST, track.albumArtist)
+                .put(KEY_TITLE_SOURCE, track.titleSource.name)
+                .put(KEY_ARTIST_SOURCE, track.artistSource.name)
+                .put(KEY_ALBUM_SOURCE, track.albumSource.name)
+                .put(KEY_ARTWORK_SOURCE, track.artworkSource.name)
+                .put(KEY_ONLINE_LOOKUP_STATUS, track.onlineLookupStatus.name)
+                .put(KEY_ONLINE_RELEASE_MBID, track.onlineReleaseMbid)
+            if (track.clipStartMs > 0L) obj.put(KEY_CLIP_START_MS, track.clipStartMs)
+            if (track.clipEndMs > 0L) obj.put(KEY_CLIP_END_MS, track.clipEndMs)
+            if (track.cueSource.isNotEmpty()) obj.put(KEY_CUE_SOURCE, track.cueSource)
+            array.put(obj)
         }
         return JSONObject()
             .put(KEY_VERSION, CURRENT_VERSION)
@@ -223,7 +231,10 @@ object LibraryCache {
                         albumSource = albumSource,
                         artworkSource = artworkSource,
                         onlineLookupStatus = onlineLookupStatus,
-                        onlineReleaseMbid = onlineReleaseMbid
+                        onlineReleaseMbid = onlineReleaseMbid,
+                        clipStartMs = parseDurationMs(item.opt(KEY_CLIP_START_MS)),
+                        clipEndMs = parseDurationMs(item.opt(KEY_CLIP_END_MS)),
+                        cueSource = item.optStringStrict(KEY_CUE_SOURCE) ?: ""
                     )
                 )
             }
@@ -368,7 +379,10 @@ fun Track.toCachedTrack(): CachedTrack = CachedTrack(
     albumSource = albumSource,
     artworkSource = artworkSource,
     onlineLookupStatus = onlineLookupStatus,
-    onlineReleaseMbid = onlineReleaseMbid
+    onlineReleaseMbid = onlineReleaseMbid,
+    clipStartMs = clipStartMs,
+    clipEndMs = clipEndMs,
+    cueSource = cueSource
 )
 
 fun CachedTrack.toTrack(): Track? {
@@ -392,7 +406,10 @@ fun CachedTrack.toTrack(): Track? {
         albumSource = albumSource,
         artworkSource = artworkSource,
         onlineLookupStatus = onlineLookupStatus,
-        onlineReleaseMbid = onlineReleaseMbid
+        onlineReleaseMbid = onlineReleaseMbid,
+        clipStartMs = clipStartMs,
+        clipEndMs = clipEndMs,
+        cueSource = cueSource
     )
 }
 

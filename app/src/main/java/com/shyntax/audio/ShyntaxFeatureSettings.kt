@@ -3,7 +3,7 @@ package com.shyntax.audio
 import android.content.Context
 import kotlin.math.pow
 
-/** Pengaturan fitur beta.5 dari daftar Pengaturan referensi King. */
+/** Pengaturan fitur pemutaran & visualisasi. */
 data class ShyntaxFeatureSettings(
     val crossfadeSeconds: Int = 0,
     val replayGainEnabled: Boolean = false,
@@ -14,7 +14,8 @@ data class ShyntaxFeatureSettings(
     val backgroundSaturation: Float = 1f,
     val headsetPause: Boolean = true,
     val headsetResume: Boolean = false,
-    val crashEmailEnabled: Boolean = false
+    val crashEmailEnabled: Boolean = false,
+    val gaplessPlayback: Boolean = true
 ) {
     fun sanitized() = copy(
         crossfadeSeconds = crossfadeSeconds.coerceIn(0, 12),
@@ -41,7 +42,8 @@ object ShyntaxFeatureSettingsStore {
             backgroundSaturation = p.getFloat("background_saturation", 1f),
             headsetPause = p.getBoolean("headset_pause", true),
             headsetResume = p.getBoolean("headset_resume", false),
-            crashEmailEnabled = p.getBoolean("crash_email", false)
+            crashEmailEnabled = p.getBoolean("crash_email", false),
+            gaplessPlayback = p.getBoolean("gapless_playback", true)
         ).sanitized()
     }
 
@@ -58,6 +60,7 @@ object ShyntaxFeatureSettingsStore {
             .putBoolean("headset_pause", s.headsetPause)
             .putBoolean("headset_resume", s.headsetResume)
             .putBoolean("crash_email", s.crashEmailEnabled)
+            .putBoolean("gapless_playback", s.gaplessPlayback)
             .apply()
     }
 }
@@ -65,9 +68,8 @@ object ShyntaxFeatureSettingsStore {
 /** Logika murni fitur baru, dites di JVM. */
 object ShyntaxFeatureLogic {
     /**
-     * Volume pudarsilang satu pemutar: memudar masuk di awal lagu dan
-     * memudar keluar di akhir. Bukan dua pemutar tumpang tindih, jadi
-     * tidak diklaim sebagai crossfade dua lagu penuh.
+     * Volume pudarsilang satu pemutar fallback ketika ekor audio tumpang-tindih
+     * Rust belum tersedia (memudar masuk di awal lagu dan memudar keluar di akhir).
      */
     fun crossfadeVolume(positionMs: Long, durationMs: Long, crossfadeSeconds: Int): Float {
         if (crossfadeSeconds <= 0 || durationMs <= 0L) return 1f
@@ -109,7 +111,8 @@ object ShyntaxFeatureLogic {
             "\"backgroundSaturation\":${v.backgroundSaturation}," +
             "\"headsetPause\":${v.headsetPause}," +
             "\"headsetResume\":${v.headsetResume}," +
-            "\"crashEmailEnabled\":${v.crashEmailEnabled}}"
+            "\"crashEmailEnabled\":${v.crashEmailEnabled}," +
+            "\"gaplessPlayback\":${v.gaplessPlayback}}"
     }
 
     fun importSettingsJson(json: String): ShyntaxFeatureSettings? {
@@ -130,7 +133,8 @@ object ShyntaxFeatureLogic {
             backgroundSaturation = floatField("backgroundSaturation") ?: defaults.backgroundSaturation,
             headsetPause = boolField("headsetPause") ?: defaults.headsetPause,
             headsetResume = boolField("headsetResume") ?: defaults.headsetResume,
-            crashEmailEnabled = boolField("crashEmailEnabled") ?: defaults.crashEmailEnabled
+            crashEmailEnabled = boolField("crashEmailEnabled") ?: defaults.crashEmailEnabled,
+            gaplessPlayback = boolField("gaplessPlayback") ?: defaults.gaplessPlayback
         )
         return parsed.sanitized()
     }

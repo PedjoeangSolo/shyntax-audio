@@ -109,8 +109,15 @@ class MilkdropEngine {
 object MilkdropPcmBridge {
     const val SAMPLE_COUNT = 512
 
-    fun fillFromFeed(out: FloatArray) {
-        PcmVisualizerFeed.snapshotInto(out, minOf(out.size, SAMPLE_COUNT))
+    fun fillFromFeed(out: FloatArray, beatSensitivity: Float = 1.0f) {
+        val count = minOf(out.size, SAMPLE_COUNT)
+        PcmVisualizerFeed.snapshotInto(out, count)
+        val gain = beatSensitivity.coerceIn(0.5f, 2.5f)
+        if (kotlin.math.abs(gain - 1.0f) > 0.01f) {
+            for (i in 0 until count) {
+                out[i] = (out[i] * gain).coerceIn(-1f, 1f)
+            }
+        }
     }
 }
 

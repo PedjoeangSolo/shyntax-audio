@@ -428,6 +428,197 @@ fn dot8(h: &[f64; 8], k: &[f64; 8]) -> f64 {
         + h[7] * k[7]
 }
 
+/// ReplayGain 2.0 / EBU R128 offline integrated scan result.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EbuR128Result {
+    /// Integrated loudness in LUFS (`-70.0..=0.0`).
+    pub integrated_lufs: f32,
+    /// ReplayGain 2.0 track gain in dB (`-18.0 - integrated_lufs`, clamped `-24..+18 dB`).
+    pub track_gain_db: f32,
+    /// 4× oversampled linear True Peak (`0.0..`).
+    pub true_peak_linear: f32,
+}
+
+/// Offline ITU-R BS.1770-4 / EBU R128 integrated loudness & 4× True Peak scanner.
+///
+/// Implements the standard two-stage gating procedure:
+/// 1. 400 ms gating blocks stepping every 100 ms (75% overlap).
+/// 2. Absolute gate at `-70.0 LUFS`.
+/// 3. Relative gate at `ungated_mean - 10.0 LU`.
+/// 4. ReplayGain 2.0 track gain referenced to `-18.0 LUFS`.
+#[derive(Debug, Clone)]
+pub struct EbuR128OfflineAnalyzer {
+    channels: usize,
+    k_shelf_coeffs: BiquadCoeffs,
+    k_rlb_coeffs: BiquadCoeffs,
+    k_shelf_states: [BiquadState; STUDIO_MAX_CH],
+    k_rlb_states: [BiquadState; STUDIO_MAX_CH],
+    tp_hist: [[f64; 8]; STUDIO_MAX_CH],
+    true_peak_lin: f64,
+    step_frames_target: usize,
+    step_frames_accum: usize,
+    step_energy_accum: f64,
+    /// Ring of last 4 × 100 ms block mean energies to form 400 ms overlapping gating blocks.
+    sub_blocks: [f64; 4],
+    sub_block_count: usize,
+    /// All completed 400 ms gating block mean-square K-weighted powers.
+    gating_blocks: Vec<f64>,
+    total_frames: u64,
+}
+
+impl EbuR128OfflineAnalyzer {
+    pub fn new(sample_rate: u32, channels: usize) -> Result<Self, ()> {
+        if !(8_000..=384_000).contains(&sample_rate) || !(1..=STUDIO_MAX_CH).contains(&channels) {
+            return Err(());
+        }
+        let k_shelf_coeffs = BiquadCoeffs::design(
+            FilterType::HighShelf,
+            sample_rate,
+            1_681.974_5,
+            0.707_175,
+            4.0,
+        );
+        let k_rlb_coeffs =
+            BiquadCoeffs::design(FilterType::HighPass, sample_rate, 38.135_47, 0.500_327, 0.0);
+        let step_frames_target = ((sample_rate as usize) / 10).max(1); // 100 ms
+        Ok(Self {
+            channels,
+            k_shelf_coeffs,
+            k_rlb_coeffs,
+            k_shelf_states: [BiquadState::default(); STUDIO_MAX_CH],
+            k_rlb_states: [BiquadState::default(); STUDIO_MAX_CH],
+            tp_hist: [[0.0; 8]; STUDIO_MAX_CH],
+            true_peak_lin: 0.0,
+            step_frames_target,
+            step_frames_accum: 0,
+            step_energy_accum: 0.0,
+            sub_blocks: [0.0; 4],
+            sub_block_count: 0,
+            gating_blocks: Vec::with_capacity(2048),
+            total_frames: 0,
+        })
+    }
+
+    pub fn feed_interleaved(&mut self, samples: &[f32]) {
+        let ch_count = self.channels;
+        if ch_count == 0 || samples.len() < ch_count {
+            return;
+        }
+        for frame in samples.chunks_exact(ch_count) {
+            let mut frame_k_energy = 0.0_f64;
+            for ch in 0..ch_count {
+                let raw = frame[ch];
+                let x = if raw.is_finite() { raw as f64 } else { 0.0 };
+
+                let h = &mut self.tp_hist[ch];
+                h.copy_within(1..8, 0);
+                h[7] = x;
+                let p0 = h[3].abs();
+                let p1 = dot8(h, &TP_PHASE_25).abs();
+                let p2 = dot8(h, &TP_PHASE_50).abs();
+                let p3 = dot8(h, &TP_PHASE_75).abs();
+                let peak = p0.max(p1).max(p2).max(p3);
+                if peak > self.true_peak_lin {
+                    self.true_peak_lin = peak;
+                }
+
+                // Channel weight per BS.1770-4 (1.0 for L/R/C, 1.41 for surrounds, 0 for LFE ch 3 in 5.1)
+                let ch_weight = if ch_count >= 6 && ch == 3 {
+                    0.0
+                } else if ch >= 4 {
+                    1.41
+                } else {
+                    1.0
+                };
+                let s1 = self.k_shelf_states[ch].process_sample(&self.k_shelf_coeffs, x);
+                let s2 = self.k_rlb_states[ch].process_sample(&self.k_rlb_coeffs, s1);
+                frame_k_energy += ch_weight * s2 * s2;
+            }
+            self.step_energy_accum += frame_k_energy;
+            self.step_frames_accum += 1;
+            self.total_frames = self.total_frames.saturating_add(1);
+
+            if self.step_frames_accum >= self.step_frames_target {
+                let mean_100ms = self.step_energy_accum / (self.step_frames_accum as f64);
+                self.sub_blocks[self.sub_block_count % 4] = mean_100ms;
+                self.sub_block_count += 1;
+                if self.sub_block_count >= 4 {
+                    let block_400ms = 0.25
+                        * (self.sub_blocks[0]
+                            + self.sub_blocks[1]
+                            + self.sub_blocks[2]
+                            + self.sub_blocks[3]);
+                    self.gating_blocks.push(block_400ms);
+                }
+                self.step_energy_accum = 0.0;
+                self.step_frames_accum = 0;
+            }
+        }
+    }
+
+    pub fn finish(&self) -> EbuR128Result {
+        let tp = if self.true_peak_lin.is_finite() {
+            self.true_peak_lin as f32
+        } else {
+            0.0
+        };
+
+        // Absolute gate threshold: -70 LUFS -> power = 10^((-70 + 0.691) / 10)
+        let abs_gate_power = 10.0_f64.powf((-70.0 + 0.691) / 10.0);
+
+        let integrated = if !self.gating_blocks.is_empty() {
+            let mut abs_sum = 0.0_f64;
+            let mut abs_count = 0usize;
+            for &b in &self.gating_blocks {
+                if b > abs_gate_power {
+                    abs_sum += b;
+                    abs_count += 1;
+                }
+            }
+            if abs_count == 0 {
+                MIN_LUFS
+            } else {
+                let ungated_mean = abs_sum / (abs_count as f64);
+                let rel_gate_lufs = (-0.691 + 10.0 * ungated_mean.log10()) - 10.0;
+                let rel_gate_power = 10.0_f64.powf((rel_gate_lufs + 0.691) / 10.0);
+                let mut rel_sum = 0.0_f64;
+                let mut rel_count = 0usize;
+                for &b in &self.gating_blocks {
+                    if b > abs_gate_power && b >= rel_gate_power {
+                        rel_sum += b;
+                        rel_count += 1;
+                    }
+                }
+                if rel_count == 0 {
+                    MIN_LUFS
+                } else {
+                    let final_mean = rel_sum / (rel_count as f64);
+                    ((-0.691 + 10.0 * final_mean.log10()) as f32).clamp(MIN_LUFS, 0.0)
+                }
+            }
+        } else if self.step_frames_accum > 0 && self.step_energy_accum > 1.0e-15 {
+            // Very short clip (< 400 ms): fall back to mean K-weighted power.
+            let mean = self.step_energy_accum / (self.step_frames_accum as f64);
+            ((-0.691 + 10.0 * mean.log10()) as f32).clamp(MIN_LUFS, 0.0)
+        } else {
+            MIN_LUFS
+        };
+
+        // ReplayGain 2.0 reference loudness is -18.0 LUFS.
+        let track_gain_db = if integrated <= MIN_LUFS + 0.1 {
+            0.0
+        } else {
+            (-18.0 - integrated).clamp(-24.0, 18.0)
+        };
+
+        EbuR128Result {
+            integrated_lufs: integrated,
+            track_gain_db,
+            true_peak_linear: tp,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -502,6 +693,39 @@ mod tests {
         assert!(
             (lufs_snap.lufs_momentary - lufs_snap.lufs_short_term).abs() < 0.5,
             "Steady sine momentary & short-term LUFS should match"
+        );
+    }
+
+    #[test]
+    fn ebu_r128_offline_analyzer_gates_silence_and_computes_replaygain_2() {
+        let mut r128 = EbuR128OfflineAnalyzer::new(48_000, 2).expect("create r128");
+        // Feed 1 second of stereo 1 kHz @ 0.5 (-6 dBFS) + 1 second of silence.
+        // Silence must be gated out so integrated loudness stays near ~-6 LUFS, not -9 LUFS!
+        let mut chunk = Vec::with_capacity(48_000 * 2);
+        for n in 0..48_000 {
+            let s = 0.5 * ((2.0 * PI * 1_000.0 * (n as f64) / 48_000.0).sin() as f32);
+            chunk.push(s);
+            chunk.push(s);
+        }
+        r128.feed_interleaved(&chunk);
+        let silence = vec![0.0_f32; 48_000 * 2];
+        r128.feed_interleaved(&silence);
+
+        let res = r128.finish();
+        assert!(
+            res.integrated_lufs > -8.0 && res.integrated_lufs < -4.5,
+            "Gated integrated loudness should stay near -6 LUFS despite 50% silence, got {}",
+            res.integrated_lufs
+        );
+        assert!(
+            res.track_gain_db < -10.0 && res.track_gain_db > -14.0,
+            "ReplayGain 2.0 (-18 LUFS ref) should attenuate ~-12 dB, got {}",
+            res.track_gain_db
+        );
+        assert!(
+            (res.true_peak_linear - 0.5).abs() < 0.05,
+            "True peak should be ~0.5, got {}",
+            res.true_peak_linear
         );
     }
 }

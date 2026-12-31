@@ -48,7 +48,11 @@
 
 use std::f64::consts::SQRT_2;
 
+use crate::beta12_ext::{Beta12Extension, PeqChannelMode};
 use crate::biquad::{is_representable_frequency, BiquadCoeffs, BiquadState, FilterType};
+use crate::convolver::StereoConvolver;
+use crate::crossfade::CrossfadeBlender;
+use crate::dither::{DitherMode, DitherProcessor};
 use crate::limiter::PeakLimiter;
 use crate::loudness::DynamicLoudness;
 use crate::meter::{MeterSnapshot, PostDspMeter, StudioMeter, StudioMeterSnapshot};
@@ -65,6 +69,7 @@ use crate::pro_ext::{
 };
 use crate::reverb::StereoReverb;
 use crate::stereo::StereoProcessor;
+use crate::warmth::HarmonicWarmth;
 
 /// Bass Boost shelf corner frequency in Hz (leaves 1 kHz virtually untouched).
 pub const BASS_SHELF_FREQ_HZ: f64 = 100.0;
@@ -586,12 +591,14 @@ impl SmoothedParametricBand {
     }
 }
 
-/// Pro 10-band cascaded parametric band supporting all 9 topologies (`0..=8`)
-/// and 12 / 24 / 36 / 48 dB/oct cascade orders (`slope_order` in `1..=4`).
+/// Pro 10-band cascaded parametric band supporting all 9 topologies (`0..=8`),
+/// 12 / 24 / 36 / 48 dB/oct cascade orders (`slope_order` in `1..=4`), and
+/// independent per-band Stereo / Left / Right / Mid / Side routing.
 #[derive(Debug, Clone)]
 struct SmoothedProParametricBand {
     filter_type: FilterType,
     slope_order: u8,
+    channel_mode: PeqChannelMode,
     freq_hz: OnePoleSmoother,
     gain_db: OnePoleSmoother,
     q: OnePoleSmoother,
@@ -607,6 +614,7 @@ impl SmoothedProParametricBand {
         Self {
             filter_type: FilterType::Peaking,
             slope_order: 1,
+            channel_mode: PeqChannelMode::Stereo,
             freq_hz: OnePoleSmoother::new(default_freq_hz as f64, sample_rate, FREQ_SNAP_EPS),
             gain_db: OnePoleSmoother::new(0.0, sample_rate, GAIN_DB_SNAP_EPS),
             q: OnePoleSmoother::new(1.0, sample_rate, Q_SNAP_EPS),
@@ -615,6 +623,14 @@ impl SmoothedProParametricBand {
             stage_count: 0,
             states: [[BiquadState::default(); 4]; MAX_CHANNELS_USIZE],
             bypassed: true,
+        }
+    }
+
+    #[inline]
+    fn set_channel_mode(&mut self, mode: PeqChannelMode) {
+        if self.channel_mode != mode {
+            self.channel_mode = mode;
+            self.reset_states();
         }
     }
 
@@ -775,6 +791,20 @@ impl SmoothedProParametricBand {
     }
 
     #[inline]
+    fn filter_slot(&mut self, slot: usize, x: f64, wet: f64) -> f64 {
+        let mut filtered = x;
+        let count = self.stage_count;
+        for st in 0..count {
+            filtered = self.states[slot][st].process_sample(&self.stages[st], filtered);
+        }
+        if wet >= 1.0 {
+            filtered
+        } else {
+            (1.0 - wet) * x + wet * filtered
+        }
+    }
+
+    #[inline]
     fn process_frame_f64(&mut self, sample_rate: u32, frame: &mut [f64]) {
         if self.bypassed {
             return;
@@ -784,7 +814,7 @@ impl SmoothedProParametricBand {
         let moved_gain = self.gain_db.advance();
         let _moved_wet = self.wet.advance();
 
-        if self.filter_type.is_unity_at_zero_db() {
+        let wet = if self.filter_type.is_unity_at_zero_db() {
             if self.gain_db.is_settled_at(0.0) {
                 self.reset_states();
                 self.stages = [BiquadCoeffs::IDENTITY; 4];
@@ -804,14 +834,7 @@ impl SmoothedProParametricBand {
                 self.stages = stages;
                 self.stage_count = count;
             }
-            let count = self.stage_count;
-            for (ch, sample) in frame.iter_mut().enumerate() {
-                let mut y = *sample;
-                for st in 0..count {
-                    y = self.states[ch][st].process_sample(&self.stages[st], y);
-                }
-                *sample = y;
-            }
+            1.0
         } else {
             if self.wet.is_settled_at(0.0) {
                 self.reset_states();
@@ -832,20 +855,39 @@ impl SmoothedProParametricBand {
                 self.stages = stages;
                 self.stage_count = count;
             }
-            let count = self.stage_count;
-            let wet = self.wet.current;
-            let dry = 1.0 - wet;
-            for (ch, sample) in frame.iter_mut().enumerate() {
-                let x = *sample;
-                let mut filtered = x;
-                for st in 0..count {
-                    filtered = self.states[ch][st].process_sample(&self.stages[st], filtered);
+            self.wet.current
+        };
+
+        if frame.len() == 2 {
+            match self.channel_mode {
+                PeqChannelMode::Stereo => {
+                    frame[0] = self.filter_slot(0, frame[0], wet);
+                    frame[1] = self.filter_slot(1, frame[1], wet);
                 }
-                *sample = if wet >= 1.0 {
-                    filtered
-                } else {
-                    dry * x + wet * filtered
-                };
+                PeqChannelMode::LeftOnly => {
+                    frame[0] = self.filter_slot(0, frame[0], wet);
+                }
+                PeqChannelMode::RightOnly => {
+                    frame[1] = self.filter_slot(1, frame[1], wet);
+                }
+                PeqChannelMode::MidOnly => {
+                    let mid = 0.5 * (frame[0] + frame[1]);
+                    let side = 0.5 * (frame[0] - frame[1]);
+                    let mid_out = self.filter_slot(0, mid, wet);
+                    frame[0] = mid_out + side;
+                    frame[1] = mid_out - side;
+                }
+                PeqChannelMode::SideOnly => {
+                    let mid = 0.5 * (frame[0] + frame[1]);
+                    let side = 0.5 * (frame[0] - frame[1]);
+                    let side_out = self.filter_slot(1, side, wet);
+                    frame[0] = mid + side_out;
+                    frame[1] = mid - side_out;
+                }
+            }
+        } else {
+            for ch in 0..frame.len().min(MAX_CHANNELS_USIZE) {
+                frame[ch] = self.filter_slot(ch, frame[ch], wet);
             }
         }
     }
@@ -868,6 +910,7 @@ pub struct DspEngine {
     legacy_gain: f32,
     params: DspParams,
     pro_ext: ProDspExtension,
+    beta12_ext: Beta12Extension,
     effective_oversample: bool,
     preamp_linear: OnePoleSmoother,
     graphic31: [SmoothedFixedBand; GRAPHIC_31_BAND_COUNT],
@@ -880,15 +923,18 @@ pub struct DspEngine {
     bass_detector_states: [BiquadState; MAX_CHANNELS_USIZE],
     bass_envelope: f64,
     treble_shelf: SmoothedFixedBand,
+    warmth: HarmonicWarmth,
     multiband: MultibandCompressor,
     loudness: DynamicLoudness,
     oversampler: Oversampler2x,
     reverb: StereoReverb,
+    convolver: StereoConvolver,
     stereo: StereoProcessor,
+    crossfade: CrossfadeBlender,
     limiter: PeakLimiter,
     fine_volume_linear: OnePoleSmoother,
     dither_bits: u8,
-    dither_rng: u32,
+    dither: DitherProcessor,
     meter: PostDspMeter,
     studio_meter: StudioMeter,
 }
@@ -931,6 +977,7 @@ impl DspEngine {
             legacy_gain: 1.0,
             params: DspParams::default(),
             pro_ext: ProDspExtension::default(),
+            beta12_ext: Beta12Extension::default(),
             effective_oversample: false,
             preamp_linear: OnePoleSmoother::new(1.0, fs, LINEAR_SNAP_EPS),
             graphic31,
@@ -949,15 +996,18 @@ impl DspEngine {
             bass_detector_states: [BiquadState::default(); MAX_CHANNELS_USIZE],
             bass_envelope: 0.0,
             treble_shelf,
+            warmth: HarmonicWarmth::new(fs),
             multiband: MultibandCompressor::new(fs),
             loudness: DynamicLoudness::new(fs),
             oversampler: Oversampler2x::new(),
             reverb: StereoReverb::new(fs),
+            convolver: StereoConvolver::new(fs),
             stereo: StereoProcessor::new(fs),
+            crossfade: CrossfadeBlender::new(channels as usize),
             limiter: PeakLimiter::new(fs),
             fine_volume_linear: OnePoleSmoother::new(1.0, fs, LINEAR_SNAP_EPS),
             dither_bits: 0,
-            dither_rng: 0x6D2B_79F5,
+            dither: DitherProcessor::new(),
             meter: PostDspMeter::new(),
             studio_meter: StudioMeter::new(fs),
         })
@@ -979,7 +1029,7 @@ impl DspEngine {
         }
     }
 
-    /// Returns `true` when 2× oversampling is active (requested and `sample_rate <= 96 kHz`).
+    /// Returns `true` when 2× oversampling is active (requested or warmth active and `sample_rate <= 96 kHz`).
     #[inline]
     pub fn is_oversample_2x_active(&self) -> bool {
         self.effective_oversample
@@ -1013,6 +1063,12 @@ impl DspEngine {
     #[inline]
     pub fn pro_extension(&self) -> &ProDspExtension {
         &self.pro_ext
+    }
+
+    /// Current applied Beta.12 audiophile extension snapshot.
+    #[inline]
+    pub fn beta12_extension(&self) -> &Beta12Extension {
+        &self.beta12_ext
     }
 
     /// Latest per-band gain reduction in dB (`<= 0.0`) for `[Bass, Mid, Treble]`.
@@ -1065,7 +1121,30 @@ impl DspEngine {
         } else {
             0
         };
+        self.sync_dither_mode();
         STATUS_OK
+    }
+
+    fn sync_dither_mode(&mut self) {
+        let resolved = if self.beta12_ext.dither_mode != DitherMode::Off {
+            self.beta12_ext.dither_mode
+        } else {
+            match self.dither_bits {
+                16 => DitherMode::Tpdf16,
+                24 => DitherMode::Tpdf24,
+                _ => DitherMode::Off,
+            }
+        };
+        self.dither.set_mode(resolved);
+    }
+
+    fn refresh_effective_oversample(&mut self) {
+        let want_os = (self.pro_ext.oversample_2x || self.warmth.is_active_target())
+            && self.sample_rate <= 96_000;
+        if want_os != self.effective_oversample {
+            self.effective_oversample = want_os;
+            self.sync_core_sample_rate();
+        }
     }
 
     /// Validates and atomically applies a [`ProDspExtension`] configuration.
@@ -1087,11 +1166,7 @@ impl DspEngine {
 
     fn apply_validated_pro_extension(&mut self, ext: ProDspExtension) {
         self.pro_ext = ext;
-        let next_oversample = ext.oversample_2x && self.sample_rate <= 96_000;
-        if next_oversample != self.effective_oversample {
-            self.effective_oversample = next_oversample;
-            self.sync_core_sample_rate();
-        }
+        self.refresh_effective_oversample();
         let fv_target = if !ext.fine_volume_enabled || ext.fine_volume_db >= -1.0e-5 {
             1.0
         } else if ext.fine_volume_db <= -59.95 {
@@ -1103,6 +1178,77 @@ impl DspEngine {
         self.stereo.set_crossfeed_preset(ext.crossfeed_preset);
         self.multiband.apply_params(ext.multiband);
         self.sync_parametric_banks();
+    }
+
+    /// Validates and atomically applies a [`Beta12Extension`] configuration.
+    pub fn apply_beta12_extension(&mut self, ext: &Beta12Extension) -> i32 {
+        let encoded = ext.to_le_bytes();
+        self.apply_beta12_extension_bytes(&encoded)
+    }
+
+    /// Decodes, validates, and atomically applies a 56-byte Beta.12 Extension payload.
+    pub fn apply_beta12_extension_bytes(&mut self, bytes: &[u8]) -> i32 {
+        match Beta12Extension::from_le_bytes(bytes) {
+            Ok(ext) => {
+                self.beta12_ext = ext;
+                self.convolver.set_params(
+                    ext.convolver_enabled,
+                    ext.convolver_mix,
+                    ext.convolver_gain_db,
+                );
+                self.warmth
+                    .set_params(ext.warmth_mode, ext.warmth_drive, ext.warmth_mix);
+                for i in 0..PRO_PARAMETRIC_BAND_COUNT {
+                    self.pro_parametric[i].set_channel_mode(ext.peq_channel_modes[i]);
+                }
+                self.sync_dither_mode();
+                self.refresh_effective_oversample();
+                STATUS_OK
+            }
+            Err(code) => code,
+        }
+    }
+
+    /// Loads an interleaved Float32 FIR impulse response into the partitioned FFT convolver.
+    pub fn load_convolver_ir(
+        &mut self,
+        interleaved: &[f32],
+        ir_channels: usize,
+        ir_sample_rate: u32,
+    ) -> Result<usize, i32> {
+        match self
+            .convolver
+            .load_ir(interleaved, ir_channels, ir_sample_rate)
+        {
+            Ok(frames) => {
+                self.convolver.set_params(
+                    self.beta12_ext.convolver_enabled,
+                    self.beta12_ext.convolver_mix,
+                    self.beta12_ext.convolver_gain_db,
+                );
+                Ok(frames)
+            }
+            Err(()) => Err(STATUS_INVALID_SNAPSHOT),
+        }
+    }
+
+    /// Clears the loaded convolver impulse response and returns convolver to bypass.
+    pub fn clear_convolver_ir(&mut self) -> i32 {
+        self.convolver.clear_ir();
+        STATUS_OK
+    }
+
+    /// Arms an outgoing track PCM tail for equal-power crossfade over the incoming stream.
+    pub fn start_crossfade_tail(&mut self, interleaved: &[f32]) -> Result<usize, i32> {
+        self.crossfade
+            .start_tail(interleaved)
+            .map_err(|()| STATUS_INVALID_SNAPSHOT)
+    }
+
+    /// Clears any active or armed crossfade tail immediately.
+    pub fn clear_crossfade_tail(&mut self) -> i32 {
+        self.crossfade.clear();
+        STATUS_OK
     }
 
     fn sync_core_sample_rate(&mut self) {
@@ -1131,6 +1277,7 @@ impl DspEngine {
         for state in &mut self.bass_detector_states {
             state.reset();
         }
+        self.warmth.set_sample_rate(core_fs);
         self.multiband.set_sample_rate(core_fs);
         self.loudness.set_sample_rate(core_fs);
         self.oversampler.reset();
@@ -1258,9 +1405,12 @@ impl DspEngine {
         STATUS_OK
     }
 
-    /// Clears filter delay lines, reverb tanks, multiband crossover, oversampler,
-    /// loudness detector, limiter gain and meter, and snaps parameter smoothers
+    /// Clears filter delay lines, reverb tanks, convolver buffers, multiband crossover,
+    /// oversampler, loudness detector, limiter gain and meter, and snaps parameter smoothers
     /// to their current targets (intended for seek / track boundary resets).
+    ///
+    /// Note: Preserves an armed [`CrossfadeBlender`] tail across automatic track-boundary flushes;
+    /// call [`Self::clear_crossfade_tail`] explicitly on manual seek/stop.
     pub fn reset_state(&mut self) -> i32 {
         let core_fs = self.core_sample_rate();
         self.preamp_linear.snap_to_target();
@@ -1284,12 +1434,15 @@ impl DspEngine {
         self.bass_shelf.set_target_gain_db(self.bass_user_gain_db);
         self.bass_shelf.reset_and_snap(core_fs);
         self.treble_shelf.reset_and_snap(core_fs);
+        self.warmth.reset();
         self.multiband.reset();
         self.loudness.reset();
         self.oversampler.reset();
         self.reverb.reset();
+        self.convolver.reset();
         self.stereo.snap_to_targets();
         self.limiter.reset();
+        self.dither.reset();
         self.meter.reset();
         self.studio_meter.reset();
         STATUS_OK
@@ -1312,16 +1465,6 @@ impl DspEngine {
         }
     }
 
-    #[inline]
-    fn next_uniform_f32(&mut self) -> f32 {
-        let mut x = self.dither_rng;
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        self.dither_rng = x;
-        (x as f32) / (u32::MAX as f32)
-    }
-
     /// Returns `true` when every DSP stage is completely settled at unity/flat
     /// (allowing bit-exact pass-through without writing to the buffer).
     #[inline]
@@ -1331,12 +1474,15 @@ impl DspEngine {
             || self.params.bass_boost != 0.0
             || !self.bass_shelf.is_bypassed()
             || !self.treble_shelf.is_bypassed()
+            || !self.warmth.is_settled_neutral()
             || self.multiband.is_enabled()
             || !self.loudness.is_settled_neutral()
             || self.effective_oversample
             || !self.reverb.is_settled_neutral()
+            || !self.convolver.is_settled_neutral()
+            || self.crossfade.is_active()
             || self.limiter.is_enabled()
-            || self.dither_bits != 0
+            || self.dither.is_active()
             || self.has_channel_or_fine_volume_active()
         {
             return false;
@@ -1367,8 +1513,8 @@ impl DspEngine {
         true
     }
 
-    /// Core EQ -> Tone/Harmonics -> Multiband -> Loudness stage in `f64`, runnable
-    /// at either base `fs` or `2 * fs` inside the polyphase oversampler.
+    /// Core EQ -> Tone/Harmonics -> Tube/Tape Warmth -> Multiband -> Loudness stage in `f64`,
+    /// runnable at either base `fs` or `2 * fs` inside the polyphase oversampler.
     #[inline]
     fn process_core_frame_f64(&mut self, frame: &mut [f64], core_fs: u32, quantize_f32: bool) {
         for band in &mut self.graphic31 {
@@ -1449,6 +1595,14 @@ impl DspEngine {
             }
         }
 
+        // Tube Triode / Analog Tape Harmonic Warmth (runs cleanly at 2x oversampled rate!).
+        if !self.warmth.is_settled_neutral() {
+            self.warmth.process_frame_f64(frame);
+            if quantize_f32 {
+                quantize_frame_f32(frame);
+            }
+        }
+
         // 3-band Linkwitz-Riley 24 dB/oct Multiband Compressor.
         if self.multiband.is_enabled() {
             self.multiband.process_frame_f64(frame);
@@ -1479,6 +1633,9 @@ impl DspEngine {
             || self.multiband.is_enabled()
             || self.pro_ext.pro_peq_enabled
             || self.pro_parametric.iter().any(|b| !b.is_bypassed())
+            || !self.warmth.is_settled_neutral()
+            || !self.convolver.is_settled_neutral()
+            || self.crossfade.is_active()
             || self.has_channel_or_fine_volume_active();
 
         if !use_pro_path {
@@ -1562,17 +1719,8 @@ impl DspEngine {
             }
             let limiter_gain = self.limiter.process_frame(frame);
 
-            if self.dither_bits != 0 {
-                let lsb = if self.dither_bits == 16 {
-                    1.0_f32 / 32_768.0
-                } else {
-                    1.0_f32 / 8_388_608.0
-                };
-                for sample in frame.iter_mut() {
-                    let r1 = self.next_uniform_f32();
-                    let r2 = self.next_uniform_f32();
-                    *sample = (*sample + (r1 - r2) * lsb).clamp(-1.0, 1.0);
-                }
+            if self.dither.is_active() {
+                self.dither.process_frame(frame);
             }
 
             self.meter.observe_frame(frame, limiter_gain);
@@ -1581,7 +1729,8 @@ impl DspEngine {
         }
 
         // Pro DSP pipeline (full f64 internal precision, optional 2x oversampling,
-        // 10-band cascaded PEQ, 3-band LR4 multiband compressor, phase/M-S tools, fine volume).
+        // 10-band Dual-Mono/M-S PEQ, Tube/Tape warmth, 3-band LR4 multiband compressor,
+        // partitioned FFT FIR convolver, equal-power crossfade, phase/M-S tools, fine volume, F-weighted dither).
         let channels = frame.len().min(MAX_CHANNELS_USIZE);
         let quantize_f32 = !self.pro_ext.float64_internal;
         let mut f64_buf = [0.0_f64; MAX_CHANNELS_USIZE];
@@ -1611,7 +1760,7 @@ impl DspEngine {
             }
         }
 
-        // 3..5. Core EQ + Tone/Harmonics + Multiband + Loudness (1x or 2x oversampled).
+        // 3..5. Core EQ + Tone/Harmonics + Warmth + Multiband + Loudness (1x or 2x oversampled).
         let core_fs = self.core_sample_rate();
         if self.effective_oversample {
             let (mut f0, mut f1) = self.oversampler.upsample_frame(work);
@@ -1623,9 +1772,15 @@ impl DspEngine {
             self.process_core_frame_f64(work, core_fs, quantize_f32);
         }
 
-        // 6. Stereo Reverb (base sample rate).
+        // 6. Stereo Reverb + Partitioned FFT FIR Convolver (base sample rate).
         if !self.reverb.is_settled_neutral() {
             self.reverb.process_frame_f64(work);
+            if quantize_f32 {
+                quantize_frame_f32(work);
+            }
+        }
+        if !self.convolver.is_settled_neutral() {
+            self.convolver.process_frame_f64(work);
             if quantize_f32 {
                 quantize_frame_f32(work);
             }
@@ -1665,6 +1820,11 @@ impl DspEngine {
             }
         }
 
+        // 7c. True Equal-Power Crossfade Overlap Blender (pre-limiter for clean peak safety).
+        if self.crossfade.is_active() {
+            self.crossfade.process_frame_f64(work);
+        }
+
         // 8. Linked-channel peak limiter at output sample rate (guarantees strict ceiling).
         let limiter_gain = self.limiter.process_frame_f64(work);
 
@@ -1677,22 +1837,13 @@ impl DspEngine {
             }
         }
 
-        // 9. TPDF Dither in f64 before single final cast to f32.
-        if self.dither_bits != 0 {
-            let lsb = if self.dither_bits == 16 {
-                1.0_f64 / 32_768.0
-            } else {
-                1.0_f64 / 8_388_608.0
-            };
-            for sample in work.iter_mut() {
-                let r1 = self.next_uniform_f32() as f64;
-                let r2 = self.next_uniform_f32() as f64;
-                *sample = (*sample + (r1 - r2) * lsb).clamp(-1.0, 1.0);
-            }
-        }
-
         for ch in 0..channels {
             frame[ch] = work[ch] as f32;
+        }
+
+        // 9. TPDF or Psychoacoustic F-Weighted Noise-Shaped Dither.
+        if self.dither.is_active() {
+            self.dither.process_frame(frame);
         }
 
         // 10. Post-DSP meter + Studio Meter (True Peak dBTP, LUFS-S/M, Multiband GR).
@@ -3491,5 +3642,120 @@ mod tests {
         let mut mute_buf = generate_stereo_sine(fs, 1_000.0, 0.5, 512);
         assert_eq!(engine.process(&mut mute_buf), STATUS_OK);
         assert!(mute_buf.iter().all(|&s| s == 0.0), "Expected exact silence at -60 dB mute");
+    }
+
+    #[test]
+    fn dual_mono_and_mid_side_pro_peq_isolate_channels_accurately() {
+        let fs = 48_000_u32;
+        let mut engine = DspEngine::create(fs as i32, 2).unwrap();
+        let mut params = DspParams::default();
+        params.eq_enabled = true;
+        params.eq_mode = EqMode::Parametric;
+        assert_eq!(engine.apply_params(&params), STATUS_OK);
+
+        // 1. Left-Only +12 dB @ 1 kHz: Right channel must stay identical to input!
+        let mut pro = ProDspExtension::default();
+        pro.pro_peq_enabled = true;
+        pro.parametric_bands[0] = ProParametricBand {
+            filter_type: FilterType::Peaking,
+            slope_order: 1,
+            freq_hz: 1_000.0,
+            gain_db: 12.0,
+            q: 1.5,
+        };
+        let mut b12 = Beta12Extension::default();
+        b12.peq_channel_modes[0] = PeqChannelMode::LeftOnly;
+        assert_eq!(engine.apply_pro_extension(&pro), STATUS_OK);
+        assert_eq!(engine.apply_beta12_extension(&b12), STATUS_OK);
+        engine.reset_state();
+
+        let src = generate_stereo_sine(fs, 1_000.0, 0.2, 4_096);
+        let mut out = src.clone();
+        assert_eq!(engine.process(&mut out), STATUS_OK);
+
+        let rms_l = (out[4_000..].iter().step_by(2).map(|&v| (v as f64) * (v as f64)).sum::<f64>()
+            / ((out.len() - 4_000) / 2) as f64)
+            .sqrt();
+        let max_err_r = out[4_001..]
+            .iter()
+            .step_by(2)
+            .zip(src[4_001..].iter().step_by(2))
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        let src_rms = 0.2 / std::f64::consts::SQRT_2;
+        assert!(rms_l > src_rms * 3.5, "Left channel should be boosted ~+12 dB: {rms_l}");
+        assert!(max_err_r < 1e-6, "Right channel must remain bit-accurate untouched: max_err={max_err_r}");
+
+        // 2. Side-Only +12 dB @ 1 kHz: Pure mono signal (L==R, S==0) must stay untouched,
+        //    whereas anti-phase stereo (L==-R, M==0) gets boosted ~+12 dB!
+        b12.peq_channel_modes[0] = PeqChannelMode::SideOnly;
+        assert_eq!(engine.apply_beta12_extension(&b12), STATUS_OK);
+        engine.reset_state();
+
+        let mut mono_out = src.clone();
+        assert_eq!(engine.process(&mut mono_out), STATUS_OK);
+        let max_err_mono = mono_out[4_000..]
+            .iter()
+            .zip(src[4_000..].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_err_mono < 1e-6,
+            "Side-only EQ must not alter pure mono signal: max_err={max_err_mono}"
+        );
+
+        let mut side_src = src.clone();
+        for pair in side_src.chunks_exact_mut(2) {
+            pair[1] = -pair[0];
+        }
+        engine.reset_state();
+        assert_eq!(engine.process(&mut side_src), STATUS_OK);
+        let side_rms = (side_src[4_000..].iter().step_by(2).map(|&v| (v as f64) * (v as f64)).sum::<f64>()
+            / ((side_src.len() - 4_000) / 2) as f64)
+            .sqrt();
+        assert!(side_rms > src_rms * 3.5, "Side-only EQ must boost Side signal ~+12 dB: {side_rms}");
+    }
+
+    #[test]
+    fn beta12_convolver_warmth_auto_oversampling_dither_and_crossfade_work_end_to_end() {
+        let fs = 48_000_u32;
+        let mut engine = DspEngine::create(fs as i32, 2).unwrap();
+
+        // 1. Warmth auto-activates 2x oversampling even if pro_ext.oversample_2x is false.
+        let mut b12 = Beta12Extension::default();
+        b12.warmth_mode = crate::warmth::WarmthMode::Tube;
+        b12.warmth_drive = 0.7;
+        b12.warmth_mix = 1.0;
+        b12.dither_mode = DitherMode::FWeighted16;
+        assert_eq!(engine.apply_beta12_extension(&b12), STATUS_OK);
+        assert!(engine.is_oversample_2x_active());
+
+        // 2. Load Convolver IR and process audio cleanly.
+        assert_eq!(engine.load_convolver_ir(&[0.5_f32], 1, fs), Ok(1));
+        b12.convolver_enabled = true;
+        b12.convolver_mix = 1.0;
+        b12.convolver_gain_db = 0.0;
+        assert_eq!(engine.apply_beta12_extension(&b12), STATUS_OK);
+        engine.reset_state();
+
+        let mut buf = generate_stereo_sine(fs, 1_000.0, 0.5, 2_048);
+        assert_eq!(engine.process(&mut buf), STATUS_OK);
+        assert!(buf.iter().all(|s| s.is_finite()));
+
+        // 3. Crossfade tail survives reset_state() (track boundary flush) and blends smoothly.
+        let tail = vec![0.4_f32; 512 * 2];
+        assert_eq!(engine.start_crossfade_tail(&tail), Ok(512));
+        assert_eq!(engine.reset_state(), STATUS_OK);
+        let mut incoming = vec![0.0_f32; 512 * 2];
+        // Disable convolver/warmth so we inspect clean crossfade output
+        b12 = Beta12Extension::default();
+        assert_eq!(engine.apply_beta12_extension(&b12), STATUS_OK);
+        assert_eq!(engine.process(&mut incoming), STATUS_OK);
+        assert!(
+            incoming[0] > 0.35 && incoming[incoming.len() - 1].abs() < 0.05,
+            "Crossfade should fade outgoing 0.4 tail smoothly down to 0: start={}, end={}",
+            incoming[0],
+            incoming[incoming.len() - 1]
+        );
     }
 }

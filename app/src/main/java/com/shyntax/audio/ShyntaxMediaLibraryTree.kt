@@ -221,10 +221,18 @@ object ShyntaxMediaLibraryTree {
             .setIsPlayable(true)
             .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
             .build()
-        return MediaItem.Builder()
+        val builder = MediaItem.Builder()
             .setMediaId("$TRACK_PREFIX${track.uri}")
             .setUri(Uri.parse(track.uri))
             .setMediaMetadata(meta)
-            .build()
+        if (track.clipStartMs > 0L || track.clipEndMs > 0L) {
+            val clip = MediaItem.ClippingConfiguration.Builder()
+                .setStartPositionMs(track.clipStartMs.coerceAtLeast(0L))
+            if (track.clipEndMs > track.clipStartMs) {
+                clip.setEndPositionMs(track.clipEndMs)
+            }
+            builder.setClippingConfiguration(clip.build())
+        }
+        return builder.build()
     }
 }

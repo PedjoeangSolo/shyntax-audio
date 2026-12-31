@@ -38,7 +38,12 @@ object AppBackupManager {
         TrackStatsAndRatingsStore.PREFS,
         FolderBlacklistStore.PREFS,
         ProDspSettingsStore.PREFS,
-        AAudioExclusiveSettingsStore.PREFS
+        AAudioExclusiveSettingsStore.PREFS,
+        GlobalEqController.PREFS,
+        ScrobbleSettingsStore.PREFS,
+        LockScreenControlStore.PREFS,
+        MilkdropUxStore.PREFS,
+        ScannedReplayGainStore.PREFS
     )
 
     private fun sha256Hex(bytes: ByteArray): String {
