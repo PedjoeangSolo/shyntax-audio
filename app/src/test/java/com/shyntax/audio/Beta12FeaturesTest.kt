@@ -28,10 +28,10 @@ class Beta12FeaturesTest {
     @Test
     fun beta12ExtensionCodec_roundTripsExact56BytesAndRejectsCorruptPayloads() {
         val bands = ProDspSettings.DEFAULT_PRO_PEQ_BANDS.toMutableList()
-        bands[0] = bands[0].copy(channelMode = PeqChannelMode.LEFT_ONLY)
-        bands[1] = bands[1].copy(channelMode = PeqChannelMode.RIGHT_ONLY)
-        bands[2] = bands[2].copy(channelMode = PeqChannelMode.MID_ONLY)
-        bands[3] = bands[3].copy(channelMode = PeqChannelMode.SIDE_ONLY)
+        bands[0] = bands[0].copy(channelMode = PeqChannelMode.LEFT)
+        bands[1] = bands[1].copy(channelMode = PeqChannelMode.RIGHT)
+        bands[2] = bands[2].copy(channelMode = PeqChannelMode.MID)
+        bands[3] = bands[3].copy(channelMode = PeqChannelMode.SIDE)
         val input = ProDspSettings(
             parametricBands = bands,
             convolverEnabled = true,
@@ -55,10 +55,10 @@ class Beta12FeaturesTest {
         assertEquals(0.45f, decoded.warmthDrive, 1e-5f)
         assertEquals(0.60f, decoded.warmthMix, 1e-5f)
         assertEquals(DitherMode.F_WEIGHTED_16, decoded.ditherMode)
-        assertEquals(PeqChannelMode.LEFT_ONLY, decoded.parametricBands[0].channelMode)
-        assertEquals(PeqChannelMode.RIGHT_ONLY, decoded.parametricBands[1].channelMode)
-        assertEquals(PeqChannelMode.MID_ONLY, decoded.parametricBands[2].channelMode)
-        assertEquals(PeqChannelMode.SIDE_ONLY, decoded.parametricBands[3].channelMode)
+        assertEquals(PeqChannelMode.LEFT, decoded.parametricBands[0].channelMode)
+        assertEquals(PeqChannelMode.RIGHT, decoded.parametricBands[1].channelMode)
+        assertEquals(PeqChannelMode.MID, decoded.parametricBands[2].channelMode)
+        assertEquals(PeqChannelMode.SIDE, decoded.parametricBands[3].channelMode)
         assertEquals(PeqChannelMode.STEREO, decoded.parametricBands[4].channelMode)
 
         // Corrupt version or wrong size must be rejected
@@ -71,7 +71,7 @@ class Beta12FeaturesTest {
     @Test
     fun proDspSettingsStore_persistsBeta12FieldsAcrossReload() {
         val bands = ProDspSettings.DEFAULT_PRO_PEQ_BANDS.toMutableList()
-        bands[5] = bands[5].copy(channelMode = PeqChannelMode.MID_ONLY, gainDb = 2.5f)
+        bands[5] = bands[5].copy(channelMode = PeqChannelMode.MID, gainDb = 2.5f)
         val saved = ProDspSettings(
             parametricBands = bands,
             convolverEnabled = true,
@@ -92,7 +92,7 @@ class Beta12FeaturesTest {
         assertEquals(BuiltInConvolverPreset.STUDIO_ROOM.id, loaded.convolverPresetId)
         assertEquals(WarmthMode.TAPE, loaded.warmthMode)
         assertEquals(DitherMode.F_WEIGHTED_24, loaded.ditherMode)
-        assertEquals(PeqChannelMode.MID_ONLY, loaded.parametricBands[5].channelMode)
+        assertEquals(PeqChannelMode.MID, loaded.parametricBands[5].channelMode)
     }
 
     @Test
