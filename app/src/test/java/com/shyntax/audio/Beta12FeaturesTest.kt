@@ -158,11 +158,11 @@ class Beta12FeaturesTest {
 
         assertEquals("So What", sheet.tracks[0].title)
         assertEquals(0L, sheet.tracks[0].clipStartMs)
-        assertTrue(sheet.tracks[0].clipEndMs in 562_490L..562_500L)
+        assertEquals(560_000L, sheet.tracks[0].clipEndMs) // Stops cleanly at Track 02 INDEX 00 pregap
 
         assertEquals("Freddie Freeloader", sheet.tracks[1].title)
         assertEquals("Miles Davis", sheet.tracks[1].artist)
-        assertEquals(sheet.tracks[0].clipEndMs, sheet.tracks[1].clipStartMs)
+        assertEquals(562_493L, sheet.tracks[1].clipStartMs) // Starts cleanly at Track 02 INDEX 01
         assertEquals(1_148_000L, sheet.tracks[1].clipEndMs)
 
         assertEquals("Blue in Green", sheet.tracks[2].title)
