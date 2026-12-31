@@ -3785,9 +3785,9 @@ private fun AudioHome(
         }
         var dynamicBackground by remember { mutableStateOf(true) }
         val maxArtworkSize = when {
-            screenHeightDp < 700 -> 208.dp
-            screenHeightDp < 800 -> 244.dp
-            else -> 308.dp
+            screenHeightDp < 700 -> 196.dp
+            screenHeightDp < 840 -> 236.dp
+            else -> 296.dp
         }
         fun timeLabel(ms: Long): String {
             val total = (ms.coerceAtLeast(0L) / 1000L).toInt()
@@ -4192,7 +4192,7 @@ private fun NowPlayingMainBody(
                     DropdownMenuItem(text = { Text("Mesin Suara") }, onClick = { menuExpanded = false; onOpenSoundEngine(0) })
                     DropdownMenuItem(text = { Text("Diagnostik Audio") }, onClick = { menuExpanded = false; onOpenSoundEngine(1) })
                     DropdownMenuItem(text = { Text("Equalizer & DSP") }, onClick = { menuExpanded = false; onOpenEqualizer() })
-                    DropdownMenuItem(text = { Text("Pengaturan Visualizer & Preset") }, onClick = { menuExpanded = false; onShowVisualizerSettings() })
+                    DropdownMenuItem(text = { Text("Pengaturan Visualizer") }, onClick = { menuExpanded = false; onShowVisualizerSettings() })
                     DropdownMenuItem(text = { Text("Pengaturan Output Audio") }, onClick = { menuExpanded = false; onShowAudioOutputSettings() })
                     DropdownMenuItem(
                         text = { Text(if (dynamicBackground) "Matikan Latar Dinamis" else "Nyalakan Latar Dinamis") },
@@ -4679,18 +4679,8 @@ private fun NowPlayingStatusCard(
     onClick: () -> Unit
 ) {
     val dspStatus = diagnostics.process.dspStatus
-    val engineBadgeText = when {
-        dspStatus.fallbackActive -> "Fallback"
-        dspStatus.effectiveMode == EffectiveDspMode.NATIVE -> "Native"
-        dspStatus.effectiveMode == EffectiveDspMode.BYPASS -> "Bypass"
-        else -> "Legacy"
-    }
-    val engineBadgeColor = when {
-        dspStatus.fallbackActive -> ShyntaxWarning
-        dspStatus.effectiveMode == EffectiveDspMode.NATIVE -> Ice
-        dspStatus.effectiveMode == EffectiveDspMode.BYPASS -> MutedText
-        else -> ShyntaxText
-    }
+    val engineBadgeText = if (dspStatus.effectiveMode == EffectiveDspMode.BYPASS) "Bypass" else "Kotlin DSP"
+    val engineBadgeColor = if (dspStatus.effectiveMode == EffectiveDspMode.BYPASS) MutedText else Ice
 
     Surface(
         color = Panel.copy(alpha = 0.82f),
@@ -4975,14 +4965,14 @@ private fun ShyntaxSettingsDialog(
                             )
                         }
                         ShyntaxActionRow(Icons.Default.Tune, "Equalizer", "EQ grafis/parametrik, Auto-Preamp & AutoEQ", onOpenEqualizer)
-                        ShyntaxActionRow(Icons.Default.GraphicEq, "Mesin Suara & DSP", "Mode Native/Legacy, limiter, resampler", onOpenSoundEngine)
+                        ShyntaxActionRow(Icons.Default.GraphicEq, "Mesin Suara & DSP", "Mode Kotlin DSP/Bypass, limiter, resampler", onOpenSoundEngine)
                         ShyntaxActionRow(Icons.Default.Headphones, "Output Audio", "Bit-Perfect USB, Anti-Pop, ReplayGain Pro & resampler", onOpenAudioOutput)
                     }
                 }
 
                 SettingsMenuRow(
                     Icons.Default.Waves, "Visualisasi",
-                    "Transparansi kontrol pudar, durasi preset",
+                    "Transparansi kontrol pudar, gaya visual PCM internal",
                     expanded == "visual"
                 ) { toggle("visual") }
                 if (expanded == "visual") {

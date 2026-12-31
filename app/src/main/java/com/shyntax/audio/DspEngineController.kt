@@ -469,34 +469,23 @@ data class DspRuntimeStatus(
 
     val nativeEffectsSummary: String
         get() = when (effectiveMode) {
-            EffectiveDspMode.NATIVE ->
-                "EQ, Preamp, Bass, Treble, Loudness dinamis, Reverb (RT60 maks 6 dtk), Width, Limiter"
             EffectiveDspMode.BYPASS ->
                 "Tidak ada (bypass bit-exact)"
-            EffectiveDspMode.LEGACY ->
-                if (fallbackActive) "Tidak aktif (fallback ke Legacy)"
-                else "Tidak aktif (mode Legacy)"
+            EffectiveDspMode.LEGACY,
+            EffectiveDspMode.NATIVE ->
+                "Aktif (Kotlin 64-bit Biquad + AudioFX)"
         }
 
     val hiResNativeNotice: String?
-        get() = if (effectiveMode == EffectiveDspMode.NATIVE) {
-            "Saat Native aktif: EQ, Preamp, Bass Boost, Treble, Loudness dinamis, Reverb (RT60 efektif 0,2–6,0 dtk, pra-delay 0–300 ms), dan Stereo Width berjalan di Rust sebelum limiter & analyzer. Efek sesi Android legacy dinonaktifkan agar tidak terjadi efek ganda dan supaya limiter bisa menahan puncak di -1 dBFS saat aktif."
-        } else {
-            null
-        }
+        get() = null
 
     val dspPanelStatusNote: String
         get() = when (effectiveMode) {
-            EffectiveDspMode.NATIVE ->
-                "Mode Native (Rust) aktif: Bass Boost dinamis (gain menyesuaikan headroom bass agar mid tidak tertekan limiter), Treble, Stereo Width, dan Loudness dinamis diproses oleh mesin Rust sebelum limiter (independen dari efek perangkat)."
             EffectiveDspMode.BYPASS ->
                 "Mode Bypass aktif: seluruh efek DSP dilewati secara bit-exact."
-            EffectiveDspMode.LEGACY ->
-                if (fallbackActive) {
-                    "Fallback ke Legacy aktif: efek DSP memakai jalur sesi Android (ketersediaan bergantung pada implementasi perangkat)."
-                } else {
-                    "Mode Legacy: ketersediaan efek bergantung pada implementasi audio perangkat. Jika efek tidak didukung, aplikasi melewatinya dengan aman."
-                }
+            EffectiveDspMode.LEGACY,
+            EffectiveDspMode.NATIVE ->
+                "Mode Kotlin DSP: Bass Boost, Treble, Stereo Width, dan Loudness memakai sesi Android AudioFX; Pro PEQ 10-Band, Utilitas Kanal/Fase, dan Fine Volume IEM diproses presisi 64-bit Kotlin."
         }
 
     val reverbPanelStatusNote: String

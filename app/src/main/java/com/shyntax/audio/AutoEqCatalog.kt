@@ -654,19 +654,33 @@ fun AutoEqCatalogDialog(
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
-                    FilterChip(
-                        selected = selectedCategory == null,
-                        onClick = { selectedCategory = null },
-                        label = { Text("Semua", fontSize = 11.sp) }
-                    )
-                    HeadphoneEqCategory.entries.forEach { cat ->
-                        FilterChip(
-                            selected = selectedCategory == cat,
-                            onClick = { selectedCategory = if (selectedCategory == cat) null else cat },
-                            label = { Text(cat.label, fontSize = 11.sp) }
-                        )
+                    val allCats: List<Pair<HeadphoneEqCategory?, String>> =
+                        listOf(null to "Semua") + HeadphoneEqCategory.entries.map { it to it.label }
+                    allCats.forEach { (cat, label) ->
+                        val isSel = selectedCategory == cat
+                        Surface(
+                            color = if (isSel) ShyntaxIce.copy(alpha = 0.18f) else ShyntaxPanelRaised,
+                            shape = RoundedCornerShape(9.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                if (isSel) ShyntaxIce.copy(alpha = 0.7f) else ShyntaxBorder
+                            ),
+                            modifier = Modifier.clickable {
+                                selectedCategory = if (cat != null && selectedCategory == cat) null else cat
+                            }
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (isSel) ShyntaxIce else ShyntaxText,
+                                fontSize = 10.5.sp,
+                                fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+                            )
+                        }
                     }
                 }
                 LazyColumn(
