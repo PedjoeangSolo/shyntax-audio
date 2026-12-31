@@ -126,7 +126,7 @@ class Beta12FeaturesTest {
     @Test
     fun cueSheetParser_splitsMultiTrackAlbumWithExact75FpsTimestamps() {
         assertEquals(0L, CueSheetParser.parseTimestampMs("00:00:00"))
-        assertEquals(185_500L, CueSheetParser.parseTimestampMs("03:05:37")!! / 100 * 100)
+        assertEquals(185_493L, CueSheetParser.parseTimestampMs("03:05:37"))
 
         val cueText = """
             REM GENRE Jazz
