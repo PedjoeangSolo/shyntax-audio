@@ -3785,9 +3785,9 @@ private fun AudioHome(
         }
         var dynamicBackground by remember { mutableStateOf(true) }
         val maxArtworkSize = when {
-            screenHeightDp < 700 -> 196.dp
-            screenHeightDp < 840 -> 236.dp
-            else -> 296.dp
+            screenHeightDp < 700 -> 176.dp
+            screenHeightDp < 840 -> 206.dp
+            else -> 288.dp
         }
         fun timeLabel(ms: Long): String {
             val total = (ms.coerceAtLeast(0L) / 1000L).toInt()
@@ -4231,7 +4231,7 @@ private fun NowPlayingMainBody(
                 }
             }
 
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(6.dp))
 
             // Luminous framed square album art
             Box(
@@ -4261,12 +4261,12 @@ private fun NowPlayingMainBody(
                         ),
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(Icons.Default.MusicNote, null, tint = Ice, modifier = Modifier.size(86.dp))
+                        Icon(Icons.Default.MusicNote, null, tint = Ice, modifier = Modifier.size(76.dp))
                     }
                 }
             }
 
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(10.dp))
 
             // Title + artist on left, Favorite & Metadata actions on right
             Row(
@@ -4283,7 +4283,7 @@ private fun NowPlayingMainBody(
                     Text(
                         text = activeTrack?.title ?: "Belum ada lagu",
                         color = ShyntaxText,
-                        fontSize = 21.sp,
+                        fontSize = 20.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -4297,7 +4297,7 @@ private fun NowPlayingMainBody(
                             }
                         ).joinToString(" • ").ifBlank { "Pilih lagu dari pustaka" },
                         color = if (isDarkNowPlaying) Ice.copy(alpha = 0.80f) else MutedText,
-                        fontSize = 13.5.sp,
+                        fontSize = 13.sp,
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -4321,7 +4321,7 @@ private fun NowPlayingMainBody(
                 }
             }
 
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(6.dp))
 
             // Lossless / Audio Quality + Diagnostic Output Row (tapping opens Sound Engine Diagnostics)
             val sourceSummaryText = compactSourceSummary(diagnostics.source)
@@ -4365,7 +4365,7 @@ private fun NowPlayingMainBody(
                 )
             }
 
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(6.dp))
 
             // Luminous ice-blue waveform visualizer strip
             val barHeights = remember(title) {
@@ -4379,7 +4379,7 @@ private fun NowPlayingMainBody(
             Canvas(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(52.dp)
+                    .height(44.dp)
             ) {
                 val count = barHeights.size
                 if (count > 0) {
@@ -4440,7 +4440,7 @@ private fun NowPlayingMainBody(
                         )
                     }
                 },
-                modifier = Modifier.fillMaxWidth().height(24.dp)
+                modifier = Modifier.fillMaxWidth().height(22.dp)
             )
 
             Row(
@@ -4458,20 +4458,33 @@ private fun NowPlayingMainBody(
                     val aActive = abRepeatStart != null
                     val bActive = abRepeatEnd != null
                     val canSetB = abRepeatStart != null && position > (abRepeatStart ?: Long.MAX_VALUE)
-                    TextButton(onClick = onSetAbStart, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) {
+                    TextButton(
+                        onClick = onSetAbStart,
+                        modifier = Modifier.height(32.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                    ) {
                         Text(
                             if (abRepeatStart == null) "Set A" else "A ${timeLabel(abRepeatStart!!)}",
                             color = if (aActive) Ice else MutedText, fontSize = 10.5.sp, maxLines = 1
                         )
                     }
-                    TextButton(onClick = onSetAbEnd, enabled = canSetB, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) {
+                    TextButton(
+                        onClick = onSetAbEnd,
+                        enabled = canSetB,
+                        modifier = Modifier.height(32.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                    ) {
                         Text(
                             if (abRepeatEnd == null) "Set B" else "B ${timeLabel(abRepeatEnd!!)}",
                             color = if (bActive) Ice else MutedText, fontSize = 10.5.sp, maxLines = 1
                         )
                     }
                     if (aActive || bActive) {
-                        TextButton(onClick = onClearAbRepeat, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) {
+                        TextButton(
+                            onClick = onClearAbRepeat,
+                            modifier = Modifier.height(32.dp),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                        ) {
                             Text("Reset A–B", color = ShyntaxDanger, fontSize = 10.5.sp, maxLines = 1)
                         }
                     }
@@ -4484,7 +4497,7 @@ private fun NowPlayingMainBody(
                 )
             }
 
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(4.dp))
 
             // Iconic Black Ice Blue transport row
             Row(
@@ -4498,12 +4511,12 @@ private fun NowPlayingMainBody(
                     active = shuffleEnabled,
                     onClick = onToggleShuffle
                 )
-                IconButton(onClick = onPrevious, modifier = Modifier.size(48.dp)) {
-                    Icon(Icons.Default.SkipPrevious, "Sebelumnya", tint = ShyntaxText, modifier = Modifier.size(32.dp))
+                IconButton(onClick = onPrevious, modifier = Modifier.size(46.dp)) {
+                    Icon(Icons.Default.SkipPrevious, "Sebelumnya", tint = ShyntaxText, modifier = Modifier.size(30.dp))
                 }
                 Box(
                     modifier = Modifier
-                        .size(78.dp)
+                        .size(72.dp)
                         .clip(CircleShape)
                         .background(
                             if (isDarkNowPlaying) Ice.copy(alpha = 0.16f) else ShyntaxSelectedFill
@@ -4512,7 +4525,7 @@ private fun NowPlayingMainBody(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(66.dp)
+                            .size(62.dp)
                             .clip(CircleShape)
                             .background(shyntaxIceCircleBrush())
                             .border(1.5.dp, Color.White.copy(alpha = if (isDarkNowPlaying) 0.45f else 0.25f), CircleShape)
@@ -4523,12 +4536,12 @@ private fun NowPlayingMainBody(
                             if (playing) Icons.Default.Pause else Icons.Default.PlayArrow,
                             contentDescription = "Putar/Jeda",
                             tint = ShyntaxOnIce,
-                            modifier = Modifier.size(36.dp)
+                            modifier = Modifier.size(34.dp)
                         )
                     }
                 }
-                IconButton(onClick = onNext, modifier = Modifier.size(48.dp)) {
-                    Icon(Icons.Default.SkipNext, "Berikutnya", tint = ShyntaxText, modifier = Modifier.size(32.dp))
+                IconButton(onClick = onNext, modifier = Modifier.size(46.dp)) {
+                    Icon(Icons.Default.SkipNext, "Berikutnya", tint = ShyntaxText, modifier = Modifier.size(30.dp))
                 }
                 TransportToggleIconButton(
                     icon = if (repeatMode == Player.REPEAT_MODE_ONE) Icons.Default.RepeatOne else Icons.Default.Repeat,
@@ -4542,7 +4555,7 @@ private fun NowPlayingMainBody(
                 )
             }
 
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(6.dp))
 
             // 4-icon quick utility strip
             Row(
