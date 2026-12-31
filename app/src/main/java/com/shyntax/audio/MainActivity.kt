@@ -1173,9 +1173,9 @@ class MainActivity : ComponentActivity() {
                                     folderName = folderDisplayName,
                                     genre = entry.genre.ifBlank { parsed.genre },
                                     year = entry.year.ifBlank { parsed.year },
-                                    titleSource = MetadataSource.EMBEDDED,
-                                    artistSource = MetadataSource.EMBEDDED,
-                                    albumSource = MetadataSource.EMBEDDED,
+                                    titleSource = MetadataSource.EMBEDDED_TAG,
+                                    artistSource = MetadataSource.EMBEDDED_TAG,
+                                    albumSource = MetadataSource.EMBEDDED_TAG,
                                     clipStartMs = entry.clipStartMs,
                                     clipEndMs = entry.clipEndMs,
                                     cueSource = cueName
