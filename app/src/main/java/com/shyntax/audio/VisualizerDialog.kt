@@ -1,6 +1,8 @@
 package com.shyntax.audio
 
+import android.graphics.Bitmap
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
@@ -45,6 +47,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
@@ -66,10 +70,38 @@ private val VisualIce = Color(0xFF62D9FF)
 private val VisualBg = Color(0xFF000000)
 
 const val VISUALIZER_MODE_MILKDROP = "Milkdrop"
+const val VISUALIZER_MODE_AVEE = "Avee"
 
 val VisualizerModes = listOf(
-    "Waveform", "Spectrum", "Circular", "Oscilloscope", "Particles", VISUALIZER_MODE_MILKDROP
+    "Waveform", "Spectrum", "Circular", "Oscilloscope", "Particles",
+    VISUALIZER_MODE_AVEE, VISUALIZER_MODE_MILKDROP
 )
+
+/**
+ * Matematika murni mode Avee (gaya visualizer Avee Player, Apache 2.0;
+ * elemennya ditulis ulang untuk canvas Compose Shyntax, bukan fork).
+ * Terpisah dari gambar supaya bisa dites di JVM.
+ */
+object AveeVisualizerMath {
+    /** Indeks bin cermin: paruh kiri dan kanan cincin simetris. */
+    fun mirroredBin(index: Int, segmentCount: Int, binCount: Int): Int {
+        if (segmentCount <= 0 || binCount <= 0) return 0
+        val half = (segmentCount + 1) / 2
+        val mirrored = if (index < half) index else segmentCount - 1 - index
+        return (mirrored.toLong() * binCount / half).toInt().coerceIn(0, binCount - 1)
+    }
+
+    /** Berapa segmen menyala untuk nilai 0..1 (minimal 1 supaya cincin tetap terbaca). */
+    fun litSegments(value: Float, totalSegments: Int): Int {
+        if (totalSegments <= 0) return 0
+        val v = if (value.isFinite()) value.coerceIn(0f, 1f) else 0f
+        return (1 + (v * (totalSegments - 1)).toInt()).coerceIn(1, totalSegments)
+    }
+
+    /** Warna segmen memanas dari biru es ke putih mengikuti ketinggiannya. */
+    fun segmentHeat(step: Int, totalSegments: Int): Float =
+        if (totalSegments <= 1) 0f else (step.toFloat() / (totalSegments - 1)).coerceIn(0f, 1f)
+}
 
 /** Deterministic 0..1 pseudo-random per (particle, salt) so particles keep stable identities. */
 private fun particleHash(index: Int, salt: Int): Float {
@@ -94,7 +126,8 @@ fun VisualizerBackground(
     onMilkdropPresetResult: (MilkdropPreset, Boolean) -> Unit,
     onMilkdropUnavailable: () -> Unit,
     modifier: Modifier = Modifier,
-    beatSensitivity: Float = 1.0f
+    beatSensitivity: Float = 1.0f,
+    artwork: Bitmap? = null
 ) {
     if (mode == VISUALIZER_MODE_MILKDROP) {
         MilkdropSurface(
@@ -106,7 +139,7 @@ fun VisualizerBackground(
             modifier = modifier
         )
     } else {
-        VisualizerCanvas(mode, waveform, fft, fps, quality, modifier)
+        VisualizerCanvas(mode, waveform, fft, fps, quality, modifier, artwork)
     }
 }
 
@@ -389,7 +422,7 @@ fun VisualizerSettingsDialog(
                         Text(presetMessage, color = ShyntaxMuted, style = MaterialTheme.typography.bodySmall)
                     }
                     TextButton(onClick = { showLicense = true }) {
-                        Text("Lisensi projectM & preset", color = ShyntaxIce)
+                        Text("Lisensi projectM, preset & Avee", color = ShyntaxIce)
                     }
                 }
             }
@@ -531,7 +564,7 @@ private fun MilkdropLicenseDialog(onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = ShyntaxPanel,
-        title = { Text("Lisensi Milkdrop", color = ShyntaxText) },
+        title = { Text("Lisensi visualizer", color = ShyntaxText) },
         text = {
             Column(
                 Modifier.verticalScroll(rememberScrollState()),
@@ -570,6 +603,16 @@ private fun MilkdropLicenseDialog(onDismiss: () -> Unit) {
                     style = MaterialTheme.typography.bodySmall
                 )
                 Text(
+                    "Mode Avee adalah port gaya visualizer Avee Player " +
+                        "(AveeOpenPlayer, dilisensikan Apache License 2.0): segment spectrum " +
+                        "melingkar/lurus, partikel, dan sampul album buram ditulis ulang " +
+                        "untuk Shyntax dan diberi makan PCM internal, tanpa izin mikrofon. " +
+                        "Tidak ada kode Avee, iklan, atau pustaka binernya yang disertakan. " +
+                        "Atribusi dan ringkasan lisensi ada di docs/THIRD_PARTY.md.",
+                    color = ShyntaxMuted,
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Text(
                     "Penulis preset yang keberatan presetnya disertakan dapat menghubungi " +
                         "tim projectM untuk penghapusan dari rilis berikutnya, atau membuka " +
                         "issue di repositori Shyntax Audio agar preset itu dicabut dari " +
@@ -592,7 +635,8 @@ private fun VisualizerCanvas(
     fft: FloatArray,
     fps: Int,
     quality: Int,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    artwork: Bitmap? = null
 ) {
     val fftState = rememberUpdatedState(fft)
     val waveformState = rememberUpdatedState(waveform)
@@ -651,7 +695,28 @@ private fun VisualizerCanvas(
         }
     }
 
-    Canvas(modifier.background(VisualBg)) {
+    // Sampul buram mode Avee: perkecil ekstrem lalu regangkan kembali.
+    // Bekerja di semua API (Modifier.blur baru ada di API 31) dan murah.
+    val blurredArtwork = remember(artwork, mode) {
+        if (mode == VISUALIZER_MODE_AVEE && artwork != null && artwork.width > 0 && artwork.height > 0) {
+            runCatching {
+                Bitmap.createScaledBitmap(artwork, 24, 24, true).asImageBitmap()
+            }.getOrNull()
+        } else {
+            null
+        }
+    }
+    Box(modifier.background(VisualBg)) {
+        if (blurredArtwork != null) {
+            Image(
+                blurredArtwork, null,
+                Modifier.fillMaxSize(),
+                contentScale = ContentScale.Crop,
+                alpha = 0.55f
+            )
+            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.45f)))
+        }
+    Canvas(Modifier.fillMaxSize()) {
         // Read once per scheduled frame to invalidate the drawing layer without per-bin Compose state.
         frameVersion
         val w = size.width
@@ -711,6 +776,92 @@ private fun VisualizerCanvas(
                     drawCircle(VisualIce.copy(alpha = alpha), particleSize, Offset(x, y))
                 }
             }
+            VISUALIZER_MODE_AVEE -> {
+                // Port gaya Avee: cincin segment spectrum simetris, bar
+                // segment lurus di bawah, partikel melayang, sampul buram
+                // di belakang (digambar Box di luar canvas ini).
+                val cx = w / 2f
+                val cy = h * 0.44f
+                val minSide = min(w, h)
+                val baseRadius = minSide * (0.24f + beatPulse * 0.018f)
+                val segmentCount = quality.coerceIn(48, 96)
+                val radialSteps = 12
+                val stepLength = minSide * 0.016f
+                val stepGap = minSide * 0.006f
+                drawCircle(
+                    VisualIce.copy(alpha = 0.10f + beatPulse * 0.22f),
+                    baseRadius * 0.86f, Offset(cx, cy)
+                )
+                drawCircle(Color(0xFF2A5A73), baseRadius * 0.86f, Offset(cx, cy), style = Stroke(2f))
+                for (i in 0 until segmentCount) {
+                    val bin = AveeVisualizerMath.mirroredBin(i, segmentCount, quality)
+                    val value = values[bin]
+                    val lit = AveeVisualizerMath.litSegments(value, radialSteps)
+                    val angle = (i.toFloat() / segmentCount) * (2.0 * PI) - PI / 2.0
+                    val dirX = cos(angle).toFloat()
+                    val dirY = sin(angle).toFloat()
+                    for (step in 0 until lit) {
+                        val heat = AveeVisualizerMath.segmentHeat(step, radialSteps)
+                        val r0 = baseRadius + step * (stepLength + stepGap)
+                        val r1 = r0 + stepLength
+                        val color = Color(
+                            red = 0.38f + heat * 0.62f,
+                            green = 0.85f + heat * 0.15f,
+                            blue = 1f,
+                            alpha = 0.35f + heat * 0.65f
+                        )
+                        drawLine(
+                            color,
+                            Offset(cx + dirX * r0, cy + dirY * r0),
+                            Offset(cx + dirX * r1, cy + dirY * r1),
+                            strokeWidth = (minSide * 0.008f).coerceAtLeast(2f),
+                            cap = StrokeCap.Round
+                        )
+                    }
+                }
+                // Partikel Avee: titik kecil melayang mengikuti energi bin.
+                for (i in 0 until 70) {
+                    val direction = particleBase[0][i]
+                    val angle = particleBase[1][i] * (2.0 * PI).toFloat() +
+                        direction * phase * (0.25f + particleBase[3][i] * 0.6f)
+                    val binIndex = (particleBase[4][i] * quality).toInt().coerceIn(0, quality - 1)
+                    val energy = values[binIndex]
+                    val radius = minSide * (0.30f + particleBase[5][i] * 0.34f + energy * 0.10f + beatPulse * 0.05f)
+                    val x = cx + cos(angle) * radius
+                    val y = cy + sin(angle) * radius * 0.92f
+                    val particleSize = 1.2f + particleBase[6][i] * 2.4f + energy * 3.5f
+                    val alpha = (0.18f + energy * 0.55f + beatPulse * 0.18f).coerceIn(0f, 1f)
+                    drawCircle(Color.White.copy(alpha = alpha), particleSize, Offset(x, y))
+                }
+                // Bar segment lurus di dasar layar, ciri khas Avee.
+                val columns = 32
+                val columnGap = w * 0.006f
+                val columnWidth = (w * 0.88f - columnGap * (columns - 1)) / columns
+                val startX = w * 0.06f
+                val baseY = h * 0.96f
+                val linearSteps = 10
+                val linearStepH = h * 0.011f
+                val linearGap = h * 0.004f
+                for (column in 0 until columns) {
+                    val bin = (column.toLong() * quality / columns).toInt().coerceIn(0, quality - 1)
+                    val lit = AveeVisualizerMath.litSegments(values[bin], linearSteps)
+                    for (step in 0 until lit) {
+                        val heat = AveeVisualizerMath.segmentHeat(step, linearSteps)
+                        val y = baseY - (step + 1) * linearStepH - step * linearGap
+                        drawRoundRect(
+                            Color(
+                                red = 0.38f + heat * 0.62f,
+                                green = 0.85f + heat * 0.15f,
+                                blue = 1f,
+                                alpha = 0.30f + heat * 0.70f
+                            ),
+                            Offset(startX + column * (columnWidth + columnGap), y),
+                            Size(columnWidth.coerceAtLeast(1f), linearStepH),
+                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(2f, 2f)
+                        )
+                    }
+                }
+            }
             else -> {
                 val gap = 3f
                 val barWidth = (w - gap * quality) / quality
@@ -730,5 +881,6 @@ private fun VisualizerCanvas(
                 }
             }
         }
+    }
     }
 }

@@ -1,9 +1,27 @@
-# Pihak Ketiga — Mesin Milkdrop (projectM) dan Preset
+# Pihak Ketiga — Visualizer Milkdrop (projectM), Preset, dan Mode Avee
 
 Dokumen ini mencatat komponen pihak ketiga untuk mode visualizer Milkdrop
 di Shyntax Audio 2.0 beta, lisensinya, dan cara mengganti/menghapusnya.
 Atribusi yang sama ditampilkan di aplikasi: Pengaturan visualizer →
-mode Milkdrop → "Lisensi projectM & preset".
+"Lisensi projectM, preset & Avee".
+
+## Mode Avee — gaya Avee Player, Apache 2.0
+
+- Inspirasi: visualizer Avee Player (AveeOpenPlayer 1.0.34,
+  https://github.com/xyj155/AveeOpenPlayer_1.0.34-master), yang inti
+  Avee-nya dilisensikan di bawah Apache License 2.0.
+- Yang diambil hanya gayanya: segment spectrum melingkar dan lurus,
+  partikel melayang, dan sampul album buram sebagai latar. Elemen itu
+  ditulis ulang dari nol untuk canvas Compose Shyntax
+  (`AveeVisualizerMath` dan cabang `VISUALIZER_MODE_AVEE` di
+  `VisualizerDialog.kt`) dan diberi makan PCM internal + FFT yang sudah
+  ada, tanpa API Visualizer Android dan tanpa izin mikrofon.
+- Yang TIDAK disertakan: kode sumber Avee, AdMob/iklan, AAR biner
+  tertutup, dependensi ffmpeg/videocreator JitPack, dan kode tempelan
+  pihak ketiga lain dari repo itu.
+- Apache License 2.0 mengizinkan pemakaian, perubahan, dan penyebaran
+  dengan atribusi; atribusi ini dan yang di dialog lisensi aplikasi
+  memenuhi syarat itu. Teks lisensi: https://www.apache.org/licenses/LICENSE-2.0
 
 ## projectM 4.1.8 — LGPL-2.1
 

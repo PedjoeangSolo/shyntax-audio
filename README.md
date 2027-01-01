@@ -53,7 +53,7 @@ Screenshot asli dari HP pengembang saat menjalankan **v2.0.0-beta.5** (label ver
 
 ### Visualizer
 - Diberi makan PCM internal sebelum AudioTrack: **tanpa izin mikrofon**, aktif otomatis mengikuti pemutaran.
-- Mode Milkdrop (projectM) dengan preset bawaan dan **impor preset `.milk`/`.zip` sendiri**, plus mode lama Waveform, Spectrum, Circular, Oscilloscope, dan Particles.
+- Mode Milkdrop (projectM) dengan preset bawaan dan **impor preset `.milk`/`.zip` sendiri**, plus mode Avee (segment spectrum melingkar/lurus, partikel, sampul buram; gaya Avee Player Apache 2.0 ditulis ulang, tanpa izin mikrofon) dan mode lama Waveform, Spectrum, Circular, Oscilloscope, dan Particles.
 - Tiga mode tampilan satu tombol: **Mati**, **Background** di belakang kontrol pemutar, dan **Fullscreen** sesudah 2 detik tanpa sentuhan tampilan pemutar menghilang perlahan.
 - FPS 15/30/60 dan durasi preset bisa diatur.
 

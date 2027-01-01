@@ -4618,6 +4618,7 @@ private fun AudioHome(
                     onMilkdropPresetResult = onMilkdropPresetResult,
                     onMilkdropUnavailable = onMilkdropUnavailable,
                     beatSensitivity = proFeatures.milkdropBeatSensitivity,
+                    artwork = artwork,
                     modifier = Modifier.fillMaxSize()
                 )
                 Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = visualizerScrimAlpha)))
