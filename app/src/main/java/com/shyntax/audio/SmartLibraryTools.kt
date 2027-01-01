@@ -617,7 +617,7 @@ fun FolderBrowserAndFilterDialog(
                         }
                         if (directTracks.isNotEmpty()) {
                             item { HorizontalDivider(color = ShyntaxBorder) }
-                            items(directTracks, key = { it.uri.toString() }) { t ->
+                            items(directTracks, key = { it.identityKey }) { t ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth()
                                         .clickable { onPlayTrack(t, directTracks); onDismiss() }

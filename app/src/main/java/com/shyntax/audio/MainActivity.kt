@@ -135,7 +135,19 @@ data class Track(
     val clipStartMs: Long = 0L,
     val clipEndMs: Long = 0L,
     val cueSource: String = ""
-)
+) {
+    /**
+     * Unique stable key across library lists, Compose LazyColumn keys, and playlists.
+     * Regular tracks use their URI string; virtual CUE tracks append `#start-end` so
+     * multiple tracks from the same backing audio file never collapse into one entry.
+     */
+    val identityKey: String
+        get() = if (clipStartMs > 0L || clipEndMs > 0L) {
+            "$uri#$clipStartMs-$clipEndMs"
+        } else {
+            uri.toString()
+        }
+}
 
 /** Folder (path + display name) containing the file at [filePath]; "" to "" when unknown. */
 private fun folderOf(filePath: String?): Pair<String, String> {
@@ -1241,7 +1253,7 @@ class MainActivity : ComponentActivity() {
             }
             val discovered = scanResult.first
             val discoveredUris = discovered.map { it.uri.toString() }.toSet()
-            val favorites = existingTracks.associate { it.uri.toString() to it.isFavorite }
+            val favorites = existingTracks.associate { it.identityKey to it.isFavorite }
             val retained = existingTracks.filter { existing ->
                 val key = existing.uri.toString()
                 // The library mirrors the selected folder only: tracks left over from
@@ -1249,8 +1261,8 @@ class MainActivity : ComponentActivity() {
                 key !in oldScanned && !key.startsWith("content://media/external/audio/media/")
             }
             tracks.clear()
-            tracks.addAll((retained + discovered).distinctBy { it.uri.toString() }
-                .map { it.copy(isFavorite = favorites[it.uri.toString()] ?: it.isFavorite) })
+            tracks.addAll((retained + discovered).distinctBy { it.identityKey }
+                .map { it.copy(isFavorite = favorites[it.identityKey] ?: it.isFavorite) })
             prefs.edit()
                 .putStringSet("scanned_track_uris", discoveredUris)
                 .putString("scan_metadata_index", scanResult.second)
@@ -2721,9 +2733,9 @@ class MainActivity : ComponentActivity() {
 
     private fun mergeRestoredTracks(restored: List<Track>) {
         // Merge instead of replacing: a user may import files while restore is running.
-        val existingUris = tracks.mapTo(mutableSetOf()) { it.uri.toString() }
+        val existingKeys = tracks.mapTo(mutableSetOf()) { it.identityKey }
         restored.forEach { track ->
-            if (existingUris.add(track.uri.toString())) tracks.add(track)
+            if (existingKeys.add(track.identityKey)) tracks.add(track)
         }
     }
 
@@ -2863,7 +2875,7 @@ class MainActivity : ComponentActivity() {
     /** Play [list] (e.g. the tracks of one folder) as the queue, starting at [positionInList]. */
     private fun playFromList(list: List<Track>, positionInList: Int) {
         if (positionInList !in list.indices) return
-        val globalIndex = tracks.indexOfFirst { it.uri == list[positionInList].uri }
+        val globalIndex = tracks.indexOfFirst { it.identityKey == list[positionInList].identityKey }
         playQueue(list, positionInList, globalIndex)
     }
 
@@ -2878,7 +2890,7 @@ class MainActivity : ComponentActivity() {
                     .build()
             )
         if (track.clipStartMs > 0L || track.clipEndMs > 0L) {
-            builder.setMediaId("${track.uri}#${track.clipStartMs}-${track.clipEndMs}")
+            builder.setMediaId(track.identityKey)
             val clip = MediaItem.ClippingConfiguration.Builder()
                 .setStartPositionMs(track.clipStartMs.coerceAtLeast(0L))
             if (track.clipEndMs > track.clipStartMs) {
@@ -2889,12 +2901,7 @@ class MainActivity : ComponentActivity() {
         return builder.build()
     }
 
-    private fun trackScrobbleKey(track: Track): String =
-        if (track.clipStartMs > 0L || track.clipEndMs > 0L) {
-            "${track.uri}#${track.clipStartMs}-${track.clipEndMs}"
-        } else {
-            track.uri.toString()
-        }
+    private fun trackScrobbleKey(track: Track): String = track.identityKey
 
     private fun playQueue(queue: List<Track>, startIndex: Int, globalIndex: Int) {
         if (startIndex !in queue.indices) return
@@ -3653,7 +3660,7 @@ private fun AudioHome(
             excludedRules = proFeatures.excludedFolders,
             onUpdateExcludedRules = proFeatures.onUpdateExcludedFolders,
             onPlayTrack = { track, list ->
-                val idx = list.indexOfFirst { it.uri == track.uri }.coerceAtLeast(0)
+                val idx = list.indexOfFirst { it.identityKey == track.identityKey }.coerceAtLeast(0)
                 onPlayQueue(list, idx)
                 showLibraryChoice = false
             },
@@ -3947,9 +3954,9 @@ private fun AudioHome(
             )
             val previewTracks = remember(tracks, recentTrackUris, playingTrackIndex) {
                 val recentOrder = recentTrackUris.mapNotNull { uriStr ->
-                    tracks.withIndex().firstOrNull { it.value.uri.toString() == uriStr }
+                    tracks.withIndex().firstOrNull { it.value.identityKey == uriStr || it.value.uri.toString() == uriStr }
                 }
-                val combined = (recentOrder + tracks.withIndex().toList()).distinctBy { it.value.uri.toString() }
+                val combined = (recentOrder + tracks.withIndex().toList()).distinctBy { it.value.identityKey }
                 combined.take(4)
             }
             LazyColumn(
@@ -4052,7 +4059,7 @@ private fun AudioHome(
                                     }
                                 }
                             }
-                            items(previewTracks, key = { "recent_${it.value.uri}" }) { indexed ->
+                            items(previewTracks, key = { "recent_${it.value.identityKey}" }) { indexed ->
                                 val tr = indexed.value
                                 val isActive = indexed.index == playingTrackIndex
                                 Box(
@@ -4195,8 +4202,9 @@ private fun AudioHome(
                     TextButton(onClick = { pickingForPlaylist = false }) { Icon(Icons.Default.ArrowBack, null); Text("Selesai memilih") }
                     Text("Ketuk tanda tambah untuk memasukkan lagu ke \"$currentPlaylist\"", color = MutedText, fontSize = 11.sp, modifier = Modifier.padding(bottom = 6.dp))
                     LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(tracks, key = { it.uri.toString() }) { track ->
-                            val added = playlists[currentPlaylist].orEmpty().contains(track.uri.toString())
+                        items(tracks, key = { it.identityKey }) { track ->
+                            val added = playlists[currentPlaylist].orEmpty().contains(track.identityKey) ||
+                                playlists[currentPlaylist].orEmpty().contains(track.uri.toString())
                             Surface(color = Panel, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
                                 Row(Modifier.padding(start = 8.dp, end = 2.dp, top = 7.dp, bottom = 7.dp), verticalAlignment = Alignment.CenterVertically) {
                                     TrackArtwork(track.uri, Modifier.size(48.dp), releaseMbid = track.onlineReleaseMbid)
@@ -4206,7 +4214,7 @@ private fun AudioHome(
                                         Text(track.artist, color = MutedText, fontSize = 11.sp, maxLines = 1)
                                     }
                                     IconButton(onClick = {
-                                        if (!added) savePlaylists(playlists + (currentPlaylist to (playlists[currentPlaylist].orEmpty() + track.uri.toString())))
+                                        if (!added) savePlaylists(playlists + (currentPlaylist to (playlists[currentPlaylist].orEmpty() + track.identityKey)))
                                     }) { Icon(if (added) Icons.Default.Check else Icons.Default.Add, "Tambah ke daftar putar", tint = Ice) }
                                 }
                             }
@@ -4219,7 +4227,9 @@ private fun AudioHome(
                     }
                 }
             } else if (currentPlaylist != null) {
-                val playlistTracks = playlists[currentPlaylist].orEmpty().mapNotNull { uriString -> tracks.firstOrNull { it.uri.toString() == uriString } }
+                val playlistTracks = playlists[currentPlaylist].orEmpty().mapNotNull { key ->
+                    tracks.firstOrNull { it.identityKey == key || it.uri.toString() == key }
+                }.distinctBy { it.identityKey }
                 Column(Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         TextButton(onClick = { openPlaylist = null }) { Icon(Icons.Default.ArrowBack, null); Text("Daftar Putar") }
@@ -4227,20 +4237,20 @@ private fun AudioHome(
                         TextButton(onClick = { pickingForPlaylist = true }) { Icon(Icons.Default.Add, null); Text("Tambah Lagu") }
                     }
                     LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(playlistTracks, key = { it.uri.toString() }) { track ->
+                        items(playlistTracks, key = { it.identityKey }) { track ->
                             Surface(color = Panel, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
                                 Row(Modifier.padding(start = 8.dp, end = 2.dp, top = 7.dp, bottom = 7.dp), verticalAlignment = Alignment.CenterVertically) {
                                     TrackArtwork(track.uri, Modifier.size(48.dp), releaseMbid = track.onlineReleaseMbid)
                                     Spacer(Modifier.width(11.dp))
                                     Column(Modifier.weight(1f).clickable {
-                                        val idx = playlistTracks.indexOfFirst { it.uri == track.uri }
+                                        val idx = playlistTracks.indexOfFirst { it.identityKey == track.identityKey }
                                         if (idx >= 0) onPlayQueue(playlistTracks, idx)
                                     }.padding(vertical = 5.dp)) {
                                         Text(track.title, color = ShyntaxText, fontWeight = FontWeight.SemiBold, maxLines = 1)
                                         Text("${track.artist}  •  ${formatDurationMs(track.durationMs)}", color = MutedText, fontSize = 11.sp, maxLines = 1)
                                     }
                                     IconButton(onClick = {
-                                        savePlaylists(playlists + (currentPlaylist to playlists[currentPlaylist].orEmpty().filter { it != track.uri.toString() }))
+                                        savePlaylists(playlists + (currentPlaylist to playlists[currentPlaylist].orEmpty().filter { it != track.identityKey && it != track.uri.toString() }))
                                     }) { Icon(Icons.Default.Close, "Keluarkan dari daftar putar", tint = MutedText) }
                                 }
                             }
@@ -4399,7 +4409,7 @@ private fun AudioHome(
             // everywhere else the historical whole-library behaviour is kept.
             val playIndexed: (IndexedValue<Track>) -> Unit = { indexed ->
                 if (tab == "Folder" && groupFilter != null) {
-                    val positionInFolder = visibleTracks.indexOfFirst { it.value.uri == indexed.value.uri }
+                    val positionInFolder = visibleTracks.indexOfFirst { it.value.identityKey == indexed.value.identityKey }
                     if (positionInFolder >= 0) onPlayQueue(visibleTracks.map { it.value }, positionInFolder)
                     else onSelect(indexed.index)
                 } else onSelect(indexed.index)
@@ -4410,7 +4420,7 @@ private fun AudioHome(
                 } else if (tab != "Beranda") item {
                     TextButton(onClick = { tab = "Beranda"; favoritesOnly = false }) { Icon(Icons.Default.ArrowBack, null); Text("Kembali ke pustaka") }
                 }
-                items(visibleTracks, key = { it.value.uri.toString() }) { indexed ->
+                items(visibleTracks, key = { it.value.identityKey }) { indexed ->
                     val track = indexed.value
                     val isActiveTrack = indexed.index == playingTrackIndex
                     Box(

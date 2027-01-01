@@ -169,6 +169,22 @@ class Beta12FeaturesTest {
         assertEquals(1_148_000L, sheet.tracks[2].clipStartMs)
         assertEquals(0L, sheet.tracks[2].clipEndMs)
 
+        // Multiple virtual CUE tracks sharing one backing URI must keep distinct identityKey values
+        val backingUri = android.net.Uri.parse("content://shyntax/KindOfBlue.flac")
+        val virtualTracks = sheet.tracks.map { entry ->
+            Track(
+                uri = backingUri,
+                title = entry.title,
+                artist = entry.artist,
+                album = entry.album,
+                durationMs = entry.estimatedDurationMs,
+                clipStartMs = entry.clipStartMs,
+                clipEndMs = entry.clipEndMs,
+                cueSource = "Kind of Blue.cue"
+            )
+        }
+        assertEquals(3, virtualTracks.distinctBy { it.identityKey }.size)
+
         assertNull(CueSheetParser.parse("not a cue sheet"))
     }
 
