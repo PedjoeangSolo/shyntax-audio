@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shyntax Audio — Unduh Pemutar Musik Android</title>
+<meta name="description" content="Shyntax Audio: pemutar musik Android Kotlin + Compose + Media3 dengan mesin DSP Rust opsional. EQ 31 band, parametrik, AutoEQ, visualizer Milkdrop & Avee. Gratis, open source MIT.">
+<style>
+  :root{
+    --bg:#050a12; --bg2:#0a1424; --card:#0d1a2e; --card2:#10233c;
+    --ice:#7fd4ff; --ice2:#3aa7e0; --text:#e8f4fc; --muted:#9db8cc;
+    --line:#1d3a57; --ok:#57e6a9; --warn:#ffd166;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{
+    font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+    background:radial-gradient(1100px 520px at 50% -120px,#123a5e 0%,var(--bg2) 45%,var(--bg) 100%);
+    color:var(--text); line-height:1.6; min-height:100vh;
+  }
+  .wrap{max-width:960px;margin:0 auto;padding:0 20px 64px}
+  header{text-align:center;padding:64px 0 8px}
+  .logo{
+    width:92px;height:92px;margin:0 auto 20px;border-radius:24px;
+    background:linear-gradient(145deg,#16324f,#081426);
+    border:1px solid var(--line);
+    display:flex;align-items:flex-end;justify-content:center;gap:6px;padding:22px 0;
+    box-shadow:0 0 42px rgba(58,167,224,.35);
+  }
+  .logo span{width:9px;border-radius:4px;background:linear-gradient(180deg,var(--ice),var(--ice2))}
+  .logo span:nth-child(1){height:20px}.logo span:nth-child(2){height:38px}
+  .logo span:nth-child(3){height:48px}.logo span:nth-child(4){height:30px}
+  .logo span:nth-child(5){height:16px}
+  h1{font-size:2.6rem;letter-spacing:.5px}
+  h1 .ice{color:var(--ice)}
+  .tagline{color:var(--muted);max-width:640px;margin:12px auto 0;font-size:1.05rem}
+  .badges{margin-top:18px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap}
+  .badge{border:1px solid var(--line);background:rgba(16,35,60,.7);color:var(--ice);
+    border-radius:999px;padding:3px 13px;font-size:.83rem}
+  h2{font-size:1.35rem;margin:48px 0 16px;color:var(--ice)}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px}
+  .card{background:linear-gradient(180deg,var(--card2),var(--card));
+    border:1px solid var(--line);border-radius:16px;padding:22px;
+    display:flex;flex-direction:column;gap:10px}
+  .card.main{border-color:var(--ice2);box-shadow:0 0 26px rgba(58,167,224,.25)}
+  .ver{font-size:1.25rem;font-weight:700}
+  .kind{font-size:.8rem;font-weight:700;letter-spacing:.08em;text-transform:uppercase}
+  .kind.resmi{color:var(--ok)} .kind.beta{color:var(--warn)} .kind.kotlin{color:var(--ice)}
+  .desc{color:var(--muted);font-size:.95rem;flex:1}
+  .meta{color:var(--muted);font-size:.85rem}
+  .btn{display:block;text-align:center;text-decoration:none;font-weight:700;
+    border-radius:12px;padding:13px 16px;color:#04121f;
+    background:linear-gradient(180deg,var(--ice),var(--ice2))}
+  .btn:hover{filter:brightness(1.1)}
+  .btn.ghost{background:transparent;color:var(--ice);border:1px solid var(--ice2)}
+  .shots{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:14px}
+  .shots figure{text-align:center}
+  .shots img{width:100%;border-radius:14px;border:1px solid var(--line);display:block}
+  .shots figcaption{color:var(--muted);font-size:.82rem;margin-top:7px}
+  ul{padding-left:20px;color:var(--muted)}
+  ul b{color:var(--text)}
+  .note{background:rgba(16,35,60,.55);border:1px solid var(--line);
+    border-left:4px solid var(--warn);border-radius:12px;padding:16px 20px;color:var(--muted)}
+  .note b{color:var(--text)}
+  footer{margin-top:56px;padding-top:22px;border-top:1px solid var(--line);
+    text-align:center;color:var(--muted);font-size:.92rem}
+  a{color:var(--ice)}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <div class="logo" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></div>
+    <h1>Shyntax <span class="ice">Audio</span></h1>
+    <p class="tagline">Pemutar musik Android dengan mesin DSP Rust opsional: EQ grafis 31 band,
+    parametrik 10 band, impor AutoEQ, visualizer Milkdrop &amp; Avee, dan diagnostik audio yang jujur.
+    Gratis dan open source.</p>
+    <div class="badges">
+      <span class="badge">Android 8.0+</span>
+      <span class="badge">Kotlin + Compose + Media3</span>
+      <span class="badge">DSP Rust</span>
+      <span class="badge">Lisensi MIT</span>
+      <span class="badge">Tanpa iklan</span>
+    </div>
+  </header>
+
+  <h2>Unduh</h2>
+  <div class="cards">
+
+    <div class="card main">
+      <div class="kind resmi">Rilis Resmi · Terbaru</div>
+      <div class="ver">Versi 2.0.0</div>
+      <p class="desc">Versi resmi untuk pemakaian sehari-hari. DSP Rust, dukungan DSD &amp; CUE sheet,
+      AutoEQ, RTA, meter studio, dan visualizer Milkdrop.</p>
+      <div class="meta">APK · 25,3 MB · Android 8.0+</div>
+      <a class="btn" href="https://github.com/PedjoeangSolo/shyntax-audio/releases/download/v2.0.0/shyntax-audio-v2.0.0.apk">Unduh APK 2.0.0</a>
+      <a class="btn ghost" href="https://github.com/PedjoeangSolo/shyntax-audio/releases/tag/v2.0.0">Catatan rilis</a>
+    </div>
+
+    <div class="card">
+      <div class="kind beta">Prerelease · Beta</div>
+      <div class="ver">Versi 3.0.0-beta.1</div>
+      <p class="desc">Beta berikutnya: mode visualizer gaya Avee baru — cincin spektrum melingkar,
+      partikel, dan sampul buram — dari PCM internal, tanpa izin mikrofon.</p>
+      <div class="meta">APK · 25,3 MB · Android 8.0+ · belum final</div>
+      <a class="btn" href="https://github.com/PedjoeangSolo/shyntax-audio/releases/download/v3.0.0-beta.1/shyntax-audio-v3.0.0-beta.1.apk">Unduh APK 3.0.0-beta.1</a>
+      <a class="btn ghost" href="https://github.com/PedjoeangSolo/shyntax-audio/releases/tag/v3.0.0-beta.1">Catatan rilis</a>
+    </div>
+
+    <div class="card">
+      <div class="kind kotlin">Tanpa Rust</div>
+      <div class="ver">Kotlin 1.7.0</div>
+      <p class="desc">Versi Kotlin murni yang lebih ringan: parametrik 10 band, AutoEQ, RTA, dan widget.
+      Tanpa multiband, meter studio presisi, dan Milkdrop.</p>
+      <div class="meta">APK · 16,5 MB · Android 8.0+</div>
+      <a class="btn" href="https://github.com/PedjoeangSolo/shyntax-audio/releases/download/v1.7.0-kotlin/shyntax-audio-kotlin-1.7.0.apk">Unduh APK Kotlin 1.7.0</a>
+      <a class="btn ghost" href="https://github.com/PedjoeangSolo/shyntax-audio/releases/tag/v1.7.0-kotlin">Catatan rilis</a>
+    </div>
+
+  </div>
+  <p class="meta" style="margin-top:14px">Semua versi lama ada di
+    <a href="https://github.com/PedjoeangSolo/shyntax-audio/releases">halaman rilis GitHub</a>.
+    Sesudah mengunduh, Android mungkin meminta izin memasang aplikasi dari browser — itu normal untuk APK di luar Play Store.</p>
+
+  <h2>Tampilan</h2>
+  <div class="shots">
+    <figure><img src="screenshots/01-pustaka-musik-beta5.jpg" alt="Pustaka musik Shyntax Audio" loading="lazy"><figcaption>Pustaka musik</figcaption></figure>
+    <figure><img src="screenshots/02-equalizer-31-band-beta5.jpg" alt="Equalizer 31 band" loading="lazy"><figcaption>Equalizer 31 band</figcaption></figure>
+    <figure><img src="screenshots/03-mesin-suara-native-rust-beta5.jpg" alt="Mesin suara Native Rust" loading="lazy"><figcaption>Mesin suara Native</figcaption></figure>
+    <figure><img src="screenshots/04-diagnostik-sumber-beta5.jpg" alt="Diagnostik sumber audio" loading="lazy"><figcaption>Diagnostik sumber</figcaption></figure>
+    <figure><img src="screenshots/05-diagnostik-proses-beta5.jpg" alt="Diagnostik proses audio" loading="lazy"><figcaption>Diagnostik proses</figcaption></figure>
+  </div>
+  <p class="meta" style="margin-top:10px">Gambar dari versi beta di perangkat pengembang; tampilan versi resmi sama atau lebih baru.</p>
+
+  <h2>Fitur utama</h2>
+  <ul>
+    <li><b>Mesin suara tiga mode</b> — Legacy, Native (DSP Rust), dan Bypass, bisa diganti kapan saja.</li>
+    <li><b>EQ lengkap</b> — grafis 31/10 band, parametrik Pro 10 band, A/B EQ, profil per output.</li>
+    <li><b>AutoEQ</b> — impor/ekspor berkas .txt hasil pengukuran headphone.</li>
+    <li><b>Visualizer</b> — Milkdrop (preset bisa diimpor sendiri) dan mode Avee, sebagai latar atau layar penuh, tanpa izin mikrofon.</li>
+    <li><b>Analisis</b> — overlay RTA, meter gain reduction, LUFS &amp; True Peak perkiraan kelas studio.</li>
+    <li><b>Pustaka</b> — metadata dari tag, MusicBrainz opsional, sampul manual, CUE sheet, DSD.</li>
+    <li><b>Diagnostik jujur</b> — rantai audio ditampilkan apa adanya, tanpa klaim Hi-Res atau bit-perfect palsu.</li>
+  </ul>
+
+  <h2>Catatan jujur</h2>
+  <div class="note">
+    <p><b>Mode Native bukan bawaan</b> — aktifkan sendiri di Mesin Suara bila ingin DSP Rust.
+    <b>USB DAC Bit-Perfect masih eksperimental</b>: butuh Android 14+ dan DAC USB yang HAL-nya mendukung,
+    belum terbukti di semua perangkat. Meter LUFS/True Peak adalah perkiraan untuk memantau, bukan alat ukur tersertifikasi.
+    Pindah dari versi 2.0.0 ke Kotlin 1.7.0 adalah downgrade, jadi aplikasi lama perlu di-uninstall dulu.</p>
+  </div>
+
+  <footer>
+    <p>Shyntax Audio adalah perangkat lunak bebas berlisensi
+    <a href="https://github.com/PedjoeangSolo/shyntax-audio/blob/main/LICENSE">MIT</a>.
+    Kode sumber, laporan bug, dan kontribusi:
+    <a href="https://github.com/PedjoeangSolo/shyntax-audio">github.com/PedjoeangSolo/shyntax-audio</a></p>
+  </footer>
+
+</div>
+</body>
+</html>
