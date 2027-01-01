@@ -11,7 +11,9 @@ import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
@@ -20,6 +22,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Ignore
 import org.junit.Rule
 import org.junit.Test
@@ -31,6 +34,7 @@ import androidx.compose.ui.test.printToString
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowApplication
 
 /**
@@ -66,7 +70,10 @@ internal object LibraryTestSeed {
         "shyntax_dsp",
         "shyntax_eq",
         "shyntax_visualizer",
-        "shyntax_lyrics"
+        "shyntax_lyrics",
+        // Theme choice, so a test that picks Terang can't leave the next
+        // test in the same JVM looking at a light app.
+        "shyntax_appearance"
     )
 
     fun seed(context: Context, trackUris: List<String>) {
@@ -124,17 +131,18 @@ internal object LibraryTestSeed {
      * flushes notifications first, which is why every performClick case
      * passed throughout.
      *
-     * So flush the snapshot explicitly, then hand synchronization back
-     * to the rule: waitForIdle() drives the Robolectric idling strategy,
-     * which drains recomposer, snapshot and frame awaiters together.
-     * autoAdvance stays on; turning it off was what kept the pending
-     * recomposition from ever being applied.
+     * So flush the snapshot explicitly, then draw the pending frame
+     * ourselves via PendingFrame.settle. Bare waitForIdle() spins 60 s
+     * here: composition/layout finish but AndroidComposeView stays dirty
+     * and Robolectric's Choreographer never schedules the frame (run
+     * #240, FrameDiagnostics). autoAdvance stays on; turning it off was
+     * what kept the pending recomposition from ever being applied.
      */
     fun settleAfterExternalChange(rule: ComposeTestRule, label: String, activity: Activity) {
         Snapshot.sendApplyNotifications()
         shadowOf(Looper.getMainLooper()).idle()
-        rule.mainClock.autoAdvance = true
-        rule.waitForIdle()
+        rule.mainClock.autoAdvance = false
+        PendingFrame.settle(rule, activity)
         diagnose(rule, label, activity)
     }
 
@@ -160,6 +168,7 @@ internal object LibraryTestSeed {
 }
 
 @RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [34], qualifiers = "w800dp-h2000dp")
 class EmptyLibraryTest {
 
@@ -169,6 +178,15 @@ class EmptyLibraryTest {
     private var controller: ActivityScenario<MainActivity>? = null
     private var launched: MainActivity? = null
 
+    @Before
+    fun setUp() {
+        android.provider.Settings.Global.putFloat(
+            ApplicationProvider.getApplicationContext<Context>().contentResolver,
+            android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
+            0f
+        )
+    }
+
     @After
     fun tearDown() {
         controller?.close()
@@ -176,28 +194,35 @@ class EmptyLibraryTest {
     }
 
     private fun launchEmpty(): MainActivity {
+        composeRule.mainClock.autoAdvance = false
         controller = LibraryTestSeed.launch(emptyList())
         controller!!.onActivity { launched = it }
-        composeRule.waitForIdle()
+        PendingFrame.settle(composeRule, launched!!)
         return launched!!
     }
 
     private fun launchSeeded(): MainActivity {
+        composeRule.mainClock.autoAdvance = false
         controller = LibraryTestSeed.launch(listOf(LibraryTestSeed.SEEDED_TRACK_URI))
         controller!!.onActivity { launched = it }
-        // D2 v2: a filled cold start opens on Now Playing, so go to the
-        // library first. restoreLibrary() is async (Dispatchers.IO), so the
-        // category list can still appear after the tap.
-        composeRule.waitUntil(timeoutMillis = 10_000) {
+        // D2 v2: a filled cold start opens on Now Playing, so wait for async
+        // restoreLibrary() to populate the seeded track before switching to
+        // Library (same proven harness as SoundEngineNavigationTest).
+        PendingFrame.await(composeRule, launched!!) {
             composeRule.onAllNodesWithText("Pustaka").fetchSemanticsNodes().isNotEmpty() ||
                 composeRule.onAllNodesWithText("Semua Lagu").fetchSemanticsNodes().isNotEmpty()
         }
-        if (composeRule.onAllNodesWithText("NOW PLAYING  •  HI-RES")
+        if (composeRule.onAllNodesWithTag(ShyntaxTestTags.NOW_PLAYING_SCREEN)
                 .fetchSemanticsNodes().isNotEmpty()
         ) {
-            composeRule.onNodeWithText("Pustaka").performClick()
+            PendingFrame.await(composeRule, launched!!) {
+                composeRule.onAllNodesWithText("Belum ada lagu").fetchSemanticsNodes().isEmpty()
+            }
+            PendingFrame.settle(composeRule, launched!!)
+            composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_LIBRARY).performClick()
+            PendingFrame.settle(composeRule, launched!!)
         }
-        composeRule.waitUntil(timeoutMillis = 10_000) {
+        PendingFrame.await(composeRule, launched!!) {
             composeRule.onAllNodesWithText("Semua Lagu").fetchSemanticsNodes().isNotEmpty()
         }
         return launched!!
@@ -234,7 +259,7 @@ class EmptyLibraryTest {
         drainStartedActivities(activity)
 
         composeRule.onNodeWithText("Pilih folder musik").performClick()
-        composeRule.waitForIdle()
+        PendingFrame.settle(composeRule, launched!!)
 
         val started = shadowOf(activity).nextStartedActivityForResult
         assertEquals(Intent.ACTION_OPEN_DOCUMENT_TREE, started?.intent?.action)
@@ -252,7 +277,7 @@ class EmptyLibraryTest {
         drainStartedActivities(activity)
 
         composeRule.onNodeWithText("atau pilih file audio").performClick()
-        composeRule.waitForIdle()
+        PendingFrame.settle(composeRule, launched!!)
 
         val started = shadowOf(activity).nextStartedActivityForResult
         assertEquals(Intent.ACTION_OPEN_DOCUMENT, started?.intent?.action)
@@ -281,7 +306,7 @@ class EmptyLibraryTest {
             hasSetTextAction() and hasAnyDescendant(hasText("Cari lagu, album, atau artis…")),
             useUnmergedTree = true
         ).performTextInput("zzz")
-        composeRule.waitForIdle()
+        PendingFrame.settle(composeRule, launched!!)
 
         composeRule.onNodeWithText("Perpustakaan masih kosong").assertIsDisplayed()
         composeRule.onNodeWithText("Pilih folder musik").assertIsDisplayed()
@@ -325,7 +350,7 @@ class EmptyLibraryTest {
         drainStartedActivities(activity)
 
         composeRule.onNodeWithText("atau pilih file audio").performClick()
-        composeRule.waitForIdle()
+        PendingFrame.settle(composeRule, launched!!)
         val started = shadowOf(activity).nextStartedActivityForResult
         assertEquals(Intent.ACTION_OPEN_DOCUMENT, started?.intent?.action)
 
@@ -349,7 +374,8 @@ class EmptyLibraryTest {
 
         composeRule.onNodeWithText("MUSIC LIBRARY").assertIsDisplayed()
         composeRule.onNodeWithText("Perpustakaan masih kosong").assertIsDisplayed()
-        composeRule.onNodeWithText("NOW PLAYING  •  HI-RES").assertDoesNotExist()
+        composeRule.onNodeWithTag(ShyntaxTestTags.NOW_PLAYING_SCREEN).assertDoesNotExist()
+        composeRule.onNodeWithText("NOW PLAYING").assertDoesNotExist()
     }
 
     // D2: cold start with a filled library opens on Now Playing (D2 v2
@@ -358,18 +384,25 @@ class EmptyLibraryTest {
     // finished and the library is filled by opening Pustaka.
     @Test
     fun d2_coldStartFilled_opensOnNowPlaying() {
+        composeRule.mainClock.autoAdvance = false
         controller = LibraryTestSeed.launch(listOf(LibraryTestSeed.SEEDED_TRACK_URI))
         controller!!.onActivity { launched = it }
 
-        composeRule.waitUntil(timeoutMillis = 10_000) {
-            composeRule.onAllNodesWithText("NOW PLAYING  •  HI-RES")
+        PendingFrame.await(composeRule, launched!!) {
+            composeRule.onAllNodesWithTag(ShyntaxTestTags.NOW_PLAYING_SCREEN)
                 .fetchSemanticsNodes().isNotEmpty()
         }
-        composeRule.onNodeWithText("NOW PLAYING  •  HI-RES").assertIsDisplayed()
+        PendingFrame.await(composeRule, launched!!) {
+            composeRule.onAllNodesWithText("Belum ada lagu").fetchSemanticsNodes().isEmpty()
+        }
+        PendingFrame.settle(composeRule, launched!!)
+        composeRule.onNodeWithTag(ShyntaxTestTags.NOW_PLAYING_SCREEN).assertIsDisplayed()
+        composeRule.onNodeWithText("NOW PLAYING").assertIsDisplayed()
         composeRule.onNodeWithText("MUSIC LIBRARY").assertDoesNotExist()
 
-        composeRule.onNodeWithText("Pustaka").performClick()
-        composeRule.waitUntil(timeoutMillis = 10_000) {
+        composeRule.onNodeWithTag(ShyntaxTestTags.BOTTOM_NAV_LIBRARY).performClick()
+        PendingFrame.settle(composeRule, launched!!)
+        PendingFrame.await(composeRule, launched!!) {
             composeRule.onAllNodesWithText("Semua Lagu").fetchSemanticsNodes().isNotEmpty()
         }
         composeRule.onNodeWithText("Semua Lagu").assertIsDisplayed()

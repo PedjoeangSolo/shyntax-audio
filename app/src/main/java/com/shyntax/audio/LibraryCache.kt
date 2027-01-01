@@ -30,7 +30,16 @@ data class CachedTrack(
     val genre: String = "",
     val year: String = "",
     val composer: String = "",
-    val albumArtist: String = ""
+    val albumArtist: String = "",
+    val titleSource: MetadataSource = MetadataSource.NONE,
+    val artistSource: MetadataSource = MetadataSource.NONE,
+    val albumSource: MetadataSource = MetadataSource.NONE,
+    val artworkSource: MetadataSource = MetadataSource.NONE,
+    val onlineLookupStatus: OnlineLookupStatus = OnlineLookupStatus.NONE,
+    val onlineReleaseMbid: String = "",
+    val clipStartMs: Long = 0L,
+    val clipEndMs: Long = 0L,
+    val cueSource: String = ""
 )
 
 sealed class LibraryCacheReadResult {
@@ -60,7 +69,8 @@ enum class LibraryDisplayState {
 }
 
 object LibraryCache {
-    const val CURRENT_VERSION = 1
+    const val MIN_SUPPORTED_VERSION = 1
+    const val CURRENT_VERSION = 2
     const val DEFAULT_PLAYBACK_TITLE = "SHYNTAX AUDIO"
 
     private const val KEY_VERSION = "version"
@@ -77,25 +87,42 @@ object LibraryCache {
     private const val KEY_YEAR = "year"
     private const val KEY_COMPOSER = "composer"
     private const val KEY_ALBUM_ARTIST = "albumArtist"
+    private const val KEY_TITLE_SOURCE = "titleSource"
+    private const val KEY_ARTIST_SOURCE = "artistSource"
+    private const val KEY_ALBUM_SOURCE = "albumSource"
+    private const val KEY_ARTWORK_SOURCE = "artworkSource"
+    private const val KEY_ONLINE_LOOKUP_STATUS = "onlineLookupStatus"
+    private const val KEY_ONLINE_RELEASE_MBID = "onlineReleaseMbid"
+    private const val KEY_CLIP_START_MS = "clipStartMs"
+    private const val KEY_CLIP_END_MS = "clipEndMs"
+    private const val KEY_CUE_SOURCE = "cueSource"
 
     fun encode(tracks: List<CachedTrack>): String {
         val array = JSONArray()
         tracks.forEach { track ->
-            array.put(
-                JSONObject()
-                    .put(KEY_URI, track.uri)
-                    .put(KEY_TITLE, track.title)
-                    .put(KEY_ARTIST, track.artist)
-                    .put(KEY_ALBUM, track.album)
-                    .put(KEY_DURATION_MS, track.durationMs.coerceAtLeast(0L))
-                    .put(KEY_IS_FAVORITE, track.isFavorite)
-                    .put(KEY_FOLDER_PATH, track.folderPath)
-                    .put(KEY_FOLDER_NAME, track.folderName)
-                    .put(KEY_GENRE, track.genre)
-                    .put(KEY_YEAR, track.year)
-                    .put(KEY_COMPOSER, track.composer)
-                    .put(KEY_ALBUM_ARTIST, track.albumArtist)
-            )
+            val obj = JSONObject()
+                .put(KEY_URI, track.uri)
+                .put(KEY_TITLE, track.title)
+                .put(KEY_ARTIST, track.artist)
+                .put(KEY_ALBUM, track.album)
+                .put(KEY_DURATION_MS, track.durationMs.coerceAtLeast(0L))
+                .put(KEY_IS_FAVORITE, track.isFavorite)
+                .put(KEY_FOLDER_PATH, track.folderPath)
+                .put(KEY_FOLDER_NAME, track.folderName)
+                .put(KEY_GENRE, track.genre)
+                .put(KEY_YEAR, track.year)
+                .put(KEY_COMPOSER, track.composer)
+                .put(KEY_ALBUM_ARTIST, track.albumArtist)
+                .put(KEY_TITLE_SOURCE, track.titleSource.name)
+                .put(KEY_ARTIST_SOURCE, track.artistSource.name)
+                .put(KEY_ALBUM_SOURCE, track.albumSource.name)
+                .put(KEY_ARTWORK_SOURCE, track.artworkSource.name)
+                .put(KEY_ONLINE_LOOKUP_STATUS, track.onlineLookupStatus.name)
+                .put(KEY_ONLINE_RELEASE_MBID, track.onlineReleaseMbid)
+            if (track.clipStartMs > 0L) obj.put(KEY_CLIP_START_MS, track.clipStartMs)
+            if (track.clipEndMs > 0L) obj.put(KEY_CLIP_END_MS, track.clipEndMs)
+            if (track.cueSource.isNotEmpty()) obj.put(KEY_CUE_SOURCE, track.cueSource)
+            array.put(obj)
         }
         return JSONObject()
             .put(KEY_VERSION, CURRENT_VERSION)
@@ -126,7 +153,7 @@ object LibraryCache {
                 }
                 else -> return LibraryCacheReadResult.Corrupt("Missing or non-integer cache version")
             }
-            if (version != CURRENT_VERSION) {
+            if (version !in MIN_SUPPORTED_VERSION..CURRENT_VERSION) {
                 return LibraryCacheReadResult.Corrupt("Unsupported cache version: $version")
             }
 
@@ -141,12 +168,56 @@ object LibraryCache {
                 if (uri.isNullOrBlank()) {
                     return LibraryCacheReadResult.Corrupt("Track entry at index $i is missing uri")
                 }
+                val title = item.optStringStrict(KEY_TITLE) ?: ""
+                val artist = item.optStringStrict(KEY_ARTIST) ?: ""
+                val album = item.optStringStrict(KEY_ALBUM) ?: ""
+
+                val titleSource: MetadataSource
+                val artistSource: MetadataSource
+                val albumSource: MetadataSource
+                val artworkSource: MetadataSource
+                val onlineLookupStatus: OnlineLookupStatus
+                val onlineReleaseMbid: String
+
+                if (version == 1) {
+                    // Safe v1 -> v2 migration: infer embedded vs missing/local-guess sources
+                    // conservatively so existing real tags are never overwritten while untagged
+                    // v1 entries (e.g. WAVs with unknown artist/album) become eligible for
+                    // local cleaning or online enrichment.
+                    artistSource = if (MetadataPrecedence.isPlaceholderArtist(artist)) {
+                        MetadataSource.NONE
+                    } else {
+                        MetadataSource.EMBEDDED_TAG
+                    }
+                    albumSource = if (MetadataPrecedence.isPlaceholderAlbum(album)) {
+                        MetadataSource.NONE
+                    } else {
+                        MetadataSource.EMBEDDED_TAG
+                    }
+                    titleSource = when {
+                        MetadataPrecedence.isPlaceholderTitle(title) -> MetadataSource.NONE
+                        artistSource == MetadataSource.NONE && albumSource == MetadataSource.NONE ->
+                            MetadataSource.LOCAL_GUESS
+                        else -> MetadataSource.EMBEDDED_TAG
+                    }
+                    artworkSource = MetadataSource.NONE
+                    onlineLookupStatus = OnlineLookupStatus.NONE
+                    onlineReleaseMbid = ""
+                } else {
+                    titleSource = MetadataSource.fromWire(item.optStringStrict(KEY_TITLE_SOURCE))
+                    artistSource = MetadataSource.fromWire(item.optStringStrict(KEY_ARTIST_SOURCE))
+                    albumSource = MetadataSource.fromWire(item.optStringStrict(KEY_ALBUM_SOURCE))
+                    artworkSource = MetadataSource.fromWire(item.optStringStrict(KEY_ARTWORK_SOURCE))
+                    onlineLookupStatus = OnlineLookupStatus.fromWire(item.optStringStrict(KEY_ONLINE_LOOKUP_STATUS))
+                    onlineReleaseMbid = item.optStringStrict(KEY_ONLINE_RELEASE_MBID) ?: ""
+                }
+
                 result.add(
                     CachedTrack(
                         uri = uri,
-                        title = item.optStringStrict(KEY_TITLE) ?: "",
-                        artist = item.optStringStrict(KEY_ARTIST) ?: "",
-                        album = item.optStringStrict(KEY_ALBUM) ?: "",
+                        title = title,
+                        artist = artist,
+                        album = album,
                         durationMs = parseDurationMs(item.opt(KEY_DURATION_MS)),
                         isFavorite = item.opt(KEY_IS_FAVORITE) as? Boolean ?: false,
                         folderPath = item.optStringStrict(KEY_FOLDER_PATH) ?: "",
@@ -154,7 +225,16 @@ object LibraryCache {
                         genre = item.optStringStrict(KEY_GENRE) ?: "",
                         year = item.optStringStrict(KEY_YEAR) ?: "",
                         composer = item.optStringStrict(KEY_COMPOSER) ?: "",
-                        albumArtist = item.optStringStrict(KEY_ALBUM_ARTIST) ?: ""
+                        albumArtist = item.optStringStrict(KEY_ALBUM_ARTIST) ?: "",
+                        titleSource = titleSource,
+                        artistSource = artistSource,
+                        albumSource = albumSource,
+                        artworkSource = artworkSource,
+                        onlineLookupStatus = onlineLookupStatus,
+                        onlineReleaseMbid = onlineReleaseMbid,
+                        clipStartMs = parseDurationMs(item.opt(KEY_CLIP_START_MS)),
+                        clipEndMs = parseDurationMs(item.opt(KEY_CLIP_END_MS)),
+                        cueSource = item.optStringStrict(KEY_CUE_SOURCE) ?: ""
                     )
                 )
             }
@@ -293,7 +373,16 @@ fun Track.toCachedTrack(): CachedTrack = CachedTrack(
     genre = genre,
     year = year,
     composer = composer,
-    albumArtist = albumArtist
+    albumArtist = albumArtist,
+    titleSource = titleSource,
+    artistSource = artistSource,
+    albumSource = albumSource,
+    artworkSource = artworkSource,
+    onlineLookupStatus = onlineLookupStatus,
+    onlineReleaseMbid = onlineReleaseMbid,
+    clipStartMs = clipStartMs,
+    clipEndMs = clipEndMs,
+    cueSource = cueSource
 )
 
 fun CachedTrack.toTrack(): Track? {
@@ -311,7 +400,16 @@ fun CachedTrack.toTrack(): Track? {
         genre = genre,
         year = year,
         composer = composer,
-        albumArtist = albumArtist
+        albumArtist = albumArtist,
+        titleSource = titleSource,
+        artistSource = artistSource,
+        albumSource = albumSource,
+        artworkSource = artworkSource,
+        onlineLookupStatus = onlineLookupStatus,
+        onlineReleaseMbid = onlineReleaseMbid,
+        clipStartMs = clipStartMs,
+        clipEndMs = clipEndMs,
+        cueSource = cueSource
     )
 }
 

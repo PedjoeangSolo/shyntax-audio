@@ -1,89 +1,95 @@
-# SHYNTAX AUDIO
+# SHYNTAX AUDIO — v2.0.0
 
-A native Android music player built with Kotlin, Jetpack Compose and AndroidX Media3, now with an opt-in Rust DSP engine. Its layout is inspired by classic Poweramp-style players, but Shyntax is an original implementation — no reverse engineering of Poweramp, and no attempt to reproduce its paid features for free. It keeps its own dark navy and ice-blue identity.
+Pemutar musik Android native dengan Kotlin, Jetpack Compose, AndroidX Media3, dan mesin DSP Rust melalui JNI. Tampilan **Black Ice Blue**: gelap, biru es, tidak warna-warni.
 
-## Download
+> **Rilis resmi 2.0.0** (pengembangan beta.12 digabungkan ke `main`). Lihat [rilis dan prarilis yang sudah diterbitkan](https://github.com/PedjoeangSolo/shyntax-audio/releases). APK uji memakai nama **SHYNTAX AUDIO (Uji)** dan paket `com.shyntax.audio.debug` sehingga bisa dipasang berdampingan dengan versi rilis. Pustaka dan preferensinya terpisah.
 
-All builds live in one release: **[SHYNTAX AUDIO v2.0.0-beta.2](https://github.com/PedjoeangSolo/shyntax-audio/releases/tag/v2.0.0-beta.2)**
+## Bit-Perfect USB di Android 14+
 
-| File | What it is |
+1. Lepas headphone dan turunkan volume fisik DAC. Suara bisa keluar dengan volume penuh.
+2. Buka **Mesin Suara** atau **Pengaturan Output Audio**, lalu nyalakan **Bit-Perfect USB**. Pilih **Batal** untuk mempertahankan pengaturan saat ini atau **Jeda dan aktifkan** untuk melanjutkan.
+3. Periksa status DAC sebelum menekan Putar. Status **Aktif** memerlukan konfirmasi Android untuk format yang sedang diputar. Dukungan bergantung pada perangkat dan driver USB.
+4. Selama mode USB menyala, DSP memakai Bypass, resampler nonaktif, tempo 1× dan pitch 0. Kartu USB menampilkan pengaturan yang akan kembali saat mode dimatikan. Pengaturan tersebut tetap tersimpan walau aplikasi dimulai ulang.
+
+Saat beralih dari beta.7, konfirmasi ulang diperlukan. Aplikasi memulihkan mode DSP lama jika masih tersimpan. Nilai tempo, pitch dan resampler yang sudah ditimpa beta.7 perlu diatur kembali satu kali. Mengimpor cadangan pengaturan output tidak mengaktifkan Bit-Perfect.
+
+## Screenshot
+
+Screenshot asli dari HP pengembang saat menjalankan **v2.0.0-beta.5** (label versi di gambar memang beta.5). Tampilan beta.6 sama, ditambah fitur Paket 1 Pro di bawah.
+
+| Pustaka Musik | Equalizer 31 Band |
 |---|---|
-| `Shyntax-Audio-Android-2.0.0-beta.2.apk` | Android, newest build (versionCode 22). Legacy, Native (Rust) or Bypass DSP, switchable live. |
-| `Shyntax-Audio-Android-Kotlin-1.6.0.apk` | Android, pure Kotlin without Rust (versionCode 20). |
-| `Shyntax-Audio-Desktop-1.1.0.exe` | Desktop Rust build for Windows: A-B loop, sleep timer, M3U playlists, dynamic title. |
+| ![Pustaka Musik beta.5: 275 lagu, kategori Semua Lagu/Album/Artis/Daftar Putar, Terakhir Diputar, mini player dan navigasi bawah](docs/screenshots/01-pustaka-musik-beta5.jpg) | ![Equalizer beta.5: kurva frekuensi Native Rust, preamp -4,0 dB, slider Graphic EQ 31 band](docs/screenshots/02-equalizer-31-band-beta5.jpg) |
 
-Older releases were removed on 22 December 2026 and their builds folded into the release above. Android refuses in-place downgrades to lower versionCodes, so export a backup before uninstalling if you ever need to go back.
+| Mesin Suara — Native (Rust) | Diagnostik — Sumber (Berkas) |
+|---|---|
+| ![Mesin Suara beta.5: mode Legacy, Native (Rust) terpilih, dan Bypass](docs/screenshots/03-mesin-suara-native-rust-beta5.jpg) | ![Diagnostik beta.5: codec FLAC, sample rate sumber 44,1 kHz, 16-bit, asal metadata](docs/screenshots/04-diagnostik-sumber-beta5.jpg) |
 
-## What's new in 2.0
+| Diagnostik — Proses (di dalam aplikasi) |
+|---|
+| ![Diagnostik beta.5: mode aktif Native Rust DSP, PCM Float32, limiter -1 dBFS, tanpa fallback](docs/screenshots/05-diagnostik-proses-beta5.jpg) |
 
-The headline change is a real software DSP engine written in Rust, wired into Media3 through JNI. It is **opt-in**: fresh installs and upgrades still start in Legacy mode, and you turn Native on yourself from the Sound Engine screen.
+## Fitur
 
-- **A genuine biquad EQ.** Graphic 31- or 10-band, or a 5-band parametric EQ (peaking, low/high shelf, low/high pass), all RBJ biquads in `f64` with smoothed parameters so changes don't click. Older versions mapped the control curve onto whatever bands Android exposed; that limitation belongs to the Legacy path now, not to Native.
-- **Effects before the limiter.** Preamp, bass low shelf, treble high shelf, dynamic loudness, stereo width and balance, and a stereo Schroeder reverb, followed by a peak limiter at −1 dBFS and a post-DSP meter for peak, RMS, clipping and limiter gain reduction.
-- **A polyphase Kaiser windowed-sinc resampler** with Fast, Balanced and High quality, for manual resampling in Native mode. Same-rate playback stays untouched.
-- **An honest bypass.** Flat settings and Bypass mode are bit-exact inside the app's processing chain — the engine doesn't quietly process audio you asked it to leave alone.
-- **A safe fallback.** If the native library is missing or fails to load, the app drops back to Legacy and the music keeps playing. The Rust library ships for `arm64-v8a`, `armeabi-v7a` and `x86_64`; 32-bit x86 devices simply run Legacy.
-- **Sound Engine and Diagnostics.** One screen shows the DSP mode and library status, an EQ response curve computed from the actual RBJ coefficients rather than drawn from the sliders, and a live analyzer. The Diagnostics tab separates three layers — the source file, what the app did to it, and the Android output route — including the real `AudioTrack` route when Android reports it and an underrun counter.
-- **Metadata recovery for files with empty tags.** Four layers, most honest first: a built-in RIFF reader for WAV `LIST INFO` and embedded ID3v2 tags that Android's reader misses, then a clearly labelled guess from the filename and folders, then an optional MusicBrainz lookup, then manual editing, which always wins. The MusicBrainz step sends only the cleaned title and the track duration, it has a switch in Settings to turn it off entirely, and your music files are never rewritten.
-- **A library that survives a restart.** The whole library — metadata, folders and favourites — is cached as versioned JSON, so reopening the app doesn't mean rescanning it. Older installs migrate once, and a damaged cache falls back to migration instead of an empty screen.
+### Pemutar & pustaka
+- Pustaka persisten: Semua Lagu, Album, Artis, Daftar Putar, Terakhir Diputar, favorit, pencarian dan pengurutan.
+- Impor berkas lokal lewat Storage Access Framework dan pindai pustaka; pustaka tersimpan utuh termasuk metadata, folder, dan favorit.
+- Metadata berlapis: tag tertanam (termasuk RIFF LIST INFO/ID3 dan sampul), tebakan nama berkas yang ditandai sebagai tebakan, MusicBrainz + Cover Art Archive (bisa dimatikan), dan edit manual yang selalu menang. Berkas lagu tidak pernah ditulis.
+- Lirik tertanam dan impor LRC/TXT, dengan offset lirik.
+- Antrean pulih sesudah aplikasi ditutup, sampul manual, ekspor diagnostik.
+- Widget layar utama.
+- Backup/restore ZIP untuk pengaturan, EQ, DSP, preset, dan preferensi. Berkas musik tidak ikut; izin URI mungkin perlu diberikan lagi di perangkat lain.
 
-The beta APK comes from CI run #245, which passed 173 Kotlin tests and 75 Rust tests, including numeric DSP test vectors: measured EQ response against the analytic RBJ magnitude, limiter ceiling on loud waveforms, and reverb decay. That's evidence the maths is right. It isn't evidence about your phone.
+### Mesin suara (tiga mode)
+- **Legacy** — EQ dan efek sesi bawaan Android dengan limiter dan resampler Kotlin PCM 16-bit.
+- **Native (Rust)** — opt-in, bukan default. EQ biquad RBJ (grafis 31/10 band dan parametrik 5 filter), preamp, bass/treble, loudness, reverb, width/balance, crossfeed BS2B, mono, dither TPDF, limiter −1 dBFS, analyzer peak/RMS, dan resampler polyphase Kaiser windowed-sinc. Jalan di PCM 16-bit dan Float32, termasuk jalur float hi-res. Kegagalan native jatuh aman ke Kotlin tanpa menghentikan musik.
+- **Bypass** — melewati EQ, efek DSP, dan limiter aplikasi.
 
-Since that release, beta.1 has been phone-tested by the developer: the library loaded from cache, the Rust Native engine loaded and ran without falling back, ALAC at 96 kHz played with lyrics, and the underrun counter stayed at zero. That test also surfaced real bugs — a missing cover for a fully tagged track, a stale diagnostics readout, and a theme switch that didn't work. Fixes for those are in beta.2, which passed CI run #248 (212 Kotlin tests, 75 Rust tests) and is now the newest Android build linked above; it has **not been phone-tested yet**.
+### Paket 1 Pro (beta.6)
+- Banding **A/B EQ** untuk membandingkan dua pengaturan secara langsung.
+- **PEQ** parametrik 5 filter.
+- **Profil EQ otomatis per output** (speaker, headset, Bluetooth, USB).
+- Antrean pulih, sampul manual, ekspor diagnostik, dan widget layar utama.
 
-## Honest limitations
+### Visualizer
+- Diberi makan PCM internal sebelum AudioTrack: **tanpa izin mikrofon**, aktif otomatis mengikuti pemutaran.
+- Mode Milkdrop (projectM) dengan preset bawaan dan **impor preset `.milk`/`.zip` sendiri**, plus mode lama Waveform, Spectrum, Circular, Oscilloscope, dan Particles.
+- Tiga mode tampilan satu tombol: **Mati**, **Background** di belakang kontrol pemutar, dan **Fullscreen** sesudah 2 detik tanpa sentuhan tampilan pemutar menghilang perlahan.
+- FPS 15/30/60 dan durasi preset bisa diatur.
 
-These aren't fine print, they're the reason the beta is a beta.
+### Diagnostik jujur
+- Sumber berkas, proses di dalam aplikasi, dan rute output dilaporkan berjenjang bukti, termasuk keadaan ambigu (mis. Bluetooth + USB).
+- Angka sumber adalah milik berkas, bukan bukti sinyal akhir di DAC.
 
-- **No bit-perfect claim, no exclusive USB, no DAC sample-rate readout.** All audio still leaves through Android's `AudioTrack` and the system mixer (`AudioFlinger`), plus system volume. Android's public API can't tell us the final rate or bit depth at your DAC, or whether the mixer resampled after the app handed audio over.
-- **"Hi-Res" describes the source file.** A 24-bit/96 kHz FLAC is reported as what it is. That isn't a promise about the output, which depends on the decoder, the Android audio path, the hardware and the DAC.
-- **Bypass only bypasses the app.** It skips EQ, DSP, the limiter and (when inactive) the resampler. The decoder, Media3 Sonic if you've changed speed or pitch, the Android mixer and the output device are all still in the chain.
-- **The Legacy EQ is still device-dependent.** In Legacy mode the 10/31-band UI maps its curve onto bands Android exposes, and Bass Boost uses Android's optional playback-session effect. Native is the path with independent biquads.
-- **Testing is narrow so far.** Real-device testing has happened on the developer's main phone, including beta.1 as described above; beta.2 hasn't been phone-tested yet. Other OEMs, older Android versions (API 26–30), 32-bit ARM devices, external USB DACs and Bluetooth codecs haven't had proper field testing yet.
-- **Battery hasn't been measured.** Long sessions with Native mode, 31-band EQ, reverb and the High resampler — screen off included — still need real numbers before anyone claims it's light.
-- **The underrun counter resets.** It reads the active `AudioTrack`, so it returns to zero when Media3 creates a new one, and it says nothing about Bluetooth packet drops or glitches inside a DAC.
+## Batas yang jujur
+- Bit-Perfect USB masih eksperimental. Konfirmasi mixer Android tidak membuktikan bit yang sampai ke DAC fisik. Jalur Float32 tidak menjamin ketepatan semua bit untuk sumber 32-bit.
+- Deteksi perangkat USB hanya membuktikan Android mengekspos endpoint audio USB, bukan membuktikan sample rate yang sampai ke DAC.
+- Tempo/pitch tidak berlaku di jalur Float32; diagnostik menyatakannya apa adanya.
+- Preset Milkdrop bawaan berasal dari koleksi presets-cream-of-the-crop yang diasumsikan domain publik oleh pengelolanya, bukan izin tertulis per pembuat; atribusi dan jalur penghapusan ada di [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md). Mesin projectM berlisensi LGPL-2.1 dan dibundel sebagai pustaka terpisah.
+- Beta: belum terbukti di semua perangkat Android, baterai/panas visualizer dan DAC USB fisik masih perlu pengujian perangkat nyata.
 
-## Everything else the player does
+## Format
+Media3/Android menangani MP3, AAC/M4A, WAV, FLAC, Ogg Vorbis, Opus, dan ALAC lewat decoder FFmpeg, bergantung dukungan codec perangkat. AIFF/AIFF-C PCM ditangani extractor aplikasi. APE dan DSD tidak ditambahkan.
 
-None of this went away in 2.0.
-
-- Automatic library scan through Android MediaStore, plus manual import with the Storage Access Framework and a rescan button that merges results without deleting favourites.
-- Playback through Media3 ExoPlayer and a MediaSessionService, with shuffle, repeat, A–B repeat, recently played, search, sorting and favourites.
-- Lyrics from embedded MP3 ID3v2 USLT/TXXX and FLAC Vorbis Comment LYRICS, plus manual LRC/TXT import.
-- Playback speed 0.5×–2.0× and pitch shift ±12 semitones.
-- Live visualizer — waveform, spectrum, circular, oscilloscope and particles — with 15/30/60 FPS and quality controls.
-- ZIP backup and restore covering library references, favourites, lyrics, EQ, DSP, tempo/pitch and visualizer preferences. Music files aren't included, and SAF permissions may need granting again on another device.
-
-## Formats
-
-The standard Android/Media3 path covers MP3, AAC (including AAC in M4A/MP4), WAV, FLAC, Ogg Vorbis and Opus, subject to what your Android build provides. Two formats get extra help:
-
-- **ALAC**, through a Media3 FFmpeg software decoder, for files the platform decoder can't play.
-- **AIFF and AIFF-C** (`.aif` / `.aiff` / `.aifc`), through an extractor written for this app, since Media3 1.5.1 ships none. It covers uncompressed PCM (big-endian `NONE` and little-endian `sowt`, 8/16/24/32-bit) and mu-law/A-law pass-through. Other AIFF-C compressions aren't supported.
-
-APE and DSD/DSF/DFF aren't supported.
-
-## Version history
-
-The full history lives in [CHANGELOG.md](CHANGELOG.md). The short version:
-
-- **2.0.0-beta.2** — current release: opt-in Rust DSP engine, resampler, Sound Engine and Diagnostics, metadata recovery, full library cache, three native ABIs, plus the beta.1 phone-test fixes (hi-res float DSP chain, cover recovery, theme modes).
-- **1.6.0** — reworked Now Playing around large square artwork, denser library with two-column album/artist browsing, embedded artwork thumbnails. The library-cache fix means the list no longer disappears on reopen.
-- **1.3–1.5** — Hi-Fi UI refreshes, responsive player layout, FFmpeg ALAC decoding.
-- **1.0–1.2** — automatic MediaStore scanning, recently played, A–B repeat.
-- **0.6–0.9** — visualizer, lyrics and tempo/pitch, Hi-Res metadata and USB output detection, ZIP backup/restore and the launcher icon. Those milestones were tested on the developer's phone at the time.
+## Lisensi
+Kode Shyntax Audio berlisensi **MIT**. Komponen pihak ketiga tetap tunduk pada lisensinya masing-masing, lihat [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md).
 
 ## Build
+Workflow **Build SHYNTAX AUDIO APK** dan **Release SHYNTAX AUDIO** memakai langkah native yang sama. Untuk build lokal di Linux, siapkan JDK 17, Gradle 8.9, Android SDK 35, CMake 3.22.1, Rustup, Git, Make, Python 3 dan NDK r28c. Tetapkan `ANDROID_HOME` ke direktori SDK. Jalankan dari akar repositori dengan Bash.
 
-Run **Actions → Build SHYNTAX AUDIO APK**, or trigger the GitHub Actions workflow manually for a branch the push trigger doesn't cover. The build needs JDK 17 and Android SDK 35, and CI also builds the Rust DSP library and the FFmpeg ALAC decoder.
+```bash
+export NDK_PATH="$ANDROID_HOME/ndk/$(cat scripts/ndk-version.txt)"
+export MEDIA3_SOURCE_DIR="$(mktemp -d)/androidx-media"
+bash scripts/setup-media3-ffmpeg.sh
+bash scripts/build-rust-dsp.sh
+bash scripts/build-projectm.sh
+gradle :app:testDebugUnitTest :app:assembleDebug
+bash scripts/verify-native-in-apk.sh app/build/outputs/apk/debug/app-debug.apk
+```
 
-## Contributing
+Gunakan direktori sementara baru untuk Media3 karena skrip menyiapkan ulang direktori tersebut. Verifikasi APK memeriksa pustaka wajib beserta alignment ZIP dan segmen ELF 16 KB untuk library 64-bit. Build rilis memerlukan kunci penandatanganan proyek.
 
-Contributions are welcome — bug reports, feature ideas, documentation, testing on other Android devices, or code. Device testing is especially useful right now, for the reasons listed under limitations.
-
-- Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a Pull Request.
-- Use the [bug report](https://github.com/PedjoeangSolo/shyntax-audio/issues/new?template=bug_report.md) or [feature request](https://github.com/PedjoeangSolo/shyntax-audio/issues/new?template=feature_request.md) templates.
-- Read the [Code of Conduct](CODE_OF_CONDUCT.md) and [Security Policy](SECURITY.md).
-- Submit changes through a fork and Pull Request. Everything gets reviewed before merging.
+## Berkontribusi
+Baca [CONTRIBUTING.md](CONTRIBUTING.md), [Code of Conduct](CODE_OF_CONDUCT.md), dan [Security Policy](SECURITY.md). Laporkan bug atau usulkan fitur lewat [Issues](https://github.com/PedjoeangSolo/shyntax-audio/issues).
 
 Repository: https://github.com/PedjoeangSolo/shyntax-audio

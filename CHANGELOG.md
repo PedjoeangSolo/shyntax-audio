@@ -1,3 +1,10 @@
+## v2.0.0-beta.8 — Bit-Perfect USB dan kompatibilitas Android
+
+- Kedua layar pengaturan USB memakai konfirmasi volume yang sama. Mengaktifkan mode ini menjeda pemutaran dan menampilkan pengaturan yang akan dipulihkan.
+- DSP, resampler, tempo, dan pitch tetap tersimpan. Cadangan pengaturan output tidak memindahkan persetujuan volume.
+- Build APK dan rilis memakai langkah native bersama untuk Rust, Media3 FFmpeg, dan projectM. NDK r28c menyediakan runtime C++ yang mendukung halaman 16 KB.
+- APK debug dapat dipasang terpisah dari versi rilis. Tag beta ditandai sebagai prarilis di GitHub.
+
 ## v1.6.0 — Poweramp-Inspired Player & Library
 - Reworked Now Playing hierarchy around larger square album artwork, compact source/output information, track metadata, seek bar, A–B repeat and prominent transport controls.
 - Reworked the Library into a denser music-player layout with compact song rows and a two-column album/artist browser.

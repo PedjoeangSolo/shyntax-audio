@@ -205,7 +205,7 @@ class LibraryCacheTest {
             """{"version":1.5,"tracks":[]}""",
             """{"version":0,"tracks":[]}""",
             """{"version":-1,"tracks":[]}""",
-            """{"version":2,"tracks":[]}""",
+            """{"version":3,"tracks":[]}""",
             """{"version":999,"tracks":[]}"""
         )
 
@@ -213,6 +213,104 @@ class LibraryCacheTest {
             val result = LibraryCache.decode(raw)
             assertTrue("Expected Corrupt for payload <$raw>, got $result", result is LibraryCacheReadResult.Corrupt)
         }
+    }
+
+    @Test
+    fun migratesV1CacheSafelyToV2AndRoundTripsMetadataSourcesAndOnlineState() {
+        val v1Json = """
+            {
+              "version": 1,
+              "tracks": [
+                {
+                  "uri": "content://example/tagged.flac",
+                  "title": "Afterlife",
+                  "artist": "Avenged Sevenfold",
+                  "album": "Avenged Sevenfold",
+                  "durationMs": 353000,
+                  "isFavorite": true,
+                  "folderPath": "Music/A7X",
+                  "folderName": "A7X",
+                  "genre": "Heavy Metal",
+                  "year": "2007",
+                  "composer": "",
+                  "albumArtist": "Avenged Sevenfold"
+                },
+                {
+                  "uri": "content://example/untagged.wav",
+                  "title": "09. A Little Piece of Heaven",
+                  "artist": "Artis tidak diketahui",
+                  "album": "Album tidak diketahui",
+                  "durationMs": 480000,
+                  "isFavorite": false,
+                  "folderPath": "Music",
+                  "folderName": "Music"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val decoded = LibraryCache.decode(v1Json)
+        assertTrue("Expected v1 cache to migrate cleanly, got $decoded", decoded is LibraryCacheReadResult.Loaded)
+        val migrated = (decoded as LibraryCacheReadResult.Loaded).tracks
+        assertEquals(2, migrated.size)
+
+        // Tagged v1 entry keeps EMBEDDED_TAG so real tags are never overwritten.
+        val tagged = migrated[0]
+        assertEquals(MetadataSource.EMBEDDED_TAG, tagged.titleSource)
+        assertEquals(MetadataSource.EMBEDDED_TAG, tagged.artistSource)
+        assertEquals(MetadataSource.EMBEDDED_TAG, tagged.albumSource)
+        assertEquals(OnlineLookupStatus.NONE, tagged.onlineLookupStatus)
+        assertTrue(tagged.isFavorite)
+
+        // Untagged v1 WAV entry marks placeholders as NONE and filename fallback as LOCAL_GUESS.
+        val untagged = migrated[1]
+        assertEquals(MetadataSource.LOCAL_GUESS, untagged.titleSource)
+        assertEquals(MetadataSource.NONE, untagged.artistSource)
+        assertEquals(MetadataSource.NONE, untagged.albumSource)
+        assertEquals(OnlineLookupStatus.NONE, untagged.onlineLookupStatus)
+
+        // Re-encoding writes schema version 2 and round-trips manual/online metadata losslessly.
+        val enrichedV2 = listOf(
+            tagged.copy(
+                title = "Afterlife (Manual)",
+                titleSource = MetadataSource.MANUAL
+            ),
+            untagged.copy(
+                title = "A Little Piece of Heaven",
+                artist = "Avenged Sevenfold",
+                album = "Avenged Sevenfold",
+                titleSource = MetadataSource.ONLINE_MUSICBRAINZ,
+                artistSource = MetadataSource.ONLINE_MUSICBRAINZ,
+                albumSource = MetadataSource.ONLINE_MUSICBRAINZ,
+                artworkSource = MetadataSource.ONLINE_MUSICBRAINZ,
+                onlineLookupStatus = OnlineLookupStatus.FOUND,
+                onlineReleaseMbid = "11111111-2222-3333-4444-555555555555"
+            )
+        )
+        val encodedV2 = LibraryCache.encode(enrichedV2)
+        assertTrue("Encoded cache must carry schema version 2", encodedV2.contains("\"version\":2"))
+        val decodedV2 = LibraryCache.decode(encodedV2)
+        assertEquals(LibraryCacheReadResult.Loaded(enrichedV2), decodedV2)
+    }
+
+    @Test
+    fun corruptV2CacheStillFallsBackToLegacyMigrationPlan() {
+        val corruptV2 = """{"version":2,"tracks":[{"uri":"content://broken","titleSource":"MANUAL"""
+        val readResult = LibraryCache.decode(corruptV2)
+        assertTrue("Corrupt v2 cache must yield Corrupt", readResult is LibraryCacheReadResult.Corrupt)
+
+        val plan = LibraryCache.planRestore(
+            cacheResult = readResult,
+            legacyTrackUris = listOf("content://legacy/1"),
+            legacyScannedUris = listOf("content://legacy/2")
+        )
+        assertEquals(
+            LibraryRestorePlan.MigrateLegacy(
+                uris = listOf("content://legacy/1", "content://legacy/2"),
+                recoveredFromCorruption = true
+            ),
+            plan
+        )
     }
 
     @Test
@@ -360,6 +458,61 @@ class LibraryCacheTest {
                 legacyScannedUris = emptyList()
             )
         )
+    }
+
+    @Test
+    fun migratesLegacySharedPreferencesStringSetsWhenCacheIsMissingCorruptOrUnknownVersion() {
+        val libPrefs = context.getSharedPreferences("shyntax_library", Context.MODE_PRIVATE)
+        val folderPrefs = context.getSharedPreferences("shyntax_folders", Context.MODE_PRIVATE)
+        libPrefs.edit().clear().commit()
+        folderPrefs.edit().clear().commit()
+
+        try {
+            libPrefs.edit()
+                .putStringSet("track_uris", setOf("content://legacy/a", "content://legacy/shared", ""))
+                .commit()
+            folderPrefs.edit()
+                .putStringSet("scanned_track_uris", setOf("content://legacy/shared", "content://legacy/b", "   "))
+                .commit()
+
+            val legacyTrackUris = libPrefs.getStringSet("track_uris", emptySet()).orEmpty().toList()
+            val legacyScannedUris = folderPrefs.getStringSet("scanned_track_uris", emptySet()).orEmpty().toList()
+            val expectedUriSet = setOf("content://legacy/a", "content://legacy/shared", "content://legacy/b")
+
+            // 1. Missing cache on disk -> migrates from legacy StringSet prefs without corruption flag.
+            val missingRead = LibraryCacheStore.read(context)
+            assertEquals(LibraryCacheReadResult.Missing, missingRead)
+            val missingPlan = LibraryCache.planRestore(missingRead, legacyTrackUris, legacyScannedUris)
+            assertTrue("Expected MigrateLegacy, got $missingPlan", missingPlan is LibraryRestorePlan.MigrateLegacy)
+            val missingMigrate = missingPlan as LibraryRestorePlan.MigrateLegacy
+            assertFalse(missingMigrate.recoveredFromCorruption)
+            assertEquals(expectedUriSet.size, missingMigrate.uris.size)
+            assertEquals(expectedUriSet, missingMigrate.uris.toSet())
+
+            // 2. Corrupt JSON file on disk -> recovers safely via legacy StringSet migration.
+            val file = LibraryCacheStore.cacheFile(context)
+            file.writeText("""{"version":1,"tracks":[{"uri":"content://broken""", Charsets.UTF_8)
+            val corruptRead = LibraryCacheStore.read(context)
+            assertTrue(corruptRead is LibraryCacheReadResult.Corrupt)
+            val corruptPlan = LibraryCache.planRestore(corruptRead, legacyTrackUris, legacyScannedUris)
+            assertTrue(corruptPlan is LibraryRestorePlan.MigrateLegacy)
+            val corruptMigrate = corruptPlan as LibraryRestorePlan.MigrateLegacy
+            assertTrue(corruptMigrate.recoveredFromCorruption)
+            assertEquals(expectedUriSet, corruptMigrate.uris.toSet())
+
+            // 3. Unknown future cache version on disk -> treated as Corrupt and recovers via legacy StringSet.
+            file.writeText("""{"version":99,"tracks":[]}""", Charsets.UTF_8)
+            val futureRead = LibraryCacheStore.read(context)
+            assertTrue(futureRead is LibraryCacheReadResult.Corrupt)
+            val futurePlan = LibraryCache.planRestore(futureRead, legacyTrackUris, legacyScannedUris)
+            assertTrue(futurePlan is LibraryRestorePlan.MigrateLegacy)
+            val futureMigrate = futurePlan as LibraryRestorePlan.MigrateLegacy
+            assertTrue(futureMigrate.recoveredFromCorruption)
+            assertEquals(expectedUriSet, futureMigrate.uris.toSet())
+        } finally {
+            libPrefs.edit().clear().commit()
+            folderPrefs.edit().clear().commit()
+        }
     }
 
     // =========================================================================

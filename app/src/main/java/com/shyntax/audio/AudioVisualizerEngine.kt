@@ -30,6 +30,9 @@ object PcmVisualizerFeed {
     @Volatile
     private var writeCount: Long = 0L
 
+    @Volatile
+    var sampleRateHz: Int = 48_000
+
     /** Dipanggil dari jalur audio. Tanpa alokasi. */
     fun writeMono(sample: Float) {
         if (!sample.isFinite()) return
@@ -63,7 +66,7 @@ object PcmVisualizerFeed {
     }
 }
 
-/** FFT + pemetaan bin untuk visualizer. Murni, bisa dites di JVM. */
+/** FFT + pemetaan bin untuk visualizer & RTA overlay Equalizer. Murni, bisa dites di JVM. */
 object PcmVisualizerMath {
     /**
      * Hitung [bins] nilai 0..1 dari [samples] (panjang pangkat dua,
@@ -95,6 +98,50 @@ object PcmVisualizerMath {
             }
             // Kompresi lembut supaya bagian pelan tetap terlihat.
             out[b] = (sqrt(peak.coerceIn(0.0, 1.0))).toFloat().coerceIn(0f, 1f)
+        }
+        return out
+    }
+
+    /**
+     * Computes a log-frequency Real-Time Analyzer (RTA) spectrum mapped 1:1 onto the
+     * `20 Hz .. 20 kHz` logarithmic horizontal axis of [EqResponse] (`-72..0 dBFS -> 0f..1f`).
+     */
+    fun computeLogRtaCurve(
+        samples: FloatArray,
+        sampleRateHz: Int,
+        points: Int = 48,
+        out: FloatArray = FloatArray(points)
+    ): FloatArray {
+        val n = samples.size
+        require(n >= 16 && (n and (n - 1)) == 0) { "FFT size harus pangkat dua >= 16" }
+        val count = points.coerceIn(2, out.size)
+        val fs = sampleRateHz.coerceIn(8_000, 384_000).toDouble()
+        val real = DoubleArray(n)
+        val imag = DoubleArray(n)
+        for (i in 0 until n) {
+            val window = 0.5 - 0.5 * cos(2.0 * PI * i / (n - 1))
+            real[i] = samples[i].toDouble() * window
+        }
+        fft(real, imag)
+        val half = n / 2
+        val binHz = fs / n
+        val minHz = 20.0
+        val maxHz = 20_000.0
+        val floorDb = -72.0
+        for (i in 0 until count) {
+            val t0 = (i.toDouble() - 0.5).coerceAtLeast(0.0) / (count - 1)
+            val t1 = (i.toDouble() + 0.5).coerceAtMost((count - 1).toDouble()) / (count - 1)
+            val f0 = expLerp(minHz, maxHz, t0)
+            val f1 = expLerp(minHz, maxHz, t1)
+            val kStart = (f0 / binHz).toInt().coerceIn(1, half - 1)
+            val kEnd = (f1 / binHz).toInt().coerceIn(kStart, half - 1)
+            var peak = 0.0
+            for (k in kStart..kEnd) {
+                val mag = sqrt(real[k] * real[k] + imag[k] * imag[k]) * 4.0 / n
+                if (mag > peak) peak = mag
+            }
+            val db = if (peak > 1e-6) (20.0 * kotlin.math.log10(peak)).coerceIn(floorDb, 0.0) else floorDb
+            out[i] = ((db - floorDb) / (-floorDb)).toFloat().coerceIn(0f, 1f)
         }
         return out
     }

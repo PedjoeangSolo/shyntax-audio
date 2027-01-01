@@ -1,0 +1,25 @@
+Prioritas,Area,Tugas,Penanggung jawab,Kriteria selesai,Status
+P0,Project,Tetapkan commit baseline dan branch develop,Maintainer,Build debug/release baseline berhasil,Belum mulai
+P0,Audit,Audit semua pemanggil NativeDspEngine/NativeEqEngine,Android developer,Peta pemanggil dan lifecycle tersedia,Belum mulai
+P0,Audit,Audit ShyntaxLimiterProcessor dan PCM encoding,Audio/Kotlin,Matriks encoding dan jalur processor terdokumentasi,Belum mulai
+P0,Analyzer,Pisahkan analyzer dari ShyntaxResamplerProcessor,Android developer,Meter tetap update saat resampler nonaktif,Belum mulai
+P0,Output,"Pisahkan source format, PCM, route, output status",Android developer,UI tidak menyamakan metadata sumber dan output,Belum mulai
+P0,CI,Dokumentasikan build Media3 source modules dan FFmpeg,Maintainer,Build dapat direproduksi oleh anggota tim,Belum mulai
+P1,Rust,Tambahkan crate rust-dsp dan target Android,Rust developer,Cargo build untuk ABI awal berhasil,Belum mulai
+P1,JNI,Buat RustDspBridge create/process/destroy,Android + Rust,Library load dan buffer test berhasil,Belum mulai
+P1,Fallback,Implementasi safe fallback bila .so gagal,Android developer,Playback tetap berjalan tanpa native library,Belum mulai
+P1,DSP,Implementasi gain/bypass Float32,Rust developer,Bypass netral dalam toleransi test,Belum mulai
+P1,DSP,Implementasi biquad dan parametric EQ,Rust developer,Sine sweep sesuai respons target,Belum mulai
+P1,DSP,Implementasi Graphic EQ 31 band,Rust developer,31 band memetakan filter aktual,Belum mulai
+P1,DSP,Implementasi limiter dan headroom,Rust developer,Test peak/transient lulus,Belum mulai
+P1,Media3,Implementasi RustDspAudioProcessor,Android + Rust,Native mode playback stabil,Belum mulai
+P1,Regression,Uji format audio dan lifecycle playback,QA,Regression checklist lulus,Belum mulai
+P2,Analyzer,Implementasi post/pre DSP meter dan FFT,Rust + Android,Hasil meter dibandingkan referensi,Belum mulai
+P2,Resampler,Implementasi resampler anti-aliasing stateful,Rust developer,Sine sweep/aliasing tests lulus,Belum mulai
+P2,DAC,Audit device callback dan output route,Android developer,Attach/detach/route status akurat,Belum mulai
+P2,DAC,Uji multi-USB DAC dan format yang dilaporkan,QA,Matriks perangkat dan batasan tersedia,Belum mulai
+P2,Direct Mode,Implementasi mode bypass/direct yang jujur,Android + QA,Seluruh DSP app nonaktif saat mode dipilih,Belum mulai
+P3,UI/UX,Desain Now Playing dan Sound Engine,UI/UX,Prototype disetujui tim,Belum mulai
+P3,UI/UX,"Desain Equalizer, Output/DAC, Analyzer",UI/UX,Prototype dan akses fitur lama disetujui,Belum mulai
+P3,UI,Implementasi Compose UI refresh,Android developer,UI baru lulus usability/regression,Belum mulai
+P3,Release,"Uji performa, update, signing, release notes",Maintainer + QA,Release gate terpenuhi,Belum mulai
